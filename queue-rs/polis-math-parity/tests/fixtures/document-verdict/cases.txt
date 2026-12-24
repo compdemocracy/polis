@@ -1,0 +1,11 @@
+ids-exchanged 8,9 never-polled
+nine-patterns 18 never-polled
+one-direction 5,6 never-polled
+slow-second-component 71,143,214,286,358 never-polled
+group-partition 6 never-polled
+base-labels 2,3,7 never-polled
+two-member-split 4,8,13 poll-every
+base-labels-9-votes 1,9 never-polled
+second-component-zero 8 poll-every
+slow-power-iteration 12,14 never-polled
+components-swapped 2,12,21 never-polled

@@ -12,6 +12,10 @@
 //! - [`compare`]: two JSON values and a rule table in, a report out.
 //! - [`generate`]: the hard conversation shapes as cases, from a seeded
 //!   generator (the `parity-gen` binary prints them).
+//! - [`document_verdict`]: Python's whole math document and the Rust's of
+//!   the same update in; `identical`, `within_bounds`, `differs` or
+//!   `not_compared` out, with the fixed facts and the largest difference of
+//!   each numeric family.
 //!
 //! A pure library: no database, no network, no files, no clock, no threads.
 //! Whoever runs it reads the files and hands this crate their bytes.
@@ -19,6 +23,7 @@
 
 pub mod case;
 pub mod compare;
+pub mod document_verdict;
 pub mod generate;
 pub mod recording;
 pub mod rule;

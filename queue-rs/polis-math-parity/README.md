@@ -265,6 +265,39 @@ polis-math-outputs, polis-math-routing, polis-routing-plan and
 polis-routing-draw (workspace crates only), and none of those crates gains a
 dependency of any kind.
 
+## The document verdict (`src/document_verdict.rs`)
+
+`document_verdict::judge(python, rust, pairing)` takes the Python engine's
+whole stored math document and the Rust's document of the same update (two
+`serde_json::Value`s) and a `Pairing` (`Formed`, or `Refused` with the
+reason the caller has: the inputs, the moderation, the size), and returns a
+`Judged`:
+
+- `verdict`: `identical` (same keys, types, array order and values, a float
+  by its binary64 bits, signed zero included; object key order not read),
+  `within_bounds` (not identical, every rule holds), `differs` (the first
+  failing rule and its field) or `not_compared` (no valid pair, with the
+  reason);
+- `facts`: each true, false or null: every participant's group or
+  unassigned status in each copy of the groups; each group's ordered
+  representative comments with direction and best-agree marker;
+  `consensus.agree` and `consensus.disagree` in order; the base clusters'
+  id order, member sets and counts, the groups' references to them and the
+  vote columns;
+- `maxima`: the largest absolute difference of each numeric family, null
+  where the ids do not align completely;
+- `priorities`: `not_compared`, its own result;
+- `to_value()`: all of it as JSON with fixed names and no data.
+
+The rules, the bounds and what is not compared are in the module's own
+documentation. Ties have no exemption. It makes no claim about what any
+client shows. Its tests (`tests/document_verdict.rs`) hold one case per
+rule, Python's whole document at the 589 updates of the public replay
+recordings (`tests/fixtures/math-document-replay/`), and pairs formed from
+files: Python's stored documents of the writer's recordings and of the
+readers' cases (`tests/fixtures/document-verdict/`) against the Rust's
+documents of the same updates, built by the writer's chain in the test.
+
 ## How to run the check
 
 ```sh

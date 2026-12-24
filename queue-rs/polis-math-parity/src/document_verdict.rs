@@ -1,0 +1,1487 @@
+//! The verdict on one update's whole math document: the Python engine's
+//! stored document and the Rust's document of the same update in, one of
+//! four answers out, with the fixed facts and the largest differences beside
+//! it ([`judge`]). A pure function of two JSON values: no database, no file,
+//! no clock.
+//!
+//! **The four answers ([`Verdict`]).**
+//! - `identical`: the same keys, the same JSON types, the same array order
+//!   and the same values, a float by its binary64 bits (so `-0.0` is not
+//!   `0.0`); the order of an object's keys is not read.
+//! - `within_bounds`: not identical, and every rule below holds.
+//! - `differs`: a rule fails; the verdict names the first failing rule and
+//!   its field. A tie (two comments of equal rank in another order, two
+//!   clusters with exchanged ids) has no exemption.
+//! - `not_compared`: there is no valid pair: a document that cannot be read,
+//!   or a reason the caller states ([`Pairing::Refused`]: the inputs, the
+//!   moderation, the size).
+//!
+//! **The rules.** Participants, comments, base clusters and groups are
+//! matched by their ids.
+//! - Groups: every participant of `user-vote-counts` has the same group, or
+//!   is unassigned on both sides, in each copy: the groups of
+//!   `group-clusters` expanded through the base clusters' members, the groups
+//!   of `group_clusters`, and `participant_info` where both documents have it.
+//! - Representative comments: each group's `repness` list holds the same
+//!   comments in the same order, each with the same direction (`repful-for`)
+//!   and the same best-agree marker. The group-informed consensus lists
+//!   `consensus.agree` and `consensus.disagree` hold the same comments in the
+//!   same order, each list on its own.
+//! - Exact: the base clusters' id order, member sets, counts, the groups'
+//!   references to them and the vote columns (`votes-base`); every field the
+//!   rules below do not name.
+//! - Bounds, with P Python's value and R the Rust's, in the document's own
+//!   units: `|R - P| <= 1e-6 + 0.01 |P|` ([`AXIS`]) for each axis of `proj`,
+//!   of the comment projection, of the base clusters' and both group copies'
+//!   centres, each component and each extremity; `1e-6 + 0.0001 |P|`
+//!   ([`STATISTIC`]) for the PCA's centre and the floating statistics of the
+//!   lists (`repness`, `consensus`, `repness_full`); `1e-9` absolute
+//!   ([`CORRELATION`]) for `participant_info`'s group correlations. Two
+//!   integers are never given a bound.
+//! - Sets: every list of members and the moderation lists (`in-conv`,
+//!   `mod-out`, `mod-in`, `meta-tids`, `moderation`'s three lists of
+//!   comments).
+//!
+//! **Not compared** ([`EXCLUDED`]): `math_tick` and
+//! `moderation.mod_out_ptpts`, which the Rust's document is given from
+//! Python's; and whether moderation has been applied (`mod-out` null or not),
+//! which is given too: a pair whose two documents disagree on it was built
+//! from other inputs and is `not_compared` (`moderation_applied`).
+//! `comment-priorities` is not judged by the four answers: it has its own
+//! result ([`Priorities`]), `not_compared` until the inputs of its formula
+//! are proven to both engines.
+//!
+//! **The facts** ([`Facts`]) are given with every answer, each true, false or
+//! null (null: a document could not be read). **The largest absolute
+//! difference** of each numeric family ([`Maxima`]) is given at round-trip
+//! precision, and is null where the two documents' ids do not align
+//! completely in that family. A largest difference of zero does not say the
+//! bits are equal: `identical` does.
+//!
+//! **Vote signs.** The documents' tallies are compared as they are written,
+//! number for number; no sign is converted or read.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Number, Value};
+
+/// How far the Rust's number may be from Python's: `abs + rel * |python|`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bound {
+    pub abs: f64,
+    pub rel: f64,
+}
+
+impl Bound {
+    /// Whether `|rust - python| <= abs + rel * |python|`; never for a
+    /// number that is not finite.
+    pub fn holds(self, rust: f64, python: f64) -> bool {
+        (rust - python).abs() <= self.abs + self.rel * python.abs()
+    }
+}
+
+/// Axes, components and extremities.
+pub const AXIS: Bound = Bound {
+    abs: 1e-6,
+    rel: 1e-2,
+};
+/// The PCA's centre and the lists' floating statistics.
+pub const STATISTIC: Bound = Bound {
+    abs: 1e-6,
+    rel: 1e-4,
+};
+/// The group correlations.
+pub const CORRELATION: Bound = Bound {
+    abs: 1e-9,
+    rel: 0.0,
+};
+
+/// The fields given to the Rust's document from Python's, never compared.
+pub const EXCLUDED: [&str; 2] = ["math_tick", "moderation.mod_out_ptpts"];
+
+/// The field with its own result.
+pub const PRIORITIES: &str = "comment-priorities";
+
+/// Why two documents are not compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotCompared {
+    /// Python's document is not an object, or a part of it the rules align
+    /// on cannot be read (the field says which).
+    PythonRead,
+    /// The Rust's document is not an object.
+    RustRead,
+    /// The two documents disagree on whether moderation was applied.
+    ModerationApplied,
+    /// Stated by the caller: Python had not yet read the moderation the
+    /// database holds.
+    Moderation,
+    /// Stated by the caller: the inputs of the two documents are not proven
+    /// the same.
+    Inputs,
+    /// Stated by the caller: a document or its inputs are past a size limit.
+    Size,
+}
+
+impl NotCompared {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PythonRead => "python_read",
+            Self::RustRead => "rust_read",
+            Self::ModerationApplied => "moderation_applied",
+            Self::Moderation => "moderation",
+            Self::Inputs => "inputs",
+            Self::Size => "size",
+        }
+    }
+}
+
+/// What the caller knows of the pair before the documents are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pairing {
+    /// The two documents are of the same update, from proven inputs.
+    Formed,
+    /// There is no valid pair, for this reason. The facts and the largest
+    /// differences are still given when both documents can be read.
+    Refused(NotCompared),
+}
+
+/// The rule a difference fails, in the order they are checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rule {
+    /// A key one document has and the other has not.
+    Keys,
+    /// A part of the Rust's document the rules align on cannot be read.
+    Shape,
+    Groups,
+    Repness,
+    ConsensusAgree,
+    ConsensusDisagree,
+    BaseIds,
+    BaseMembers,
+    BaseCounts,
+    BaseReferences,
+    VoteColumns,
+    Sets,
+    AxisBound,
+    StatisticBound,
+    CorrelationBound,
+    Exact,
+}
+
+impl Rule {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Keys => "keys",
+            Self::Shape => "shape",
+            Self::Groups => "groups",
+            Self::Repness => "repness",
+            Self::ConsensusAgree => "consensus_agree",
+            Self::ConsensusDisagree => "consensus_disagree",
+            Self::BaseIds => "base_ids",
+            Self::BaseMembers => "base_members",
+            Self::BaseCounts => "base_counts",
+            Self::BaseReferences => "base_references",
+            Self::VoteColumns => "vote_columns",
+            Self::Sets => "sets",
+            Self::AxisBound => "axis_bound",
+            Self::StatisticBound => "statistic_bound",
+            Self::CorrelationBound => "correlation_bound",
+            Self::Exact => "exact",
+        }
+    }
+}
+
+/// A failed rule and where. The field is a path of the document's key names;
+/// every id and position in it is written `*`, so it carries nothing of the
+/// conversation's data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub rule: Rule,
+    pub field: String,
+}
+
+/// The answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Identical,
+    WithinBounds,
+    Differs {
+        first: Failure,
+    },
+    NotCompared {
+        reason: NotCompared,
+        field: Option<String>,
+    },
+}
+
+impl Verdict {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Identical => "identical",
+            Self::WithinBounds => "within_bounds",
+            Self::Differs { .. } => "differs",
+            Self::NotCompared { .. } => "not_compared",
+        }
+    }
+}
+
+/// The fixed facts: true, false, or null when a document could not be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// Every participant's group or unassigned status, in each copy.
+    pub groups: Option<bool>,
+    /// Each group's ordered representative comments, direction and
+    /// best-agree marker.
+    pub repness: Option<bool>,
+    /// `consensus.agree`, in order.
+    pub consensus_agree: Option<bool>,
+    /// `consensus.disagree`, in order.
+    pub consensus_disagree: Option<bool>,
+    /// `base-clusters.id`, in order.
+    pub base_ids: Option<bool>,
+    /// Each base cluster's members, as a set, by id.
+    pub base_members: Option<bool>,
+    /// Each base cluster's count, by id.
+    pub base_counts: Option<bool>,
+    /// Each group's base clusters in `group-clusters`, as a set, by id.
+    pub base_references: Option<bool>,
+    /// `votes-base`, every column exactly.
+    pub vote_columns: Option<bool>,
+}
+
+impl Facts {
+    /// Each fact with its name, in the order the rules check them.
+    pub fn named(&self) -> [(&'static str, Option<bool>, Rule); 9] {
+        [
+            ("groups", self.groups, Rule::Groups),
+            ("repness", self.repness, Rule::Repness),
+            (
+                "consensus_agree",
+                self.consensus_agree,
+                Rule::ConsensusAgree,
+            ),
+            (
+                "consensus_disagree",
+                self.consensus_disagree,
+                Rule::ConsensusDisagree,
+            ),
+            ("base_ids", self.base_ids, Rule::BaseIds),
+            ("base_members", self.base_members, Rule::BaseMembers),
+            ("base_counts", self.base_counts, Rule::BaseCounts),
+            (
+                "base_references",
+                self.base_references,
+                Rule::BaseReferences,
+            ),
+            ("vote_columns", self.vote_columns, Rule::VoteColumns),
+        ]
+    }
+}
+
+/// A numeric family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Family {
+    Proj,
+    CommentProjection,
+    CommentExtremity,
+    Components,
+    BaseXy,
+    GroupCenters,
+    PcaCenter,
+    ListStatistics,
+    Correlations,
+    GroupAwareConsensus,
+}
+
+impl Family {
+    pub const ALL: [Family; 10] = [
+        Family::Proj,
+        Family::CommentProjection,
+        Family::CommentExtremity,
+        Family::Components,
+        Family::BaseXy,
+        Family::GroupCenters,
+        Family::PcaCenter,
+        Family::ListStatistics,
+        Family::Correlations,
+        Family::GroupAwareConsensus,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Proj => "proj",
+            Self::CommentProjection => "comment_projection",
+            Self::CommentExtremity => "comment_extremity",
+            Self::Components => "components",
+            Self::BaseXy => "base_xy",
+            Self::GroupCenters => "group_centers",
+            Self::PcaCenter => "pca_center",
+            Self::ListStatistics => "list_statistics",
+            Self::Correlations => "correlations",
+            Self::GroupAwareConsensus => "group_aware_consensus",
+        }
+    }
+}
+
+/// The largest absolute difference of each family over the numbers the two
+/// documents' ids align, of which one at least is a float: none where the
+/// alignment is not complete (another set of ids, another length, another
+/// type, a key on one side only), zero where it is complete and holds no
+/// number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Maxima(pub BTreeMap<Family, Option<f64>>);
+
+impl Maxima {
+    fn complete() -> Self {
+        Self(Family::ALL.iter().map(|f| (*f, Some(0.0))).collect())
+    }
+
+    fn unknown() -> Self {
+        Self(Family::ALL.iter().map(|f| (*f, None)).collect())
+    }
+
+    pub fn get(&self, family: Family) -> Option<f64> {
+        self.0.get(&family).copied().flatten()
+    }
+
+    fn lose(&mut self, family: Option<Family>) {
+        if let Some(f) = family {
+            self.0.insert(f, None);
+        }
+    }
+
+    fn record(&mut self, family: Option<Family>, error: f64) {
+        if let Some(Some(max)) = family.and_then(|f| self.0.get_mut(&f))
+            && error > *max
+        {
+            *max = error;
+        }
+    }
+}
+
+/// The priorities' own result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priorities {
+    /// The inputs of the priorities' formula (the group votes of the update
+    /// before) are not proven to both engines, so the two are not compared.
+    NotCompared,
+}
+
+impl Priorities {
+    pub fn name(self) -> &'static str {
+        "not_compared"
+    }
+
+    pub fn reason(self) -> &'static str {
+        "formula_inputs_not_proven"
+    }
+}
+
+/// Everything judged of one pair.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Judged {
+    pub verdict: Verdict,
+    pub facts: Facts,
+    pub maxima: Maxima,
+    pub priorities: Priorities,
+    /// Every failure found, in the order the rules are checked; the first is
+    /// the verdict's.
+    pub failures: Vec<Failure>,
+}
+
+impl Judged {
+    /// The result as JSON: fixed names, the facts, the largest differences
+    /// (each as a JSON number, which serde_json writes at round-trip
+    /// precision, or null) and the number of failures. Nothing of the
+    /// conversation's data.
+    pub fn to_value(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("verdict".into(), self.verdict.name().into());
+        match &self.verdict {
+            Verdict::Differs { first } => {
+                out.insert("rule".into(), first.rule.name().into());
+                out.insert("field".into(), first.field.clone().into());
+            }
+            Verdict::NotCompared { reason, field } => {
+                out.insert("reason".into(), reason.name().into());
+                if let Some(field) = field {
+                    out.insert("field".into(), field.clone().into());
+                }
+            }
+            _ => {}
+        }
+        let facts: Map<String, Value> = self
+            .facts
+            .named()
+            .iter()
+            .map(|(n, v, _)| ((*n).to_owned(), v.map_or(Value::Null, Value::Bool)))
+            .collect();
+        out.insert("facts".into(), Value::Object(facts));
+        let maxima: Map<String, Value> = self
+            .maxima
+            .0
+            .iter()
+            .map(|(f, v)| {
+                let v = v
+                    .and_then(Number::from_f64)
+                    .map_or(Value::Null, Value::Number);
+                (f.name().to_owned(), v)
+            })
+            .collect();
+        out.insert("max_abs_error".into(), Value::Object(maxima));
+        out.insert("priorities".into(), self.priorities.name().into());
+        out.insert("priorities_reason".into(), self.priorities.reason().into());
+        out.insert("failures".into(), self.failures.len().into());
+        Value::Object(out)
+    }
+}
+
+/// The top-level keys in the order the Python engine writes them, which is
+/// the order the fields are checked in; any other key comes after, by name.
+const ORDER: [&str; 30] = [
+    "last_updated",
+    "participant_count",
+    "comment_count",
+    "vote_stats",
+    "moderation",
+    "pca",
+    "proj",
+    "base-clusters",
+    "group-clusters",
+    "group_clusters",
+    "repness",
+    "participant_info",
+    "zid",
+    "lastVoteTimestamp",
+    "lastModTimestamp",
+    "tids",
+    "n",
+    "n-cmts",
+    "user-vote-counts",
+    "votes-base",
+    "group-votes",
+    "subgroup-votes",
+    "subgroup-repness",
+    "group-aware-consensus",
+    "in-conv",
+    "mod-out",
+    "mod-in",
+    "meta-tids",
+    "consensus",
+    "repness_full",
+];
+
+/// The top-level lists compared as sets.
+const SETS: [&str; 4] = ["in-conv", "mod-out", "mod-in", "meta-tids"];
+
+/// Python's stored document and the Rust's document of the same update.
+pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
+    let unread = |reason, field: Option<&str>| Judged {
+        verdict: Verdict::NotCompared {
+            // A reason the caller states comes before a reading's.
+            reason: match pairing {
+                Pairing::Refused(stated) => stated,
+                Pairing::Formed => reason,
+            },
+            field: field.map(str::to_owned),
+        },
+        facts: Facts::default(),
+        maxima: Maxima::unknown(),
+        priorities: Priorities::NotCompared,
+        failures: Vec::new(),
+    };
+    let Value::Object(p) = python else {
+        return unread(NotCompared::PythonRead, None);
+    };
+    let Value::Object(r) = rust else {
+        return unread(NotCompared::RustRead, None);
+    };
+    let pr = Parts::read(p);
+    if let Some(field) = pr.unreadable().or_else(|| pr.inconsistent()) {
+        return unread(NotCompared::PythonRead, Some(field));
+    }
+    let rr = Parts::read(r);
+    let facts = facts(p, r, &pr, &rr);
+    let mut walk = Walk {
+        failures: Vec::new(),
+        maxima: Maxima::complete(),
+    };
+    walk.document(r, p, &rr, &pr);
+    let mut failures = walk.failures;
+    // The facts' failures come before the fields', after the keys'.
+    let keys = failures.iter().take_while(|f| f.rule == Rule::Keys).count();
+    let mut found: Vec<Failure> = Vec::new();
+    if let Some(field) = rr.unreadable() {
+        found.push(Failure {
+            rule: Rule::Shape,
+            field: field.to_owned(),
+        });
+    }
+    for (name, holds, rule) in facts.named() {
+        if holds == Some(false) {
+            found.push(Failure {
+                rule,
+                field: fact_field(name).to_owned(),
+            });
+        }
+    }
+    failures.splice(keys..keys, found);
+    let verdict = match pairing {
+        Pairing::Refused(reason) => Verdict::NotCompared {
+            reason,
+            field: None,
+        },
+        Pairing::Formed if applied(p) != applied(r) => Verdict::NotCompared {
+            reason: NotCompared::ModerationApplied,
+            field: Some("mod-out".into()),
+        },
+        Pairing::Formed => match failures.first() {
+            Some(first) => Verdict::Differs {
+                first: first.clone(),
+            },
+            None if identical_document(r, p) => Verdict::Identical,
+            None => Verdict::WithinBounds,
+        },
+    };
+    Judged {
+        verdict,
+        facts,
+        maxima: walk.maxima,
+        priorities: Priorities::NotCompared,
+        failures,
+    }
+}
+
+/// Whether moderation was applied to the update: `mod-out` is there and not
+/// null.
+fn applied(doc: &Map<String, Value>) -> bool {
+    doc.get("mod-out").is_some_and(|v| !v.is_null())
+}
+
+fn fact_field(name: &str) -> &'static str {
+    match name {
+        "groups" => "group_clusters.members",
+        "repness" => "repness",
+        "consensus_agree" => "consensus.agree",
+        "consensus_disagree" => "consensus.disagree",
+        "base_ids" => "base-clusters.id",
+        "base_members" => "base-clusters.members",
+        "base_counts" => "base-clusters.count",
+        "base_references" => "group-clusters.members",
+        _ => "votes-base",
+    }
+}
+
+// ---- identical ----
+
+/// The same keys, types, array order and values, a float by its bits; the
+/// excluded fields and the priorities are not read.
+fn identical_document(r: &Map<String, Value>, p: &Map<String, Value>) -> bool {
+    let skip = |k: &str| k == "math_tick" || k == PRIORITIES;
+    let rk: BTreeSet<&String> = r.keys().filter(|k| !skip(k)).collect();
+    let pk: BTreeSet<&String> = p.keys().filter(|k| !skip(k)).collect();
+    rk == pk
+        && pk.into_iter().all(|k| match (r.get(k), p.get(k)) {
+            (Some(Value::Object(a)), Some(Value::Object(b))) if k == "moderation" => {
+                let a: Map<String, Value> = a
+                    .iter()
+                    .filter(|(k, _)| *k != "mod_out_ptpts")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let b: Map<String, Value> = b
+                    .iter()
+                    .filter(|(k, _)| *k != "mod_out_ptpts")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                identical(&Value::Object(a), &Value::Object(b))
+            }
+            (Some(a), Some(b)) => identical(a, b),
+            _ => false,
+        })
+}
+
+/// Two values the same in their keys, types, order and values; two floats by
+/// their bits.
+pub fn identical(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.is_f64(), y.is_f64()) {
+            (true, true) => match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+                _ => false,
+            },
+            (false, false) => integer(x) == integer(y) && integer(x).is_some(),
+            _ => false,
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| identical(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, x)| y.get(k).is_some_and(|y| identical(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+fn integer(n: &Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+/// Equal by value: two integers exactly, any other two numbers as binary64
+/// (so `-0.0` is `0.0`), everything else part by part.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (integer(x), integer(y)) {
+            (Some(x), Some(y)) => x == y,
+            _ => match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) => x == y,
+                _ => false,
+            },
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, x)| y.get(k).is_some_and(|y| same(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+// ---- reading the parts the rules align on ----
+
+/// A part of a document: absent (`Ok(None)`), read, or there and unreadable.
+type Part<T> = Result<Option<T>, ()>;
+
+fn part<T>(doc: &Map<String, Value>, key: &str, read: impl Fn(&Value) -> Option<T>) -> Part<T> {
+    match doc.get(key) {
+        None => Ok(None),
+        Some(v) => read(v).map(Some).ok_or(()),
+    }
+}
+
+fn int(v: &Value) -> Option<i64> {
+    v.as_i64()
+}
+
+fn ints(v: &Value) -> Option<Vec<i64>> {
+    v.as_array()?.iter().map(int).collect()
+}
+
+/// A list of integers with no repeat, as a set.
+fn id_set(v: &Value) -> Option<BTreeSet<i64>> {
+    let list = ints(v)?;
+    let set: BTreeSet<i64> = list.iter().copied().collect();
+    (set.len() == list.len()).then_some(set)
+}
+
+/// The keys of an object as integers, all of them.
+fn id_keys(v: &Value) -> Option<BTreeSet<i64>> {
+    v.as_object()?.keys().map(|k| k.parse().ok()).collect()
+}
+
+/// The base clusters: the document's parallel lists, by position.
+#[derive(Clone, Debug, PartialEq)]
+struct Base {
+    ids: Vec<i64>,
+    members: BTreeMap<i64, BTreeSet<i64>>,
+    count: BTreeMap<i64, i64>,
+}
+
+fn read_base(v: &Value) -> Option<Base> {
+    let ids = ints(v.get("id")?)?;
+    let members: Vec<BTreeSet<i64>> = v
+        .get("members")?
+        .as_array()?
+        .iter()
+        .map(id_set)
+        .collect::<Option<_>>()?;
+    let count = ints(v.get("count")?)?;
+    let n = ids.len();
+    let x = v.get("x")?.as_array()?;
+    let y = v.get("y")?.as_array()?;
+    let numbers = x.iter().chain(y).all(Value::is_number);
+    let distinct: BTreeSet<i64> = ids.iter().copied().collect();
+    let pids: usize = members.iter().map(BTreeSet::len).sum();
+    let union: BTreeSet<i64> = members.iter().flatten().copied().collect();
+    (members.len() == n
+        && count.len() == n
+        && x.len() == n
+        && y.len() == n
+        && numbers
+        && distinct.len() == n
+        && union.len() == pids)
+        .then(|| Base {
+            members: ids.iter().copied().zip(members).collect(),
+            count: ids.iter().copied().zip(count).collect(),
+            ids,
+        })
+}
+
+/// A list of groups as id to members; no id twice.
+fn read_groups(v: &Value) -> Option<BTreeMap<i64, BTreeSet<i64>>> {
+    let list = v.as_array()?;
+    let groups: BTreeMap<i64, BTreeSet<i64>> = list
+        .iter()
+        .map(|g| Some((int(g.get("id")?)?, id_set(g.get("members")?)?)))
+        .collect::<Option<_>>()?;
+    let centres = list.iter().all(|g| {
+        g.get("center")
+            .is_none_or(|c| c.as_array().is_some_and(|c| c.iter().all(Value::is_number)))
+    });
+    (groups.len() == list.len() && centres).then_some(groups)
+}
+
+/// `participant_info`: each participant's group, null when unassigned.
+fn read_info(v: &Value) -> Option<BTreeMap<i64, Option<i64>>> {
+    v.as_object()?
+        .iter()
+        .map(|(k, i)| {
+            let group = match i.as_object()?.get("group") {
+                None | Some(Value::Null) => None,
+                Some(g) => Some(int(g)?),
+            };
+            Some((k.parse().ok()?, group))
+        })
+        .collect()
+}
+
+/// One representative comment as the fact reads it.
+type Represents = (i64, Value, bool);
+
+fn read_repness(v: &Value) -> Option<BTreeMap<String, Vec<Represents>>> {
+    v.as_object()?
+        .iter()
+        .map(|(g, list)| {
+            let list = list
+                .as_array()?
+                .iter()
+                .map(|e| {
+                    Some((
+                        int(e.get("tid")?)?,
+                        e.get("repful-for").cloned().unwrap_or(Value::Null),
+                        e.get("best-agree") == Some(&Value::Bool(true)),
+                    ))
+                })
+                .collect::<Option<_>>()?;
+            Some((g.clone(), list))
+        })
+        .collect()
+}
+
+fn read_consensus(v: &Value) -> Option<[Option<Vec<i64>>; 2]> {
+    let list = |d: &str| -> Option<Option<Vec<i64>>> {
+        match v.as_object()?.get(d) {
+            None => Some(None),
+            Some(l) => Some(Some(
+                l.as_array()?
+                    .iter()
+                    .map(|e| int(e.get("tid")?))
+                    .collect::<Option<_>>()?,
+            )),
+        }
+    };
+    Some([list("agree")?, list("disagree")?])
+}
+
+/// The parts of one document the facts and the aligned rules read.
+struct Parts {
+    tids: Part<Vec<i64>>,
+    roster: Part<BTreeSet<i64>>,
+    base: Part<Base>,
+    references: Part<BTreeMap<i64, BTreeSet<i64>>>,
+    direct: Part<BTreeMap<i64, BTreeSet<i64>>>,
+    info: Part<BTreeMap<i64, Option<i64>>>,
+    repness: Part<BTreeMap<String, Vec<Represents>>>,
+    consensus: Part<[Option<Vec<i64>>; 2]>,
+    pca: Part<()>,
+}
+
+impl Parts {
+    fn read(doc: &Map<String, Value>) -> Self {
+        let tids = part(doc, "tids", |v| {
+            let t = ints(v)?;
+            (t.iter().collect::<BTreeSet<_>>().len() == t.len()).then_some(t)
+        });
+        let n = tids.as_ref().ok().cloned().flatten().map(|t| t.len());
+        Self {
+            pca: part(doc, "pca", |v| read_pca(v, n)),
+            tids,
+            roster: part(doc, "user-vote-counts", id_keys),
+            base: part(doc, "base-clusters", read_base),
+            references: part(doc, "group-clusters", read_groups),
+            direct: part(doc, "group_clusters", read_groups),
+            info: part(doc, "participant_info", read_info),
+            repness: part(doc, "repness", read_repness),
+            consensus: part(doc, "consensus", read_consensus),
+        }
+    }
+
+    /// The first part that is there and cannot be read.
+    fn unreadable(&self) -> Option<&'static str> {
+        [
+            ("tids", self.tids.is_err()),
+            ("pca", self.pca.is_err()),
+            ("user-vote-counts", self.roster.is_err()),
+            ("base-clusters", self.base.is_err()),
+            ("group-clusters", self.references.is_err()),
+            ("group_clusters", self.direct.is_err()),
+            ("participant_info", self.info.is_err()),
+            ("repness", self.repness.is_err()),
+            ("consensus", self.consensus.is_err()),
+        ]
+        .into_iter()
+        .find_map(|(name, bad)| bad.then_some(name))
+    }
+
+    /// Each copy of the groups as participant to group (a participant in no
+    /// group is not listed); none when a part it needs cannot be read or a
+    /// participant is in two groups.
+    fn copies(&self) -> Option<Copies> {
+        let assign = |groups: &BTreeMap<i64, BTreeSet<i64>>,
+                      members: &dyn Fn(i64) -> Option<Vec<i64>>| {
+            let mut out: BTreeMap<i64, i64> = BTreeMap::new();
+            for (g, ids) in groups {
+                for id in ids {
+                    for pid in members(*id)? {
+                        if out.insert(pid, *g).is_some() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(out)
+        };
+        let base = self.base.as_ref().ok()?;
+        let expanded = match self.references.as_ref().ok()? {
+            None => None,
+            Some(groups) => Some(assign(groups, &|id| {
+                Some(base.as_ref()?.members.get(&id)?.iter().copied().collect())
+            })?),
+        };
+        let direct = match self.direct.as_ref().ok()? {
+            None => None,
+            Some(groups) => Some(assign(groups, &|pid| Some(vec![pid]))?),
+        };
+        Some(Copies {
+            roster: self.roster.as_ref().ok()?.clone().unwrap_or_default(),
+            expanded,
+            direct,
+            info: self.info.as_ref().ok()?.clone(),
+        })
+    }
+
+    /// The copy that disagrees with another, or names a participant the
+    /// roster does not: Python's document must not.
+    fn inconsistent(&self) -> Option<&'static str> {
+        let Some(c) = self.copies() else {
+            return Some("group-clusters");
+        };
+        let claimed = c.expanded.iter().chain(&c.direct).flat_map(|m| m.keys());
+        if claimed
+            .chain(c.info.iter().flat_map(|m| m.keys()))
+            .any(|p| !c.roster.contains(p))
+        {
+            return Some("user-vote-counts");
+        }
+        if let (Some(e), Some(d)) = (&c.expanded, &c.direct)
+            && e != d
+        {
+            return Some("group_clusters");
+        }
+        let groups = c.expanded.as_ref().or(c.direct.as_ref());
+        if let (Some(info), Some(groups)) = (&c.info, groups)
+            && info.iter().any(|(pid, g)| groups.get(pid).copied() != *g)
+        {
+            return Some("participant_info");
+        }
+        None
+    }
+}
+
+/// The copies of the groups in one document.
+#[derive(PartialEq)]
+struct Copies {
+    roster: BTreeSet<i64>,
+    expanded: Option<BTreeMap<i64, i64>>,
+    direct: Option<BTreeMap<i64, i64>>,
+    info: Option<BTreeMap<i64, Option<i64>>>,
+}
+
+fn read_pca(v: &Value, n: Option<usize>) -> Option<()> {
+    let row = |r: &Value| -> bool {
+        r.as_array()
+            .is_some_and(|r| r.iter().all(Value::is_number) && n.is_none_or(|n| r.len() == n))
+    };
+    let rows = |k: &str| -> bool {
+        v.get(k)
+            .is_none_or(|rows| rows.as_array().is_some_and(|rows| rows.iter().all(row)))
+    };
+    let flat = |k: &str| v.get(k).is_none_or(row);
+    (v.is_object()
+        && flat("center")
+        && flat("comment-extremity")
+        && rows("comps")
+        && rows("comment-projection"))
+    .then_some(())
+}
+
+// ---- the facts ----
+
+fn facts(pd: &Map<String, Value>, rd: &Map<String, Value>, p: &Parts, r: &Parts) -> Facts {
+    /// Python's part and the Rust's, seen through `f`: equal, or both absent.
+    fn by<T, U: PartialEq>(p: &Part<T>, r: &Part<T>, f: impl Fn(&T) -> U) -> Option<bool> {
+        Some(match (p, r) {
+            (Ok(p), Ok(r)) => p.as_ref().map(&f) == r.as_ref().map(&f),
+            _ => false,
+        })
+    }
+    let groups = match (p.copies(), r.copies()) {
+        (Some(p), Some(r)) => Some(
+            p.roster == r.roster
+                && p.expanded == r.expanded
+                && p.direct == r.direct
+                && (p.info.is_none() || r.info.is_none() || p.info == r.info),
+        ),
+        _ => Some(false),
+    };
+    let columns = match (pd.get("votes-base"), rd.get("votes-base")) {
+        (Some(p), Some(r)) => same(p, r),
+        (p, r) => p.is_none() && r.is_none(),
+    };
+    Facts {
+        groups,
+        repness: by(&p.repness, &r.repness, Clone::clone),
+        consensus_agree: by(&p.consensus, &r.consensus, |c| c[0].clone()),
+        consensus_disagree: by(&p.consensus, &r.consensus, |c| c[1].clone()),
+        base_ids: by(&p.base, &r.base, |b| b.ids.clone()),
+        base_members: by(&p.base, &r.base, |b| b.members.clone()),
+        base_counts: by(&p.base, &r.base, |b| b.count.clone()),
+        base_references: by(&p.references, &r.references, Clone::clone),
+        vote_columns: Some(columns),
+    }
+}
+
+// ---- the fields ----
+
+/// How the numbers and the other values under a path are judged.
+#[derive(Clone, Copy)]
+struct Class {
+    /// The rule a value other than a bounded float fails.
+    rule: Rule,
+    /// The bound of a float, with the rule it fails.
+    bound: Option<(Bound, Rule)>,
+    family: Option<Family>,
+}
+
+const EXACT: Class = Class {
+    rule: Rule::Exact,
+    bound: None,
+    family: None,
+};
+
+fn classify(path: &[String]) -> Class {
+    let at = |i: usize| path.get(i).map_or("", String::as_str);
+    let last = path.last().map_or("", String::as_str);
+    let statistic = |rule| Class {
+        rule,
+        bound: Some((STATISTIC, Rule::StatisticBound)),
+        family: Some(Family::ListStatistics),
+    };
+    match at(0) {
+        "proj" => Class {
+            rule: Rule::Exact,
+            bound: Some((AXIS, Rule::AxisBound)),
+            family: Some(Family::Proj),
+        },
+        "participant_info" if at(2) == "group_correlations" => Class {
+            rule: Rule::Exact,
+            bound: Some((CORRELATION, Rule::CorrelationBound)),
+            family: Some(Family::Correlations),
+        },
+        "participant_info" if at(2) == "group" => Class {
+            rule: Rule::Groups,
+            ..EXACT
+        },
+        // A participant on one side only: the correlations no longer align.
+        "participant_info" if path.len() <= 2 => Class {
+            family: Some(Family::Correlations),
+            ..EXACT
+        },
+        "repness" if matches!(last, "tid" | "repful-for" | "best-agree") => {
+            statistic(Rule::Repness)
+        }
+        "repness" | "repness_full" => statistic(Rule::Exact),
+        "consensus" if last == "tid" && at(1) == "agree" => statistic(Rule::ConsensusAgree),
+        "consensus" if last == "tid" && at(1) == "disagree" => statistic(Rule::ConsensusDisagree),
+        "consensus" => statistic(Rule::Exact),
+        "votes-base" => Class {
+            rule: Rule::VoteColumns,
+            ..EXACT
+        },
+        "group-aware-consensus" => Class {
+            family: Some(Family::GroupAwareConsensus),
+            ..EXACT
+        },
+        _ => EXACT,
+    }
+}
+
+/// A key as it is written in a field: the key itself when it is a name of
+/// the document's own (letters, `_` and `-`), `*` when it is an id or
+/// anything else.
+fn segment(key: &str) -> String {
+    let named = !key.is_empty()
+        && key.len() <= 40
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-');
+    if named {
+        key.to_owned()
+    } else {
+        "*".to_owned()
+    }
+}
+
+struct Walk {
+    failures: Vec<Failure>,
+    maxima: Maxima,
+}
+
+impl Walk {
+    fn fail(&mut self, rule: Rule, path: &[String]) {
+        self.failures.push(Failure {
+            rule,
+            field: path.join("."),
+        });
+    }
+
+    fn document(&mut self, r: &Map<String, Value>, p: &Map<String, Value>, rr: &Parts, pr: &Parts) {
+        let skip = |k: &str| k == "math_tick" || k == PRIORITIES;
+        let mut keys: Vec<&str> = ORDER.to_vec();
+        let others: BTreeSet<&str> = r
+            .keys()
+            .chain(p.keys())
+            .map(String::as_str)
+            .filter(|k| !ORDER.contains(k))
+            .collect();
+        keys.extend(others);
+        let keys: Vec<&str> = keys.into_iter().filter(|k| !skip(k)).collect();
+        // The keys first: a key one side has and the other has not.
+        for key in &keys {
+            if r.contains_key(*key) != p.contains_key(*key) {
+                let path = [segment(key)];
+                self.fail(Rule::Keys, &path);
+                self.maxima.lose(classify(&path).family);
+                match *key {
+                    "pca" => {
+                        for f in [
+                            Family::PcaCenter,
+                            Family::Components,
+                            Family::CommentProjection,
+                            Family::CommentExtremity,
+                        ] {
+                            self.maxima.lose(Some(f));
+                        }
+                    }
+                    "base-clusters" => self.maxima.lose(Some(Family::BaseXy)),
+                    "group-clusters" | "group_clusters" => {
+                        self.maxima.lose(Some(Family::GroupCenters))
+                    }
+                    "consensus" | "repness_full" => self.maxima.lose(Some(Family::ListStatistics)),
+                    _ => {}
+                }
+            }
+        }
+        for key in keys {
+            let (Some(rv), Some(pv)) = (r.get(key), p.get(key)) else {
+                continue;
+            };
+            let mut path = vec![segment(key)];
+            match key {
+                "pca" => self.pca(rv, pv, rr, pr),
+                "base-clusters" => self.base(rv, pv),
+                "group-clusters" => self.groups(key, rv, pv, Rule::BaseReferences),
+                "group_clusters" => self.groups(key, rv, pv, Rule::Groups),
+                "moderation" => self.moderation(rv, pv),
+                k if SETS.contains(&k) => self.set(&path, rv, pv),
+                _ => self.value(&mut path, rv, pv),
+            }
+        }
+    }
+
+    /// Two values under `path`, by the class of each part.
+    fn value(&mut self, path: &mut Vec<String>, r: &Value, p: &Value) {
+        let class = classify(path);
+        match (r, p) {
+            (Value::Object(r), Value::Object(p)) => {
+                if class.family == Some(Family::ListStatistics)
+                    && ["tid", "comment_id", "gid", "group_id"]
+                        .iter()
+                        .any(|k| r.get(*k) != p.get(*k))
+                {
+                    // Another comment at this place: the statistics no
+                    // longer align by comment.
+                    self.maxima.lose(class.family);
+                }
+                let keys: BTreeSet<&String> = r.keys().chain(p.keys()).collect();
+                for key in keys {
+                    path.push(segment(key));
+                    match (r.get(key), p.get(key)) {
+                        (Some(r), Some(p)) => self.value(path, r, p),
+                        _ => {
+                            let class = classify(path);
+                            self.fail(class.rule, path);
+                            self.maxima.lose(class.family);
+                        }
+                    }
+                    path.pop();
+                }
+            }
+            (Value::Array(r), Value::Array(p)) => {
+                if r.len() != p.len() {
+                    self.fail(class.rule, path);
+                    self.maxima.lose(class.family);
+                    return;
+                }
+                path.push("*".into());
+                for (r, p) in r.iter().zip(p) {
+                    self.value(path, r, p);
+                }
+                path.pop();
+            }
+            (Value::Number(r), Value::Number(p)) => self.number(path, class, r, p),
+            _ => {
+                if r != p {
+                    self.fail(class.rule, path);
+                    if std::mem::discriminant(r) != std::mem::discriminant(p) {
+                        self.maxima.lose(class.family);
+                    }
+                }
+            }
+        }
+    }
+
+    fn number(&mut self, path: &[String], class: Class, r: &Number, p: &Number) {
+        if let (Some(a), Some(b)) = (integer(r), integer(p)) {
+            if a != b {
+                self.fail(class.rule, path);
+            }
+            return;
+        }
+        let (Some(a), Some(b)) = (r.as_f64(), p.as_f64()) else {
+            self.fail(class.rule, path);
+            self.maxima.lose(class.family);
+            return;
+        };
+        self.maxima.record(class.family, (a - b).abs());
+        let holds = match class.bound {
+            Some((bound, _)) => bound.holds(a, b),
+            None => a == b,
+        };
+        if !holds {
+            self.fail(class.bound.map_or(class.rule, |(_, rule)| rule), path);
+        }
+    }
+
+    /// Two numbers by a bound, recorded in a family.
+    fn bounded(
+        &mut self,
+        field: &str,
+        family: Family,
+        bound: Bound,
+        rule: Rule,
+        r: &Value,
+        p: &Value,
+    ) {
+        let path = [field.to_owned()];
+        let class = Class {
+            rule: Rule::Exact,
+            bound: Some((bound, rule)),
+            family: Some(family),
+        };
+        match (r.as_number(), p.as_number()) {
+            (Some(r), Some(p)) => self.number(&path, class, r, p),
+            _ => {
+                self.fail(rule, &path);
+                self.maxima.lose(Some(family));
+            }
+        }
+    }
+
+    /// The PCA: its lists are by comment, matched through each document's own
+    /// `tids`.
+    fn pca(&mut self, r: &Value, p: &Value, rr: &Parts, pr: &Parts) {
+        let families = [
+            ("center", Family::PcaCenter, STATISTIC, Rule::StatisticBound),
+            (
+                "comment-extremity",
+                Family::CommentExtremity,
+                AXIS,
+                Rule::AxisBound,
+            ),
+            ("comps", Family::Components, AXIS, Rule::AxisBound),
+            (
+                "comment-projection",
+                Family::CommentProjection,
+                AXIS,
+                Rule::AxisBound,
+            ),
+        ];
+        let lose_all = |w: &mut Self| {
+            for (_, f, _, _) in families {
+                w.maxima.lose(Some(f));
+            }
+        };
+        let (Some(ro), Some(po)) = (r.as_object(), p.as_object()) else {
+            self.fail(Rule::Shape, &["pca".to_owned()]);
+            lose_all(self);
+            return;
+        };
+        if rr.pca.is_err() {
+            self.fail(Rule::Shape, &["pca".to_owned()]);
+            lose_all(self);
+            return;
+        }
+        // Comment at position in Python's -> position in the Rust's.
+        let empty = Vec::new();
+        let rt = rr
+            .tids
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .unwrap_or(&empty);
+        let pt = pr
+            .tids
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .unwrap_or(&empty);
+        let at: BTreeMap<i64, usize> = rt.iter().enumerate().map(|(i, t)| (*t, i)).collect();
+        let aligned: Option<Vec<usize>> = pt.iter().map(|t| at.get(t).copied()).collect();
+        let aligned = aligned.filter(|a| a.len() == rt.len());
+        // Python's order of the PCA's keys, then any other by name.
+        let named = ["center", "comps", "comment-projection", "comment-extremity"];
+        let others: BTreeSet<&str> = ro
+            .keys()
+            .chain(po.keys())
+            .map(String::as_str)
+            .filter(|k| !named.contains(k))
+            .collect();
+        for key in named.into_iter().chain(others) {
+            if !ro.contains_key(key) && !po.contains_key(key) {
+                continue;
+            }
+            let path = vec!["pca".to_owned(), segment(key)];
+            let (Some(rv), Some(pv)) = (ro.get(key), po.get(key)) else {
+                self.fail(Rule::Keys, &path);
+                if let Some((_, f, _, _)) = families.iter().find(|(k, ..)| *k == key) {
+                    self.maxima.lose(Some(*f));
+                }
+                continue;
+            };
+            let Some((_, family, bound, rule)) = families.iter().find(|(k, ..)| *k == key).copied()
+            else {
+                let mut path = path;
+                self.value(&mut path, rv, pv);
+                continue;
+            };
+            let field = path.join(".");
+            let Some(aligned) = &aligned else {
+                self.fail(Rule::Exact, &path);
+                self.maxima.lose(Some(family));
+                continue;
+            };
+            let rows = |v: &Value| -> Vec<Value> {
+                match key {
+                    "comps" | "comment-projection" => v.as_array().cloned().unwrap_or_default(),
+                    _ => vec![v.clone()],
+                }
+            };
+            let (rrows, prows) = (rows(rv), rows(pv));
+            if rrows.len() != prows.len() {
+                self.fail(rule, &path);
+                self.maxima.lose(Some(family));
+                continue;
+            }
+            for (rrow, prow) in rrows.iter().zip(&prows) {
+                let (Some(rrow), Some(prow)) = (rrow.as_array(), prow.as_array()) else {
+                    continue;
+                };
+                for (j, pvalue) in prow.iter().enumerate() {
+                    match aligned.get(j).and_then(|i| rrow.get(*i)) {
+                        Some(rvalue) => self.bounded(&field, family, bound, rule, rvalue, pvalue),
+                        None => {
+                            self.fail(rule, &path);
+                            self.maxima.lose(Some(family));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The base clusters: ids in order, then each cluster by id.
+    fn base(&mut self, r: &Value, p: &Value) {
+        let path = |k: &str| vec!["base-clusters".to_owned(), k.to_owned()];
+        let (Some(rb), Some(pb)) = (read_base(r), read_base(p)) else {
+            self.fail(Rule::Shape, &path("*"));
+            self.maxima.lose(Some(Family::BaseXy));
+            return;
+        };
+        if rb.ids != pb.ids {
+            self.fail(Rule::BaseIds, &path("id"));
+        }
+        let ids: BTreeSet<i64> = pb.ids.iter().copied().collect();
+        if rb.ids.iter().copied().collect::<BTreeSet<i64>>() != ids {
+            self.fail(Rule::BaseMembers, &path("members"));
+            self.maxima.lose(Some(Family::BaseXy));
+        }
+        if rb.members != pb.members {
+            self.fail(Rule::BaseMembers, &path("members"));
+        }
+        if rb.count != pb.count {
+            self.fail(Rule::BaseCounts, &path("count"));
+        }
+        let position = |b: &Base, id: i64| b.ids.iter().position(|i| *i == id);
+        for axis in ["x", "y"] {
+            let field = path(axis).join(".");
+            for (j, id) in pb.ids.iter().enumerate() {
+                if let (Some(i), Some(rv), Some(pv)) =
+                    (position(&rb, *id), r.get(axis), p.get(axis))
+                    && let (Some(rv), Some(pv)) = (rv.get(i), pv.get(j))
+                {
+                    self.bounded(&field, Family::BaseXy, AXIS, Rule::AxisBound, rv, pv);
+                }
+            }
+        }
+        let named = ["id", "members", "x", "y", "count"];
+        if let (Some(ro), Some(po)) = (r.as_object(), p.as_object()) {
+            let keys: BTreeSet<&String> = ro
+                .keys()
+                .chain(po.keys())
+                .filter(|k| !named.contains(&k.as_str()))
+                .collect();
+            for key in keys {
+                let mut kp = path(&segment(key));
+                match (ro.get(key), po.get(key)) {
+                    (Some(rv), Some(pv)) => self.value(&mut kp, rv, pv),
+                    _ => self.fail(Rule::Keys, &kp),
+                }
+            }
+        }
+    }
+
+    /// One copy of the groups, by id: members as a set, the centre within
+    /// the axis bound, anything else exactly.
+    fn groups(&mut self, key: &str, r: &Value, p: &Value, members: Rule) {
+        let path = |k: &str| vec![key.to_owned(), k.to_owned()];
+        let by_id = |v: &Value| -> Option<BTreeMap<i64, Map<String, Value>>> {
+            v.as_array()?
+                .iter()
+                .map(|g| Some((int(g.get("id")?)?, g.as_object()?.clone())))
+                .collect()
+        };
+        let (Some(rg), Some(pg), Some(_), Some(_)) =
+            (by_id(r), by_id(p), read_groups(r), read_groups(p))
+        else {
+            self.fail(Rule::Shape, &path("*"));
+            self.maxima.lose(Some(Family::GroupCenters));
+            return;
+        };
+        if rg.keys().ne(pg.keys()) {
+            self.fail(members, &path("id"));
+            self.maxima.lose(Some(Family::GroupCenters));
+        }
+        for (id, pgroup) in &pg {
+            let Some(rgroup) = rg.get(id) else { continue };
+            let keys: BTreeSet<&String> = rgroup.keys().chain(pgroup.keys()).collect();
+            for k in keys {
+                let field = path(&segment(k));
+                match (rgroup.get(k), pgroup.get(k)) {
+                    (Some(rv), Some(pv)) => match k.as_str() {
+                        "id" => {}
+                        "members" => {
+                            if id_set(rv) != id_set(pv) {
+                                self.fail(members, &field);
+                            }
+                        }
+                        "center" => {
+                            let (rc, pc) = (rv.as_array(), pv.as_array());
+                            match (rc, pc) {
+                                (Some(rc), Some(pc)) if rc.len() == pc.len() => {
+                                    for (rv, pv) in rc.iter().zip(pc) {
+                                        self.bounded(
+                                            &field.join("."),
+                                            Family::GroupCenters,
+                                            AXIS,
+                                            Rule::AxisBound,
+                                            rv,
+                                            pv,
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    self.fail(Rule::AxisBound, &field);
+                                    self.maxima.lose(Some(Family::GroupCenters));
+                                }
+                            }
+                        }
+                        _ => {
+                            let mut field = field;
+                            self.value(&mut field, rv, pv);
+                        }
+                    },
+                    _ => {
+                        self.fail(Rule::Keys, &field);
+                        if k == "center" {
+                            self.maxima.lose(Some(Family::GroupCenters));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `moderation`: its three lists of comments as sets; the participants'
+    /// list is not compared.
+    fn moderation(&mut self, r: &Value, p: &Value) {
+        let (Some(ro), Some(po)) = (r.as_object(), p.as_object()) else {
+            let mut path = vec!["moderation".to_owned()];
+            self.value(&mut path, r, p);
+            return;
+        };
+        let keys: BTreeSet<&String> = ro
+            .keys()
+            .chain(po.keys())
+            .filter(|k| *k != "mod_out_ptpts")
+            .collect();
+        for key in keys {
+            let mut path = vec!["moderation".to_owned(), segment(key)];
+            match (ro.get(key), po.get(key)) {
+                (Some(rv), Some(pv)) if key.ends_with("_tids") => self.set(&path, rv, pv),
+                (Some(rv), Some(pv)) => self.value(&mut path, rv, pv),
+                _ => self.fail(Rule::Keys, &path),
+            }
+        }
+    }
+
+    /// Two lists as sets (with their repeats); anything else exactly.
+    fn set(&mut self, path: &[String], r: &Value, p: &Value) {
+        let sorted = |v: &Value| -> Option<Vec<i64>> {
+            let mut list = ints(v)?;
+            list.sort_unstable();
+            Some(list)
+        };
+        let holds = match (sorted(r), sorted(p)) {
+            (Some(a), Some(b)) => a == b,
+            _ => same(r, p),
+        };
+        if !holds {
+            self.fail(Rule::Sets, path);
+        }
+    }
+}

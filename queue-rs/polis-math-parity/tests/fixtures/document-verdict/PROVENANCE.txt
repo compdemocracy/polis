@@ -1,0 +1,74 @@
+Inputs that readers of the Rust math built to part it from the Python engine,
+each with the whole math_main document the Python engine stores for it, per
+update: what tests/document_verdict.rs judges with the document verdict
+(src/document_verdict.rs). Generated votes only; the conversation id written
+in every document (4242) is made up.
+
+The cases (cases.txt: name, the cumulative vote counts at which an update is
+cut, and whether every update was given a moderation poll with nothing
+moderated):
+  ids-exchanged            five participants, four comments, nine votes in two
+                           updates: two participants who shared a base cluster
+                           part at the ninth vote, and the two engines give the
+                           two new clusters each other's id
+  nine-patterns            nine participants, two comments, every pattern of
+                           agree, disagree and pass once, one update: one
+                           participant is exactly as far from both centres a
+                           cold k-means of two groups starts from, and the two
+                           engines put it in different groups
+  one-direction            three participants, two comments, votes that vary in
+                           one direction only, in two updates (five votes, then
+                           the sixth)
+  slow-second-component    44 participants, 27 comments, four latent groups,
+                           358 votes in five updates: the power iteration for
+                           the second component stops at another product in
+                           the two engines at the fourth update
+  group-partition          three participants, two comments, six votes, one
+                           update: the two engines' two groups hold different
+                           participants
+  base-labels              four participants, three comments, seven votes in
+                           three updates: base cluster ids exchanged
+  base-labels-9-votes      six participants, six comments, nine votes in two
+                           updates: base cluster ids exchanged
+  two-member-split         six participants, three comments, 13 votes in three
+                           updates: a two-member base cluster parts and the
+                           ids are exchanged, with ids that are not the
+                           clusters' positions
+  second-component-zero    three participants, four comments, eight votes, one
+                           update: votes in one direction only; Python stores
+                           zeros for the second component and the Rust a copy
+                           of the first
+  slow-power-iteration     five participants, four comments, 14 votes in two
+                           updates: the second component differs past the
+                           tolerance
+  components-swapped       21 votes in three updates: after a warm start Python
+                           stores its two components in the other order
+
+Each <name>.csv is the votes, in the public export's columns and its sign
+(agree = +1), one second apart in the order they were cast. Each <name>.json
+is the recording, in the form polis-math-outputs/tests/fixtures/document/
+describes in its PROVENANCE.txt (an object as {"o": [[key, value], ...]}, a
+float as {"f": its 16 hex digits}), made by that folder's recorder, unchanged:
+the Python engine's own functions in the order of the poller's cold path, the
+document as the writer makes it, through the service's encoder and back. No
+vote is written anywhere.
+
+Engine: delphi/polismath at the commit this folder was added on.
+Platform (recorded 2026-12-23): a local Delphi image, Linux aarch64, Python
+3.12.16, numpy 1.26.4, pandas 2.3.3, scipy 1.16.3, scikit-learn 1.7.2 (the
+versions the run printed), one BLAS thread, no network. Which engine wins a
+tie here is this platform's: another BLAS kernel can decide it otherwise, and
+tests/document_verdict.rs holds the verdicts of these recordings, not of
+every platform's.
+
+Regenerate (from the repository root, in an environment with the pinned
+packages; math_tick is the engine's wall clock, so a regenerated recording
+has new checksums):
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+  R=math-rs/polis-math-outputs/tests/fixtures/document/make_document_witness.py
+  D=math-rs/polis-math-parity/tests/fixtures/document-verdict
+  while read name cuts poll; do
+    if [ "$poll" = poll-every ]; then P=--poll-every; else P=; fi
+    python -I $R --delphi delphi --votes-csv $D/$name.csv --cuts $cuts $P --out $D/$name.json
+  done < $D/cases.txt
+  (cd $D && shasum -a 256 -c SHA256SUMS)
