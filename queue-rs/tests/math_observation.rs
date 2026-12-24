@@ -1089,6 +1089,56 @@ fn an_update_passed_over_seeds_the_chains_again_from_pythons_finished_result() {
     }
 }
 
+/// A vote on a comment new to the conversation, with `created` at or below
+/// update 4's T, commits after Python read update 4 and before the PCA job
+/// of the seed at update 4 (update 3 passed over) reads the votes. The
+/// fold then holds a comment Python's document does not. The seed is still
+/// Python's finished result: the document's values for its comments, bit
+/// for bit, and the new comment aligned by its id (`steps::completed_pca`);
+/// every job of the update succeeds, and the chain goes on at update 5.
+#[test]
+fn a_late_vote_on_a_comment_the_seed_does_not_hold_is_aligned_and_the_chain_goes_on() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    r.python_writes(3, |_| {});
+    r.python_writes(4, |_| {});
+    let s = settings(&[ZID]);
+    assert_eq!(r.w.admit(&s).unwrap().admitted().len(), 1);
+    let mut late = export_votes(VW_VOTES)[0];
+    late.tid = Tid(999_999);
+    late.created = r.cuts[3];
+    r.db.store_votes(&[late]);
+    let before = r.lines.lock().unwrap().len();
+    drive(&mut r.w, &s, 3);
+    let (m, _) = r.db.bound(MathKind::Pca, 4);
+    assert!(m.completes_a_seed());
+    let pca = read_pca(&r.db.result(MathKind::Pca, 4).output).unwrap();
+    let seed = seed_from_document(&r.documents[3]).unwrap().pca;
+    let n = seed.order.cols.len();
+    assert_eq!(pca.order.cols[..n], seed.order.cols[..]);
+    assert_eq!(pca.order.cols[n..], [Tid(999_999)]);
+    assert_eq!(pca.pca.center[..n], seed.pca.center[..]);
+    for (got, doc) in pca.pca.comps.iter().zip(&seed.pca.comps) {
+        assert_eq!(got[..n], doc[..]);
+        assert_eq!(got[n..], [1.0]);
+    }
+    let kmeans = read_kmeans(&r.db.result(MathKind::Kmeans, 4).output).unwrap();
+    assert_eq!(kmeans, seed_from_document(&r.documents[3]).unwrap().kmeans);
+    let lines: Vec<Value> = r.lines.lock().unwrap()[before..]
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["math_tick"], 4, "{}", lines[0]);
+    assert_ne!(lines[0]["verdict"], "not_compared", "{}", lines[0]);
+    let line = r.update(5, |_| {});
+    assert_eq!(
+        line["chain"], lines[0]["chain"],
+        "the chain goes on: {line}"
+    );
+    assert_eq!(line["updates_since_seed"], 1, "{line}");
+}
+
 /// A conversation that Python updates faster than its chains follow: every
 /// second update is written and passed over. The next admission seeds again
 /// (an update was passed over; at 5, 7 and 9 the row order had parted too),

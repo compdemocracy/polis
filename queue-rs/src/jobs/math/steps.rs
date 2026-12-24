@@ -20,10 +20,12 @@
 //! **A seed after a gap is stored, not run.** The first PCA and k-means jobs
 //! of a chain seeded again after updates passed over
 //! (`Manifest::completes_a_seed`) store the seed itself as their result:
-//! the document's centre and components over the fold's order (refused,
-//! `math_seed_columns_differ`, when the fold's columns are not the
-//! document's), and its base clusters and grouping at Python's k. Nothing is
-//! computed for that update; the chain's next job computes the next one.
+//! the document's centre and components over the fold's order, and its base
+//! clusters and grouping at Python's k. Nothing is computed for that update;
+//! the chain's next job computes the next one. The fold keeps the document's
+//! comments as the first of its columns; a comment it appends (a vote at or
+//! below T that committed after Python read) is aligned by comment id:
+//! [`completed_pca`].
 //!
 //! **Refuses a different multiset of votes.** A late vote with `created`
 //! at or below T can commit between two steps' reads. A k-means or
@@ -79,7 +81,7 @@ use polis_pca_kmeans::state::{
     PcaOutput, read_kmeans, read_pca, write_kmeans, write_pca, write_repness,
 };
 use polis_pca_kmeans::{
-    Pid, Seed, Tid, first_fold_rows, fold, pca, project, row_order_agrees, seed_from_document,
+    Pca, Pid, Seed, Tid, first_fold_rows, fold, pca, project, row_order_agrees, seed_from_document,
 };
 use postgres::{Client, IsolationLevel};
 use serde::{Deserialize, Serialize};
@@ -331,6 +333,58 @@ pub struct MathStep {
 
 fn permanent(code: &str) -> StepFailure {
     StepFailure::permanent(code)
+}
+
+/// A seed after a gap stored as this update's PCA, over `matrix` (the fold
+/// of this update's votes in the seed's order): the document's centre and
+/// components, bit for bit, for every comment the document holds. The fold
+/// keeps those comments as the first of its columns, in the document's
+/// order, and appends any other comment voted on at or below T (a vote that
+/// committed after Python read: Python's update does not hold it). Such a
+/// comment is aligned by its id: its component values are 1.0 (0.0 in a
+/// component that is all zeros), which is what the next update's power
+/// iteration pads a comment added since with (`polis_pca_kmeans::pca`), so
+/// the next update starts from exactly the vectors a chain that held the
+/// document would; and its centre is the column's mean over this matrix, as
+/// this update's PCA gives it (the centre depends on no start vector, and no
+/// later update reads a stored one). A document with no PCA computed yet is
+/// stored as it is: the next update starts cold, as Python's does.
+fn completed_pca(matrix: &polis_pca_kmeans::Matrix, seed: &PcaOutput) -> Result<Pca, StepFailure> {
+    let doc = &seed.pca;
+    let n = seed.order.cols.len();
+    let m = matrix.n_cols();
+    // The fold's own rule (its order keeps the previous one's columns first):
+    // a broken invariant, never a vote.
+    if !matrix.cols().starts_with(&seed.order.cols) {
+        return Err(permanent("math_fold_order_differs"));
+    }
+    if m == n || (doc.center.is_empty() && doc.comps.is_empty()) {
+        return Ok(doc.clone());
+    }
+    let prefix = |values: &[f64]| -> Result<Vec<f64>, StepFailure> {
+        values
+            .get(..n)
+            .map(<[f64]>::to_vec)
+            .ok_or_else(|| permanent("math_seed_refused"))
+    };
+    let own = pca(matrix, &[]).center;
+    let mut center = prefix(&doc.center)?;
+    center.extend(own.iter().skip(n).copied());
+    let comps = doc
+        .comps
+        .iter()
+        .map(|c| {
+            let pad = if c.iter().any(|x| *x != 0.0) {
+                1.0
+            } else {
+                0.0
+            };
+            let mut aligned = prefix(c)?;
+            aligned.resize(m, pad);
+            Ok(aligned)
+        })
+        .collect::<Result<_, StepFailure>>()?;
+    Ok(Pca { center, comps })
 }
 
 /// Aligns a superseded PCA result's components from `from.order.cols` to
@@ -605,19 +659,14 @@ impl MathStep {
                 let matrix = fold(&previous.order, votes, &b.moderated_out);
                 // A seed after a gap is Python's finished result: its centre
                 // and components are stored as they are, over the matrix's
-                // order, and no iteration runs. Its columns must be the
-                // document's; else the document is not of these votes.
+                // order, and no iteration runs; a comment the document does
+                // not hold is aligned by its id (`completed_pca`).
                 // After any other re-seed the iteration starts where
                 // Python's did: from the components the superseded chain last
                 // stored, aligned from that chain's column order to this
                 // matrix's.
                 let this = match &b.pca_start {
-                    _ if b.completes => {
-                        if matrix.cols() != previous.order.cols.as_slice() {
-                            return Err(permanent("math_seed_columns_differ"));
-                        }
-                        previous.pca
-                    }
+                    _ if b.completes => completed_pca(&matrix, &previous)?,
                     Some(bytes) => {
                         let from =
                             read_pca(bytes).map_err(|_| permanent("math_pca_start_unreadable"))?;
@@ -975,12 +1024,79 @@ mod tests {
         // Over the fold's order: the document's columns, and every row.
         assert_eq!(got.order.cols, vec![Tid(2), Tid(3), Tid(0), Tid(1)]);
         assert_eq!(got.order.rows, (0..6).map(Pid).collect::<Vec<_>>());
-        // A comment voted on that the document does not hold: refused.
-        let (got, _) = completed_pca_step(&[2, 3, 0, 1], matrix_votes(true));
-        let Err(e) = got else {
-            panic!("a fold with a column the document lacks must be refused");
+    }
+
+    /// A vote at or below T on a comment Python's update does not hold
+    /// (committed after Python read): the seed is still stored, the
+    /// document's values bit for bit for its comments, the new comment
+    /// aligned by its id, and the next update's PCA from it is bit for bit
+    /// the one from the document's own components.
+    #[test]
+    fn a_seed_completed_after_a_gap_aligns_a_comment_the_document_does_not_hold() {
+        let (got, seed) = completed_pca_step(&[2, 3, 0, 1], matrix_votes(true));
+        let Ok(got) = got else {
+            panic!("a completed seed with a comment the document lacks must be stored");
         };
-        assert_eq!(e, permanent("math_seed_columns_differ"));
+        let doc = &seed.pca.pca;
+        assert_eq!(got.order.cols, vec![Tid(2), Tid(3), Tid(0), Tid(1), Tid(4)]);
+        assert_eq!(got.pca.center[..4], doc.center[..]);
+        assert_eq!(
+            comp_bits(
+                &got.pca
+                    .comps
+                    .iter()
+                    .map(|c| c[..4].to_vec())
+                    .collect::<Vec<_>>()
+            ),
+            comp_bits(&doc.comps)
+        );
+        assert!(got.pca.comps.iter().all(|c| c[4] == 1.0));
+        // The new comment's centre is this matrix's column mean.
+        let matrix = fold(&got.order, &matrix_votes(true), &BTreeSet::new());
+        assert_eq!(got.pca.center[4], pca(&matrix, &[]).center[4]);
+        // The next update: one more vote on a comment new to both.
+        let mut next = matrix_votes(true);
+        next.push(Vote {
+            pid: Pid(0),
+            tid: Tid(9),
+            choice: VoteChoice::Agree,
+            created: 1_000,
+        });
+        let next = fold(&got.order, &next, &BTreeSet::new());
+        let from_stored = pca(&next, &got.pca.comps);
+        let from_document = pca(&next, &doc.comps);
+        assert_eq!(from_stored, from_document);
+        assert_eq!(
+            comp_bits(&from_stored.comps),
+            comp_bits(&from_document.comps)
+        );
+        // A component of zeros stays zeros, so the next update starts cold
+        // from it as from the document's.
+        let zeros = PcaOutput {
+            pca: Pca {
+                center: doc.center.clone(),
+                comps: vec![vec![0.0; 4], doc.comps[1].clone()],
+            },
+            order: seed.pca.order.clone(),
+        };
+        let wide = fold(&got.order, &matrix_votes(true), &BTreeSet::new());
+        let Ok(aligned) = completed_pca(&wide, &zeros) else {
+            panic!("aligned");
+        };
+        assert_eq!(aligned.comps[0], vec![0.0; 5]);
+        assert_eq!(
+            pca(&next, &aligned.comps).comps,
+            pca(&next, &zeros.pca.comps).comps
+        );
+        // Nothing computed yet: stored as it is.
+        let empty = PcaOutput {
+            pca: Pca {
+                center: vec![],
+                comps: vec![],
+            },
+            order: seed.pca.order.clone(),
+        };
+        assert_eq!(completed_pca(&wide, &empty), Ok(empty.pca));
     }
 
     fn comp_bits(comps: &[Vec<f64>]) -> Vec<Vec<u64>> {
