@@ -88,7 +88,10 @@ mod tests {
         assert_eq!(identity_of(old.as_bytes()), Err("request_schema"));
         let empty = text.replace(r#""env":"test""#, r#""env":"""#);
         assert_eq!(identity_of(empty.as_bytes()), Err("request_identity"));
-        let long = text.replace(r#""env":"test""#, &format!(r#""env":"{}""#, "e".repeat(129)));
+        let long = text.replace(
+            r#""env":"test""#,
+            &format!(r#""env":"{}""#, "e".repeat(129)),
+        );
         assert_eq!(identity_of(long.as_bytes()), Err("request_identity"));
     }
 }

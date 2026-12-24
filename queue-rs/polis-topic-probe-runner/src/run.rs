@@ -121,18 +121,38 @@ fn short(plan: &Plan, args: &[String]) -> Finished {
         .stderr(Stdio::piped())
         .spawn();
     let Ok(mut child) = spawned else {
-        return Finished { status: None, stdout: Vec::new(), stderr: Vec::new() };
+        return Finished {
+            status: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
     };
     let never = Arc::new(AtomicBool::new(false));
     let out = child.stdout.take().map(|s| {
-        reader(s, RUNTIME_OUTPUT_BYTES, u64::MAX, Arc::new(AtomicU64::new(0)), never.clone())
+        reader(
+            s,
+            RUNTIME_OUTPUT_BYTES,
+            u64::MAX,
+            Arc::new(AtomicU64::new(0)),
+            never.clone(),
+        )
     });
     let err = child.stderr.take().map(|s| {
-        reader(s, RUNTIME_OUTPUT_BYTES, u64::MAX, Arc::new(AtomicU64::new(0)), never.clone())
+        reader(
+            s,
+            RUNTIME_OUTPUT_BYTES,
+            u64::MAX,
+            Arc::new(AtomicU64::new(0)),
+            never.clone(),
+        )
     });
     let status = wait_until(&mut child, Instant::now() + RUNTIME_COMMAND_LIMIT);
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
-    Finished { status, stdout: join(out), stderr: join(err) }
+    Finished {
+        status,
+        stdout: join(out),
+        stderr: join(err),
+    }
 }
 
 fn args(words: &[&str]) -> Vec<String> {
@@ -208,11 +228,19 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         .get("Config")
         .and_then(|c| c.get("Env"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
 
     let created = short(plan, &plan.create_args());
-    let mut container = Container { plan, removed: false };
+    let mut container = Container {
+        plan,
+        removed: false,
+    };
     let message = String::from_utf8_lossy(&created.stderr).into_owned();
     if !created.ok() {
         let mut report = if let Some(setting) = isolation::refused_setting(&message) {
@@ -252,11 +280,23 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
     let stdout_over = Arc::new(AtomicBool::new(false));
     let stderr_over = Arc::new(AtomicBool::new(false));
     let out = client.stdout.take().map(|s| {
-        reader(s, line::MAX_LINE_BYTES, line::MAX_LINE_BYTES as u64, stdout_bytes.clone(), stdout_over.clone())
+        reader(
+            s,
+            line::MAX_LINE_BYTES,
+            line::MAX_LINE_BYTES as u64,
+            stdout_bytes.clone(),
+            stdout_over.clone(),
+        )
     });
     // Standard error is counted, never kept.
     let err = client.stderr.take().map(|s| {
-        reader(s, 0, plan.limits.stderr_bytes, stderr_bytes.clone(), stderr_over.clone())
+        reader(
+            s,
+            0,
+            plan.limits.stderr_bytes,
+            stderr_bytes.clone(),
+            stderr_over.clone(),
+        )
     });
     let deadline = started + Duration::from_millis(plan.limits.time_limit_ms);
     let mut ended = None;
@@ -297,8 +337,14 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
     report.stdout_bytes = stdout_bytes.load(Ordering::SeqCst);
     report.stderr_bytes = stderr_bytes.load(Ordering::SeqCst);
     report.removed = removed;
-    report.exit_code = state.as_ref().and_then(|s| s.get("ExitCode")).and_then(Value::as_i64);
-    report.oom_killed = state.as_ref().and_then(|s| s.get("OOMKilled")).and_then(Value::as_bool);
+    report.exit_code = state
+        .as_ref()
+        .and_then(|s| s.get("ExitCode"))
+        .and_then(Value::as_i64);
+    report.oom_killed = state
+        .as_ref()
+        .and_then(|s| s.get("OOMKilled"))
+        .and_then(Value::as_bool);
     let start_error = state
         .as_ref()
         .and_then(|s| s.get("Error"))
@@ -323,7 +369,12 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         // accepted at create and could not apply.
         None if start_error.is_some() => (
             Some("isolation_unavailable"),
-            Some(start_error.as_deref().and_then(isolation::refused_setting).unwrap_or("start")),
+            Some(
+                start_error
+                    .as_deref()
+                    .and_then(isolation::refused_setting)
+                    .unwrap_or("start"),
+            ),
         ),
         None if report.exit_code != Some(0) => (Some("program_failed"), None),
         None => match line::check(&printed, identity) {

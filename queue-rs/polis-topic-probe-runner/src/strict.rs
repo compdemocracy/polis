@@ -124,8 +124,14 @@ mod tests {
     #[test]
     fn a_duplicate_key_at_any_depth_is_refused() {
         assert_eq!(parse(br#"{"a":1,"a":1}"#), Err(JsonError::Duplicate));
-        assert_eq!(parse(br#"{"a":{"b":1,"c":2,"b":3}}"#), Err(JsonError::Duplicate));
-        assert_eq!(parse(br#"[{"x":[{"y":1,"y":2}]}]"#), Err(JsonError::Duplicate));
+        assert_eq!(
+            parse(br#"{"a":{"b":1,"c":2,"b":3}}"#),
+            Err(JsonError::Duplicate)
+        );
+        assert_eq!(
+            parse(br#"[{"x":[{"y":1,"y":2}]}]"#),
+            Err(JsonError::Duplicate)
+        );
         // The same key in two different objects is not a duplicate.
         assert!(parse(br#"{"a":{"k":1},"b":{"k":1}}"#).is_ok());
     }

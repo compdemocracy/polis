@@ -54,7 +54,9 @@ fn container_name(text: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
     if !fits {
-        misuse("--container-name takes letters, digits, '-', '_' and '.', at most 63, with at least one '-'");
+        misuse(
+            "--container-name takes letters, digits, '-', '_' and '.', at most 63, with at least one '-'",
+        );
     }
     text.to_owned()
 }
@@ -79,7 +81,9 @@ fn request_dir(text: &str) -> PathBuf {
     };
     match dir.to_str() {
         Some(s) if !s.contains(',') && !s.contains('"') && !s.contains('\n') => dir,
-        _ => misuse("--request-dir must be a UTF-8 path with no comma, quote or newline (the mount's syntax)"),
+        _ => misuse(
+            "--request-dir must be a UTF-8 path with no comma, quote or newline (the mount's syntax)",
+        ),
     }
 }
 
@@ -118,7 +122,9 @@ fn plan(arguments: &[String]) -> Plan {
     };
     let image = match image {
         Some(i) if !i.is_empty() && !i.starts_with('-') && !i.contains(char::is_whitespace) => i,
-        _ => misuse("--image takes an image already on this host (there is no default; nothing is pulled)"),
+        _ => misuse(
+            "--image takes an image already on this host (there is no default; nothing is pulled)",
+        ),
     };
     let program = match program {
         Some(p) if p.starts_with('/') && !p.contains(char::is_whitespace) => p,
@@ -153,13 +159,20 @@ fn main() {
     let plan = plan(&arguments);
     let identity = match request::read_identity(&plan.dir) {
         Ok(identity) => identity,
-        Err(reason) => misuse(&format!("the request directory's {}: {reason}", request::REQUEST_FILE)),
+        Err(reason) => misuse(&format!(
+            "the request directory's {}: {reason}",
+            request::REQUEST_FILE
+        )),
     };
     let report = run::run(&plan, &identity);
     let mut text = report.render();
     text.push('\n');
     let mut out = std::io::stdout().lock();
-    if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+    if out
+        .write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
         std::process::exit(1);
     }
 }

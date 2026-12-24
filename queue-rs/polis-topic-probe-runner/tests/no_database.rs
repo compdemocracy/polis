@@ -28,10 +28,12 @@ fn dependencies(table: &str) -> Vec<String> {
         let line = line.trim();
         if line.starts_with('[') {
             inside = line == table;
-        } else if inside && !line.is_empty() && !line.starts_with('#') {
-            if let Some((name, _)) = line.split_once('=') {
-                names.push(name.trim().to_owned());
-            }
+        } else if inside
+            && !line.is_empty()
+            && !line.starts_with('#')
+            && let Some((name, _)) = line.split_once('=')
+        {
+            names.push(name.trim().to_owned());
         }
     }
     names
@@ -52,7 +54,10 @@ fn its_only_dependencies_are_serde_and_serde_json() {
     let Some(entry) = entry else {
         panic!("no lockfile entry for the package");
     };
-    assert!(entry.contains("dependencies = [\n \"serde\",\n \"serde_json\",\n]"), "{entry}");
+    assert!(
+        entry.contains("dependencies = [\n \"serde\",\n \"serde_json\",\n]"),
+        "{entry}"
+    );
 }
 
 #[test]
@@ -83,6 +88,12 @@ fn its_source_names_no_database_connection_string_or_socket() {
         .collect();
     assert_eq!(readers, ["run.rs"]);
     for name in PASSED_TO_RUNTIME {
-        assert!(name == "HOME" || name == "PATH" || name == "XDG_RUNTIME_DIR" || name.starts_with("DOCKER_"), "{name}");
+        assert!(
+            name == "HOME"
+                || name == "PATH"
+                || name == "XDG_RUNTIME_DIR"
+                || name.starts_with("DOCKER_"),
+            "{name}"
+        );
     }
 }

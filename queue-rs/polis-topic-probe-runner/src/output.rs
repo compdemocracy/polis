@@ -60,7 +60,12 @@ pub struct Report {
 
 impl Report {
     /// A run whose line is not relayed.
-    pub fn not_compared(identity: &Identity, container: &str, reason: &'static str, detail: Option<&'static str>) -> Report {
+    pub fn not_compared(
+        identity: &Identity,
+        container: &str,
+        reason: &'static str,
+        detail: Option<&'static str>,
+    ) -> Report {
         Report {
             identity: identity.clone(),
             container: container.to_owned(),
@@ -132,7 +137,10 @@ mod tests {
             ..Report::not_compared(&identity(), "c-1", "time_limit", None)
         };
         let text = report.render();
-        assert!(text.ends_with(r#","observation":{"b":1,"a":[2.50,3]}}"#), "{text}");
+        assert!(
+            text.ends_with(r#","observation":{"b":1,"a":[2.50,3]}}"#),
+            "{text}"
+        );
         let v: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(e) => panic!("{e}: {text}"),
@@ -144,7 +152,13 @@ mod tests {
 
     #[test]
     fn a_line_not_relayed_says_its_fixed_reason() {
-        let text = Report::not_compared(&identity(), "c-1", "isolation_unavailable", Some("pids-limit")).render();
+        let text = Report::not_compared(
+            &identity(),
+            "c-1",
+            "isolation_unavailable",
+            Some("pids-limit"),
+        )
+        .render();
         let v: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(e) => panic!("{e}: {text}"),

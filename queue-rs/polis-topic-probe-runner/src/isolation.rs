@@ -98,12 +98,8 @@ pub const FLAGS: [(&str, &str); 17] = [
 impl Plan {
     /// The scratch's `tmpfs` options, or none.
     pub fn tmpfs_options(&self) -> Option<String> {
-        (self.limits.scratch_bytes > 0).then(|| {
-            format!(
-                "rw,noexec,nosuid,nodev,size={}",
-                self.limits.scratch_bytes
-            )
-        })
+        (self.limits.scratch_bytes > 0)
+            .then(|| format!("rw,noexec,nosuid,nodev,size={}", self.limits.scratch_bytes))
     }
 
     fn cpus_text(&self) -> String {
@@ -167,7 +163,9 @@ pub fn refused_setting(message: &str) -> Option<&'static str> {
 /// is pulled).
 pub fn image_missing(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
-    m.contains("no such image") || m.contains("unable to find image") || m.contains("pull access denied")
+    m.contains("no such image")
+        || m.contains("unable to find image")
+        || m.contains("pull access denied")
 }
 
 /// The setting a runtime's warning says it dropped (a kernel without swap
@@ -190,7 +188,7 @@ pub fn warned_setting(message: &str) -> Option<&'static str> {
         "no-new-privileges"
     } else {
         "runtime_warning"
-    }) 
+    })
 }
 
 fn text<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -228,15 +226,24 @@ fn empty(v: &Value, path: &[&str]) -> bool {
 /// `image_env` the image's own environment, which is all the container may
 /// hold.
 pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Option<&'static str> {
-    let host = |key: &str| ["HostConfig", key];
+    let host = |key: &'static str| ["HostConfig", key];
     let memory = i64::try_from(plan.limits.memory_bytes).ok();
     let nano_cpus = i64::try_from(plan.limits.cpus_milli.saturating_mul(1_000_000)).ok();
     let pids = i64::try_from(plan.limits.pids).ok();
     let mounts = container.get("Mounts").and_then(Value::as_array);
     let checks: [(&'static str, bool); 22] = [
-        ("network", text(container, &host("NetworkMode")) == Some("none")),
-        ("read-only", flag(container, &host("ReadonlyRootfs")) == Some(true)),
-        ("user", text(container, &["Config", "User"]) == Some(plan.user.as_str())),
+        (
+            "network",
+            text(container, &host("NetworkMode")) == Some("none"),
+        ),
+        (
+            "read-only",
+            flag(container, &host("ReadonlyRootfs")) == Some(true),
+        ),
+        (
+            "user",
+            text(container, &["Config", "User"]) == Some(plan.user.as_str()),
+        ),
         (
             "cap-drop",
             strings(container, &host("CapDrop"))
@@ -244,7 +251,10 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
                 .any(|c| c.eq_ignore_ascii_case("all"))
                 && empty(container, &host("CapAdd")),
         ),
-        ("privileged", flag(container, &host("Privileged")) == Some(false)),
+        (
+            "privileged",
+            flag(container, &host("Privileged")) == Some(false),
+        ),
         (
             "no-new-privileges",
             strings(container, &host("SecurityOpt"))
@@ -252,12 +262,26 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
                 .any(|o| *o == "no-new-privileges" || *o == "no-new-privileges:true"),
         ),
         ("ipc", text(container, &host("IpcMode")) == Some("none")),
-        ("cgroupns", text(container, &host("CgroupnsMode")) == Some("private")),
-        ("pid-namespace", text(container, &host("PidMode")).unwrap_or("").is_empty()),
-        ("userns", text(container, &host("UsernsMode")).unwrap_or("").is_empty()),
+        (
+            "cgroupns",
+            text(container, &host("CgroupnsMode")) == Some("private"),
+        ),
+        (
+            "pid-namespace",
+            text(container, &host("PidMode")).unwrap_or("").is_empty(),
+        ),
+        (
+            "userns",
+            text(container, &host("UsernsMode"))
+                .unwrap_or("")
+                .is_empty(),
+        ),
         ("cpus", number(container, &host("NanoCpus")) == nano_cpus),
         ("memory", number(container, &host("Memory")) == memory),
-        ("memory-swap", number(container, &host("MemorySwap")) == memory),
+        (
+            "memory-swap",
+            number(container, &host("MemorySwap")) == memory,
+        ),
         ("pids-limit", number(container, &host("PidsLimit")) == pids),
         ("tmpfs", tmpfs_holds(plan, container)),
         (
@@ -272,7 +296,10 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
                 && empty(container, &host("VolumesFrom")),
         ),
         ("devices", empty(container, &host("Devices"))),
-        ("log-driver", text(container, &["HostConfig", "LogConfig", "Type"]) == Some("none")),
+        (
+            "log-driver",
+            text(container, &["HostConfig", "LogConfig", "Type"]) == Some("none"),
+        ),
         (
             "entrypoint",
             strings(container, &["Config", "Entrypoint"]) == [plan.program.as_str()]
@@ -292,7 +319,8 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
         ),
         (
             "ports",
-            empty(container, &host("PortBindings")) && flag(container, &host("PublishAllPorts")) != Some(true),
+            empty(container, &host("PortBindings"))
+                && flag(container, &host("PublishAllPorts")) != Some(true),
         ),
     ];
     checks.iter().find(|(_, ok)| !ok).map(|(name, _)| *name)
@@ -305,7 +333,10 @@ fn tmpfs_holds(plan: &Plan, container: &Value) -> bool {
             .get("HostConfig")
             .and_then(|h| h.get("Tmpfs"))
             .and_then(Value::as_object)
-            .is_some_and(|t| t.len() == 1 && t.get(SCRATCH_TARGET).and_then(Value::as_str) == Some(options.as_str())),
+            .is_some_and(|t| {
+                t.len() == 1
+                    && t.get(SCRATCH_TARGET).and_then(Value::as_str) == Some(options.as_str())
+            }),
     }
 }
 
@@ -369,7 +400,10 @@ mod tests {
     }
 
     fn image_env() -> Vec<String> {
-        vec!["PATH=/usr/local/bin:/usr/bin:/bin".to_owned(), "LANG=C.UTF-8".to_owned()]
+        vec![
+            "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
+            "LANG=C.UTF-8".to_owned(),
+        ]
     }
 
     #[test]
@@ -401,10 +435,29 @@ mod tests {
         // The image and the program's one argument come last.
         assert_eq!(args[args.len() - 2..], ["local/compare:test", "/request"]);
         // No environment, no other mount, no port, no device, no privilege.
-        for absent in ["-e", "--env", "--env-file", "-v", "--volume", "-p", "--publish", "--device", "--privileged", "--cap-add"] {
-            assert!(!args.iter().any(|a| a == absent || a.starts_with(&format!("{absent}="))), "{absent}");
+        for absent in [
+            "-e",
+            "--env",
+            "--env-file",
+            "-v",
+            "--volume",
+            "-p",
+            "--publish",
+            "--device",
+            "--privileged",
+            "--cap-add",
+        ] {
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == absent || a.starts_with(&format!("{absent}="))),
+                "{absent}"
+            );
         }
-        let none = Plan { limits: Limits::default(), ..plan() };
+        let none = Plan {
+            limits: Limits::default(),
+            ..plan()
+        };
         assert!(!none.create_args().iter().any(|a| a.starts_with("--tmpfs")));
     }
 
@@ -413,21 +466,36 @@ mod tests {
         assert_eq!(unhonoured(&plan(), &honoured(), &image_env()), None);
     }
 
+    /// A setting's name and an edit of the inspection that undoes it.
+    type Undone = (&'static str, fn(&mut Value));
+
     #[test]
     fn each_setting_the_runtime_did_not_make_is_named() {
-        let cases: [(&str, fn(&mut Value)); 16] = [
-            ("network", |v| v["HostConfig"]["NetworkMode"] = json!("bridge")),
-            ("read-only", |v| v["HostConfig"]["ReadonlyRootfs"] = json!(false)),
+        let cases: [Undone; 16] = [
+            ("network", |v| {
+                v["HostConfig"]["NetworkMode"] = json!("bridge")
+            }),
+            ("read-only", |v| {
+                v["HostConfig"]["ReadonlyRootfs"] = json!(false)
+            }),
             ("user", |v| v["Config"]["User"] = json!("")),
-            ("cap-drop", |v| v["HostConfig"]["CapAdd"] = json!(["NET_RAW"])),
-            ("privileged", |v| v["HostConfig"]["Privileged"] = json!(true)),
-            ("no-new-privileges", |v| v["HostConfig"]["SecurityOpt"] = json!(null)),
+            ("cap-drop", |v| {
+                v["HostConfig"]["CapAdd"] = json!(["NET_RAW"])
+            }),
+            ("privileged", |v| {
+                v["HostConfig"]["Privileged"] = json!(true)
+            }),
+            ("no-new-privileges", |v| {
+                v["HostConfig"]["SecurityOpt"] = json!(null)
+            }),
             ("ipc", |v| v["HostConfig"]["IpcMode"] = json!("private")),
             ("cpus", |v| v["HostConfig"]["NanoCpus"] = json!(0)),
             ("memory", |v| v["HostConfig"]["Memory"] = json!(0)),
             ("memory-swap", |v| v["HostConfig"]["MemorySwap"] = json!(-1)),
             ("pids-limit", |v| v["HostConfig"]["PidsLimit"] = json!(null)),
-            ("tmpfs", |v| v["HostConfig"]["Tmpfs"] = json!({"/tmp": "rw"})),
+            ("tmpfs", |v| {
+                v["HostConfig"]["Tmpfs"] = json!({"/tmp": "rw"})
+            }),
             ("mount", |v| v["Mounts"][0]["RW"] = json!(true)),
             ("mount", |v| {
                 v["Mounts"] = json!([
@@ -435,8 +503,12 @@ mod tests {
                     {"Type": "volume", "Source": "", "Destination": "/data", "RW": true}
                 ])
             }),
-            ("log-driver", |v| v["HostConfig"]["LogConfig"]["Type"] = json!("json-file")),
-            ("environment", |v| v["Config"]["Env"] = json!(["LANG=C.UTF-8", "DATABASE_URL=x"])),
+            ("log-driver", |v| {
+                v["HostConfig"]["LogConfig"]["Type"] = json!("json-file")
+            }),
+            ("environment", |v| {
+                v["Config"]["Env"] = json!(["LANG=C.UTF-8", "LEAKED=x"])
+            }),
         ];
         for (name, edit) in cases {
             let mut v = honoured();
@@ -447,20 +519,38 @@ mod tests {
 
     #[test]
     fn a_refusal_or_a_warning_names_its_setting() {
-        assert_eq!(refused_setting("unknown flag: --pids-limit"), Some("pids-limit"));
-        assert_eq!(refused_setting("invalid argument \"x\" for \"--memory-swap\" flag"), Some("memory-swap"));
-        assert_eq!(refused_setting("invalid value for --memory"), Some("memory"));
-        assert_eq!(refused_setting("Cannot connect to the daemon"), None);
-        assert!(image_missing("Error response from daemon: No such image: local/x:y"));
         assert_eq!(
-            warned_setting("WARNING: Your kernel does not support pids limit capabilities or the cgroup is not mounted. PIDs limit discarded."),
+            refused_setting("unknown flag: --pids-limit"),
             Some("pids-limit")
         );
         assert_eq!(
-            warned_setting("WARNING: Your kernel does not support swap limit capabilities or the cgroup is not mounted. Memory limited without swap."),
+            refused_setting("invalid argument \"x\" for \"--memory-swap\" flag"),
             Some("memory-swap")
         );
-        assert_eq!(warned_setting("WARNING: something new"), Some("runtime_warning"));
+        assert_eq!(
+            refused_setting("invalid value for --memory"),
+            Some("memory")
+        );
+        assert_eq!(refused_setting("Cannot connect to the daemon"), None);
+        assert!(image_missing(
+            "Error response from daemon: No such image: local/x:y"
+        ));
+        assert_eq!(
+            warned_setting(
+                "WARNING: Your kernel does not support pids limit capabilities or the cgroup is not mounted. PIDs limit discarded."
+            ),
+            Some("pids-limit")
+        );
+        assert_eq!(
+            warned_setting(
+                "WARNING: Your kernel does not support swap limit capabilities or the cgroup is not mounted. Memory limited without swap."
+            ),
+            Some("memory-swap")
+        );
+        assert_eq!(
+            warned_setting("WARNING: something new"),
+            Some("runtime_warning")
+        );
         assert_eq!(warned_setting("0123abcd\n"), None);
     }
 }

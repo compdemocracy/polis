@@ -478,7 +478,10 @@ mod tests {
         assert_eq!(check(top.as_bytes(), &identity()), Err(Check::DuplicateKey));
         let nested = text.replacen(r#""counts":{"#, r#""counts":{"comments":300,"#, 1);
         assert_ne!(nested, text);
-        assert_eq!(check(nested.as_bytes(), &identity()), Err(Check::DuplicateKey));
+        assert_eq!(
+            check(nested.as_bytes(), &identity()),
+            Err(Check::DuplicateKey)
+        );
     }
 
     #[test]
@@ -538,7 +541,10 @@ mod tests {
     fn only_one_line_of_the_bound_is_accepted() {
         let text = String::from_utf8_lossy(LINE).into_owned();
         let trimmed = text.trim_end().to_owned();
-        assert_eq!(check(trimmed.as_bytes(), &identity()), Err(Check::NotOneLine));
+        assert_eq!(
+            check(trimmed.as_bytes(), &identity()),
+            Err(Check::NotOneLine)
+        );
         let twice = format!("{text}{text}");
         assert_eq!(check(twice.as_bytes(), &identity()), Err(Check::NotOneLine));
         let long = format!("{}{}\n", trimmed, " ".repeat(MAX_LINE_BYTES));

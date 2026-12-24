@@ -67,9 +67,15 @@ impl Case {
         let root = host.scratch.join(&name);
         let _ = std::fs::remove_dir_all(&root);
         ok(std::fs::create_dir_all(root.join("request")));
-        ok(std::fs::write(root.join("request").join(REQUEST_FILE), REQUEST));
+        ok(std::fs::write(
+            root.join("request").join(REQUEST_FILE),
+            REQUEST,
+        ));
         ok(std::fs::write(root.join("request").join("line.json"), line));
-        ok(std::fs::write(root.join("outside-marker"), "generated-outside-marker\n"));
+        ok(std::fs::write(
+            root.join("outside-marker"),
+            "generated-outside-marker\n",
+        ));
         Case { root, name }
     }
 
@@ -85,12 +91,24 @@ impl Drop for Case {
 }
 
 /// Runs the runner; its one line parsed, and its whole standard output.
-fn runner(host: &Host, case: &Case, runtime: &Path, program: &str, extra: &[&str], vars: &[(&str, &str)]) -> (Value, Output) {
+fn runner(
+    host: &Host,
+    case: &Case,
+    runtime: &Path,
+    program: &str,
+    extra: &[&str],
+    vars: &[(&str, &str)],
+) -> (Value, Output) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_polis-topic-probe-runner"));
     command
         .arg("--runtime")
         .arg(runtime)
-        .args(["--image", &host.image, "--program", &format!("/standin/{program}")])
+        .args([
+            "--image",
+            &host.image,
+            "--program",
+            &format!("/standin/{program}"),
+        ])
         .arg("--request-dir")
         .arg(case.request())
         .args(["--container-name", &case.name])
@@ -100,9 +118,15 @@ fn runner(host: &Host, case: &Case, runtime: &Path, program: &str, extra: &[&str
     }
     let out = ok(command.output());
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(out.stderr.is_empty(), "the runner wrote to standard error: {out:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "the runner wrote to standard error: {out:?}"
+    );
     let text = ok(String::from_utf8(out.stdout.clone()));
-    assert!(text.ends_with('\n') && text.matches('\n').count() == 1, "{text}");
+    assert!(
+        text.ends_with('\n') && text.matches('\n').count() == 1,
+        "{text}"
+    );
     let line: Value = ok(serde_json::from_str(&text));
     assert_eq!(line["schema"], "polis-topic-probe-runner.line/1");
     assert_eq!(line["container"], case.name.as_str());
@@ -112,9 +136,17 @@ fn runner(host: &Host, case: &Case, runtime: &Path, program: &str, extra: &[&str
 
 /// The runtime no longer knows the container's name.
 fn gone(host: &Host, name: &str) -> bool {
-    let inspect = ok(Command::new(&host.runtime).args(["container", "inspect", name]).output());
+    let inspect = ok(Command::new(&host.runtime)
+        .args(["container", "inspect", name])
+        .output());
     let listed = ok(Command::new(&host.runtime)
-        .args(["ps", "--all", "--quiet", "--filter", &format!("name=^/{name}$")])
+        .args([
+            "ps",
+            "--all",
+            "--quiet",
+            "--filter",
+            &format!("name=^/{name}$"),
+        ])
         .output());
     !inspect.status.success() && listed.status.success() && listed.stdout.is_empty()
 }
@@ -174,7 +206,14 @@ fn a_line_of_ten_equal_stages_is_relayed_as_equal() {
 fn a_stalled_program_s_container_is_removed_by_its_name_at_the_time_limit() {
     let host = host();
     let case = Case::new(&host, "stall", LINE);
-    let (line, _) = runner(&host, &case, &host.runtime, "stall.sh", &["--time-limit-ms", "3000"], &[]);
+    let (line, _) = runner(
+        &host,
+        &case,
+        &host.runtime,
+        "stall.sh",
+        &["--time-limit-ms", "3000"],
+        &[],
+    );
     assert_eq!(line["reason"], "time_limit", "{line}");
     assert_eq!(line["verdict"], "not_compared");
     assert_eq!(line["observation"], Value::Null);
@@ -189,7 +228,14 @@ fn a_stalled_program_s_container_is_removed_by_its_name_at_the_time_limit() {
 fn a_program_that_fills_memory_is_ended_by_the_container_s_limit() {
     let host = host();
     let case = Case::new(&host, "memory", LINE);
-    let (line, _) = runner(&host, &case, &host.runtime, "memory.sh", &["--memory-bytes", "67108864", "--time-limit-ms", "60000"], &[]);
+    let (line, _) = runner(
+        &host,
+        &case,
+        &host.runtime,
+        "memory.sh",
+        &["--memory-bytes", "67108864", "--time-limit-ms", "60000"],
+        &[],
+    );
     assert_eq!(line["reason"], "memory_limit", "{line}");
     assert_eq!(line["oom_killed"], true);
     assert!(gone(&host, &case.name));
@@ -216,12 +262,22 @@ fn standard_error_is_counted_never_copied_and_bounded() {
     let (line, out) = runner(&host, &case, &host.runtime, "noise.sh", &[], &[]);
     assert_eq!(line["reason"], "output_over_bound", "{line}");
     assert_eq!(line["detail"], "stderr");
-    assert!(line["stderr_bytes"].as_u64().unwrap_or(0) > 65_536, "{line}");
+    assert!(
+        line["stderr_bytes"].as_u64().unwrap_or(0) > 65_536,
+        "{line}"
+    );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("aaaa"));
     assert!(gone(&host, &case.name));
     // Under the bound, it is counted and the line is relayed.
     let case = Case::new(&host, "noise-small", LINE);
-    let (line, out) = runner(&host, &case, &host.runtime, "noise.sh", &["--stderr-bytes", "16777216"], &[]);
+    let (line, out) = runner(
+        &host,
+        &case,
+        &host.runtime,
+        "noise.sh",
+        &["--stderr-bytes", "16777216"],
+        &[],
+    );
     relayed(&line, &out, LINE);
     assert_eq!(line["stderr_bytes"], 8_388_608);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("aaaa"));
@@ -234,10 +290,23 @@ fn the_network_a_write_and_a_read_outside_the_mount_each_fail_inside() {
     let case = Case::new(&host, "escape", LINE);
     // A connection string in the runner's environment reaches nothing.
     let vars = [
-        ("DATABASE_URL", "postgres://generated-env-marker@127.0.0.1:1/x"),
-        ("POLIS_TOPIC_REPORT_READ_DATABASE_URL", "generated-env-marker"),
+        (
+            "DATABASE_URL",
+            "postgres://generated-env-marker@127.0.0.1:1/x",
+        ),
+        (
+            "POLIS_TOPIC_REPORT_READ_DATABASE_URL",
+            "generated-env-marker",
+        ),
     ];
-    let (line, out) = runner(&host, &case, &host.runtime, "escape.sh", &["--scratch-bytes", "1048576"], &vars);
+    let (line, out) = runner(
+        &host,
+        &case,
+        &host.runtime,
+        "escape.sh",
+        &["--scratch-bytes", "1048576"],
+        &vars,
+    );
     // The stand-in prints the line only when every attempt failed.
     relayed(&line, &out, LINE);
     assert!(gone(&host, &case.name));
@@ -254,7 +323,10 @@ fn a_line_with_a_duplicate_key_is_not_relayed() {
     let text = String::from_utf8_lossy(LINE).into_owned();
     for (test, line) in [
         ("dup-top", text.replacen('{', r#"{"verdict":"equal","#, 1)),
-        ("dup-nested", text.replacen(r#""chain":{"#, r#""chain":{"map":"equal","#, 1)),
+        (
+            "dup-nested",
+            text.replacen(r#""chain":{"#, r#""chain":{"map":"equal","#, 1),
+        ),
     ] {
         let case = Case::new(&host, test, line.as_bytes());
         let (out, _) = runner(&host, &case, &host.runtime, "line.sh", &[], &[]);
@@ -336,7 +408,11 @@ fn a_runtime_that_refuses_a_setting_never_runs_the_program() {
     let (line, _) = runner(&host, &case, &runtime, "line.sh", &[], &[]);
     assert_eq!(line["reason"], "isolation_unavailable", "{line}");
     assert_eq!(line["detail"], "pids-limit");
-    assert!(!commands(&case).iter().any(|c| c == "start"), "{:?}", commands(&case));
+    assert!(
+        !commands(&case).iter().any(|c| c == "start"),
+        "{:?}",
+        commands(&case)
+    );
     assert!(gone(&host, &case.name));
 }
 
@@ -354,8 +430,15 @@ fn a_runtime_that_drops_a_setting_quietly_never_runs_the_program() {
     assert_eq!(line["reason"], "isolation_unavailable", "{line}");
     assert_eq!(line["detail"], "read-only");
     assert!(commands(&case).iter().any(|c| c == "create"));
-    assert!(!commands(&case).iter().any(|c| c == "start"), "{:?}", commands(&case));
-    assert!(gone(&host, &case.name), "the created container is still there");
+    assert!(
+        !commands(&case).iter().any(|c| c == "start"),
+        "{:?}",
+        commands(&case)
+    );
+    assert!(
+        gone(&host, &case.name),
+        "the created container is still there"
+    );
 }
 
 #[test]
@@ -382,7 +465,10 @@ fn no_connection_string_reaches_the_runtime_s_command_line() {
     let case = Case::new(&host, "environment", LINE);
     let runtime = wrapper(&host, &case, "");
     let vars = [
-        ("DATABASE_URL", "postgres://generated-env-marker@127.0.0.1:1/x"),
+        (
+            "DATABASE_URL",
+            "postgres://generated-env-marker@127.0.0.1:1/x",
+        ),
         ("QUEUE_DATABASE_URL", "generated-env-marker"),
         ("PGPASSWORD", "generated-env-marker"),
     ];
@@ -394,7 +480,18 @@ fn no_connection_string_reaches_the_runtime_s_command_line() {
     // The commands it ran, in order, and nothing else.
     let mut ran = commands(&case);
     ran.dedup();
-    assert_eq!(ran, ["image", "create", "container", "start", "container", "rm", "container"]);
+    assert_eq!(
+        ran,
+        [
+            "image",
+            "create",
+            "container",
+            "start",
+            "container",
+            "rm",
+            "container"
+        ]
+    );
 }
 
 #[test]
@@ -406,7 +503,12 @@ fn an_image_not_on_the_host_is_not_pulled() {
     command
         .arg("--runtime")
         .arg(&host.runtime)
-        .args(["--image", "generated-local/not-on-this-host:none", "--program", "/standin/line.sh"])
+        .args([
+            "--image",
+            "generated-local/not-on-this-host:none",
+            "--program",
+            "/standin/line.sh",
+        ])
         .arg("--request-dir")
         .arg(case.request())
         .args(["--container-name", &case.name]);
