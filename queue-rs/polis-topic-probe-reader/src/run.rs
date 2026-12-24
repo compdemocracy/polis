@@ -38,6 +38,7 @@
 //!    in the spool, with the text login; the program holds each to the
 //!    SHA-256 stored beside its vector.
 
+use crate::shared::request::Identity;
 use crate::steps::{self, Fact, ReceiptRefusal, StepRefusal};
 use crate::strict::{self, Bad};
 use polis_queue_adapter::jobs::embedding;
@@ -48,9 +49,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-/// The request's schema and file, the program's.
-pub const REQUEST_SCHEMA: &str = "polis-jobs.topic-compare-request/2";
-pub const REQUEST_FILE: &str = "topic-compare-request.json";
+/// The request's schema and file, the program's: one definition with the
+/// runner, which reads them ([`crate::shared::request`]).
+pub use crate::shared::request::{REQUEST_FILE, REQUEST_SCHEMA};
 pub const COMMENTS_FILE: &str = "inputs/comments.json";
 pub const MANIFEST_FILE: &str = "output-manifest.json";
 pub const SPOOL_FILE: &str = "embeddings.spool";
@@ -651,12 +652,15 @@ pub fn read(
     // The request, as the job daemon writes one.
     let (n, n_source, n_missing) = recorded(facts.python_comments, COUNT_SOURCE);
     let (t, t_source, t_missing) = recorded(facts.evoc_trees, TREES_SOURCE);
-    let request = json!({
+    // Its four ids under the names the runner reads them by.
+    let identity = Identity {
+        env: env.to_owned(),
+        job_id: job.to_owned(),
+        run_id,
+        attempt_id: attempt_id.clone(),
+    };
+    let mut request = json!({
         "schema": REQUEST_SCHEMA,
-        "env": env,
-        "job_id": job,
-        "run_id": run_id,
-        "attempt_id": attempt_id,
         "embeddings": embeddings,
         "families": descriptors,
         "comments": {"file": COMMENTS_FILE, "sha256": sha256_hex(&comments_bytes)},
@@ -670,6 +674,9 @@ pub fn read(
         "time_limit_ms": TIME_LIMIT_MS,
         "memory_limit_bytes": MEMORY_LIMIT_BYTES,
     });
+    for (key, value) in identity.fields() {
+        request[key] = json!(value);
+    }
     let mut files = vec![
         (REQUEST_FILE.to_owned(), request.to_string().into_bytes()),
         (SPOOL_FILE.to_owned(), spool),

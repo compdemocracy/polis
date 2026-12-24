@@ -192,25 +192,9 @@ pub const DECLINED_REASONS: &[&str] = &[
     "number_refused",
 ];
 
-/// Which run a line must be about: the request's ids.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Identity {
-    pub env: String,
-    pub job_id: String,
-    pub run_id: String,
-    pub attempt_id: String,
-}
-
-impl Identity {
-    pub fn fields(&self) -> [(&'static str, &str); 4] {
-        [
-            ("env", &self.env),
-            ("job_id", &self.job_id),
-            ("run_id", &self.run_id),
-            ("attempt_id", &self.attempt_id),
-        ]
-    }
-}
+/// Which run a line must be about: the request's ids (defined with the
+/// request, which the reader shares).
+pub use crate::request::Identity;
 
 /// The first check a line failed: the fixed word the runner writes beside
 /// `line_inconsistent`.

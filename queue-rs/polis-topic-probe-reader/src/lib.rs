@@ -11,5 +11,6 @@
 
 pub mod access;
 pub mod run;
+pub mod shared;
 pub mod steps;
 pub mod strict;

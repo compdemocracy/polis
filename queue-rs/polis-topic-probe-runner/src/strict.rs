@@ -3,6 +3,9 @@
 //! `"verdict":"differs"` and then `"verdict":"equal"` in one object would
 //! read as `equal`. Here every object, at every depth, is read key by key
 //! and a key seen twice in one object refuses the whole text.
+//!
+//! Shared with the probe's reader, which compiles this file into itself from
+//! here (`polis-topic-probe-reader/src/shared.rs`).
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};

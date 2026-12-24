@@ -2,9 +2,15 @@
 //! request's identity (`env`, `job_id`, `run_id`, `attempt_id`), which the
 //! program's line must repeat. Everything else in the directory is the
 //! program's to read and check, inside its container.
+//!
+//! Shared with the probe's reader, which writes the request: the reader
+//! compiles this file and `strict.rs` into itself from here
+//! (`polis-topic-probe-reader/src/shared.rs`), so the request's name, its
+//! schema and its four ids are written and read by one definition. Both
+//! files use only `serde`, `serde_json` and `std`, and name their sibling
+//! as `super::`, so they compile the same in either package.
 
-use crate::line::Identity;
-use crate::strict::{self, JsonError};
+use super::strict::{self, JsonError};
 use serde_json::Value;
 use std::path::Path;
 
@@ -18,6 +24,27 @@ pub const MAX_REQUEST_BYTES: u64 = 1 << 20;
 /// The longest id taken: the program relays each cut to 128 bytes, so a
 /// longer one could never be repeated exactly.
 pub const MAX_ID_BYTES: usize = 128;
+
+/// Which run a request names, and a line must be about: the request's ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub env: String,
+    pub job_id: String,
+    pub run_id: String,
+    pub attempt_id: String,
+}
+
+impl Identity {
+    /// The four ids under the keys the request and the line name them by.
+    pub fn fields(&self) -> [(&'static str, &str); 4] {
+        [
+            ("env", &self.env),
+            ("job_id", &self.job_id),
+            ("run_id", &self.run_id),
+            ("attempt_id", &self.attempt_id),
+        ]
+    }
+}
 
 /// The request's identity, from the directory's request file: a regular
 /// file (not a link), at most [`MAX_REQUEST_BYTES`], strict JSON.
