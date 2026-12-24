@@ -825,20 +825,19 @@ const REPLAY: [(&str, usize, usize, usize); 4] = [
 const NEGATIVE_ZERO: [usize; 4] = [76, 206, 105, 201];
 /// The documents of each recording, in `REPLAY`'s order, where Python
 /// wrote a group correlation of 1.0000000000000002 (one binary64 step past
-/// one): outside the family's range, so not compared, even against itself.
+/// one, by rounding): inside the family's range, which is widened by its
+/// own tolerance, so compared, and identical to itself.
 const CORRELATION_PAST_ONE: [usize; 4] = [0, 9, 0, 4];
 
-/// Whether a document holds a group correlation outside [-1, 1].
-fn correlation_outside_its_range(doc: &Value) -> bool {
-    doc["participant_info"].as_object().is_some_and(|info| {
-        info.values().any(|p| {
-            p["group_correlations"].as_object().is_some_and(|c| {
-                c.values()
-                    .filter_map(Value::as_f64)
-                    .any(|x| !(-1.0..=1.0).contains(&x))
-            })
-        })
-    })
+/// The group correlations of a document.
+fn correlations(doc: &Value) -> Vec<f64> {
+    doc["participant_info"]
+        .as_object()
+        .into_iter()
+        .flat_map(|info| info.values())
+        .filter_map(|p| p["group_correlations"].as_object())
+        .flat_map(|c| c.values().filter_map(Value::as_f64))
+        .collect()
 }
 
 #[test]
@@ -883,31 +882,16 @@ fn every_replay_document_reads_is_identical_to_itself_and_to_its_jsonb_form_only
             if negative_zero {
                 with_negative += 1;
             }
-            // A correlation past one cannot be a correlation: the pair is
-            // not compared, Python's document against itself too.
-            if correlation_outside_its_range(python) {
+            // A correlation past one by rounding is still a correlation:
+            // every one Python wrote is inside the family's range, and the
+            // document is judged as every other.
+            let written = correlations(python);
+            assert!(
+                written.iter().all(|x| Family::Correlations.can_hold(*x)),
+                "{name} {i}"
+            );
+            if written.iter().any(|x| !(-1.0..=1.0).contains(x)) {
                 outside += 1;
-                for j in [
-                    judge(python, python, Pairing::Formed),
-                    judge(&stored, python, Pairing::Formed),
-                ] {
-                    assert!(
-                        matches!(
-                            j.verdict,
-                            Verdict::NotCompared {
-                                reason: NotCompared::OutOfRange,
-                                ..
-                            }
-                        ),
-                        "{name} {i}: {:?}",
-                        j.verdict
-                    );
-                }
-                if window {
-                    in_window += 1;
-                }
-                n += 1;
-                continue;
             }
             let j = judge(python, python, Pairing::Formed);
             assert_eq!(
@@ -1243,12 +1227,9 @@ const NOT_AN_UPDATE: [&str; 3] = [
 /// The verdicts of the 112 updates of the writer's recordings, counted.
 /// Three of the Rust's documents hold group correlations of
 /// ±1.0000000000000002 (one binary64 step past one) where Python's hold
-/// ±1.0: outside the family's range, so not compared.
-const RECORDED_VERDICTS: [(&str, usize); 3] = [
-    ("identical", 61),
-    ("not_compared out_of_range", 3),
-    ("within_bounds", 48),
-];
+/// ±1.0: inside the family's range, widened by its own tolerance, so
+/// compared, and within the bound.
+const RECORDED_VERDICTS: [(&str, usize); 2] = [("identical", 61), ("within_bounds", 51)];
 
 #[test]
 fn every_recorded_document_of_the_writer_against_the_rust_s_own() {
@@ -2013,17 +1994,57 @@ fn a_bounded_number_is_compared_by_one_lossless_difference_or_not_at_all() {
         (Rule::CorrelationBound, CORRELATIONS.to_owned())
     );
     assert_eq!(j.maxima.get(Family::Correlations), Some(1.0));
-    // A correlation outside [-1, 1] is not compared, equal or not, written
-    // as an integer or a float, on either side; its ends are compared.
+    // A correlation outside [-1, 1] by more than the family's own tolerance
+    // is not compared, equal or not, written as an integer or a float, on
+    // either side; its ends are compared.
     for (p, r) in [
         (json!(2), json!(2)),
         (json!(1.5), json!(0.5)),
-        (json!(0.5), json!(-1.000_000_000_000_000_2)),
+        (json!(1.0 + 2e-9), json!(1.0 + 2e-9)),
+        (json!(1.0 + 2e-9), json!(1.0)),
+        (json!(0.5), json!(-1.0 - 2e-9)),
     ] {
         refused(&formed(&correlation(p), &correlation(r)), CORRELATIONS);
     }
     let j = formed(&correlation(json!(1.0)), &correlation(json!(-1)));
     assert_eq!(j.maxima.get(Family::Correlations), Some(2.0));
+    // One binary64 step past one is rounding, both engines write it, and
+    // it is compared: against itself identical, against one within the
+    // bound.
+    let past = 1.000_000_000_000_000_2;
+    assert_eq!(past, 1.0 + f64::EPSILON);
+    let j = formed(&correlation(json!(past)), &correlation(json!(past)));
+    assert_eq!(j.verdict, Verdict::Identical, "{:?}", j.failures);
+    for (p, r) in [(past, 1.0), (1.0, past), (-past, -1.0), (-1.0, -past)] {
+        let j = formed(&correlation(json!(p)), &correlation(json!(r)));
+        assert_eq!(
+            j.verdict,
+            Verdict::WithinBounds,
+            "{p} {r}: {:?}",
+            j.failures
+        );
+        assert_eq!(j.maxima.get(Family::Correlations), Some(f64::EPSILON));
+    }
+    // The range is the tolerance past each end, and nothing that is not
+    // finite. (A document cannot carry such a number: the reader refuses
+    // 1e400, and `json!` writes NaN as null.)
+    let (lo, hi) = Family::Correlations.range().unwrap();
+    assert_eq!((lo, hi), (-1.0 - CORRELATION.abs, 1.0 + CORRELATION.abs));
+    for x in [lo, hi, past, -past, 0.0] {
+        assert!(Family::Correlations.can_hold(x), "{x}");
+    }
+    for x in [
+        1.0 + 2e-9,
+        -1.0 - 2e-9,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert!(!Family::Correlations.can_hold(x), "{x}");
+        // A family with no range holds every finite value, and no other.
+        assert_eq!(Family::Proj.can_hold(x), x.is_finite(), "{x}");
+    }
+    assert!(serde_json::from_str::<Value>("1e400").is_err());
     // An axis has no range, but an integer that is no binary64 value
     // (2^53 + 1) cannot be held exactly: not compared, either order, either
     // side, equal or not. Every integer up to 2^53 in magnitude is compared,

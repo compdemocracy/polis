@@ -43,7 +43,8 @@
 //!   reads and what its family's largest difference reports. A bounded
 //!   number that cannot be held without loss (an integer that is no
 //!   binary64 value, such as 2^53 + 1), or that its family cannot hold (a
-//!   group correlation outside [-1, 1]), makes the pair `not_compared`
+//!   group correlation outside [-1, 1] by more than the family's own
+//!   `1e-9`, or not finite), makes the pair `not_compared`
 //!   (`out_of_range`, with its field), never a comparison. Only
 //!   these carry a bound: a float of a list that is not one of its named
 //!   statistics ([`STATISTICS`]) is exact, as is every other number.
@@ -195,7 +196,8 @@ pub enum NotCompared {
     /// or that the family cannot hold: an integer that is no binary64 value
     /// (2^53 + 1), a difference past what binary64 holds, or a value outside
     /// the family's range ([`Family::range`]: a group correlation outside
-    /// [-1, 1]). The field is where (its path in the fixed names).
+    /// [-1, 1] by more than [`CORRELATION`]'s absolute tolerance, or not
+    /// finite). The field is where (its path in the fixed names).
     OutOfRange,
 }
 
@@ -426,12 +428,22 @@ impl Family {
     }
 
     /// The values a family can hold, where it has a range: a correlation is
-    /// in [-1, 1]. A value outside it is not compared ([`NotCompared::OutOfRange`]).
+    /// in [-1, 1], widened at each end by the family's own absolute
+    /// tolerance ([`CORRELATION`]), since a correlation computed in floating
+    /// point may pass one by rounding (both engines write
+    /// 1.0000000000000002). A value outside it is not compared
+    /// ([`NotCompared::OutOfRange`]).
     pub fn range(self) -> Option<(f64, f64)> {
         match self {
-            Self::Correlations => Some((-1.0, 1.0)),
+            Self::Correlations => Some((-1.0 - CORRELATION.abs, 1.0 + CORRELATION.abs)),
             _ => None,
         }
+    }
+
+    /// Whether the family can hold the value: finite, and inside its range
+    /// where it has one.
+    pub fn can_hold(self, x: f64) -> bool {
+        x.is_finite() && self.range().is_none_or(|(lo, hi)| (lo..=hi).contains(&x))
     }
 }
 
@@ -1620,12 +1632,7 @@ impl Walk {
                 // difference and the bound's answer; a number that cannot
                 // be held so, or that the family cannot hold, is not
                 // compared at all.
-                let outside = |x: f64| {
-                    class
-                        .family
-                        .and_then(Family::range)
-                        .is_some_and(|(lo, hi)| !(lo..=hi).contains(&x))
-                };
+                let outside = |x: f64| class.family.is_some_and(|f| !f.can_hold(x));
                 let read = match (lossless(r), lossless(p)) {
                     (Some(a), Some(b)) if !outside(a) && !outside(b) => {
                         Difference::of(a, b).map(|d| (d, b))
