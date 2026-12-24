@@ -99,7 +99,12 @@
 //! that update, and the chain's first computed update is the next one. A
 //! k-means chain's first job at the first job of such a PCA chain counts
 //! the same updates (from that result's facts), so it completes the same
-//! update. What is not in a document is still missing (the groupings of the
+//! update. One first admitted later under such a PCA chain (its PCA jobs
+//! ran ahead) missed the gap and the PCA chain's updates since: it counts
+//! them all, from the PCA root's own admission (`store::root_manifest`,
+//! which stays while that chain does), and completes its own update's seed
+//! the same way. The gap belongs to the root, however late the k-means
+//! starts. What is not in a document is still missing (the groupings of the
 //! k not chosen, the smoother's count, a pending switch of k), for the life
 //! of the k-means chain: the comparison names it (`alternatives_unseeded`,
 //! `math::compare`). A seed with no update passed over (a chain's very
@@ -1439,12 +1444,37 @@ fn admit_downstream(
             start = Start::Root;
         }
         let start = &start;
+        // A k-means chain first admitted after its PCA chain's first update
+        // (its PCA jobs ran ahead): when that PCA chain was seeded again after
+        // updates passed over, the gap is this chain's too, however late it
+        // starts. It missed those updates and the PCA chain's own since its
+        // first, so it counts them and completes this update's seed. Read
+        // from the PCA root's own admission, which stays while that chain
+        // does (`store::root_manifest`).
+        let root_gap = match (view.kind, start) {
+            (MathKind::Kmeans, Start::Root)
+                if reseeded.is_none()
+                    && upstream_reseed.is_none()
+                    && up.job_id != up.root_job_id =>
+            {
+                store::root_manifest(&mut tx, env, view.zid, &up_chain_key, up.root_job_id)?
+                    .and_then(|bytes| Manifest::parse(&bytes).ok())
+                    .filter(Manifest::completes_a_seed)
+                    .map(|m| {
+                        let since = (tick - m.capture.math_tick).max(0);
+                        (m.reseed, m.skipped_updates + since)
+                    })
+            }
+            _ => None,
+        };
         // A k-means chain's first job counts the updates passed over just
         // before its seed: its own, or, at the first job of a PCA chain seeded
-        // again after a gap, that job's (so both complete the same update).
+        // again after a gap, that job's (so both complete the same update),
+        // or, later under such a PCA chain, the gap and the updates since.
         let skipped = match (view.kind, start) {
             (MathKind::Kmeans, Start::Root) if reseeded.is_some() => passed,
             (MathKind::Kmeans, Start::Root) if upstream_reseed.is_some() => up_passed,
+            (MathKind::Kmeans, Start::Root) if root_gap.is_some() => root_gap.map_or(0, |(_, n)| n),
             (_, Start::Root) => 0,
             (_, Start::After(_)) => skipped,
         };
@@ -1479,9 +1509,11 @@ fn admit_downstream(
             // seeded again starts as that PCA chain did; one seeded again
             // here, with its own class.
             reseed: match (view.kind, start) {
-                (MathKind::Kmeans, Start::Root) => {
-                    reseeded.as_ref().map(|r| r.class).or(upstream_reseed)
-                }
+                (MathKind::Kmeans, Start::Root) => reseeded
+                    .as_ref()
+                    .map(|r| r.class)
+                    .or(upstream_reseed)
+                    .or(root_gap.and_then(|(class, _)| class)),
                 _ => None,
             },
             pca_start: None,

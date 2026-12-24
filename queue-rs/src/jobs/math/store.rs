@@ -456,6 +456,68 @@ pub fn admission_for_source(
     row.as_ref().map(admission_of).transpose()
 }
 
+/// The most admission frames [`root_manifest`] reads; more, and the root's
+/// manifest is not known.
+const ROOT_FRAMES_READ: i64 = 10_000;
+
+/// The admission manifest of a chain's first job, read back from what stays
+/// as long as the chain does: keep-one retention keeps an active chain's
+/// root job, and the input sweep keeps every input an admission still names
+/// (its frame and the manifest the frame names). So the root's admission
+/// row, the conversation's admission frames (each at most 4 KiB, told by
+/// their first bytes) and the one frame of `chain_key` and the root's source
+/// with no previous job, and the manifest it names. None when one of them is
+/// not there, or when two roots of the key share the source and their frames
+/// name different manifests: not known, never guessed. Reads
+/// `math_job_admissions` and `math_job_inputs` only, nothing a vote, a
+/// comment or a next-comment request uses.
+pub fn root_manifest(
+    c: &mut impl GenericClient,
+    env: &str,
+    zid: i32,
+    chain_key: &str,
+    root: Uuid,
+) -> Result<Option<Vec<u8>>> {
+    let Some(a) = admission(c, env, root)? else {
+        return Ok(None);
+    };
+    if a.root_job_id != root || a.previous_job_id.is_some() || a.zid != zid {
+        return Ok(None);
+    }
+    let prefix = format!("{{\"schema\":\"{ADMISSION_SCHEMA}\"");
+    let rows = c.query(
+        "SELECT body FROM public.math_job_inputs WHERE env=$1 AND zid=$2 \
+         AND CASE WHEN octet_length(body) <= 4096 \
+              THEN substring(body FROM 1 FOR octet_length(convert_to($3::text,'UTF8'))) \
+                   = convert_to($3::text,'UTF8') \
+              ELSE false END \
+         LIMIT $4",
+        &[&env, &zid, &prefix, &(ROOT_FRAMES_READ + 1)],
+    )?;
+    if i64::try_from(rows.len()).unwrap_or(i64::MAX) > ROOT_FRAMES_READ {
+        return Ok(None);
+    }
+    let mut named = std::collections::BTreeSet::new();
+    for row in &rows {
+        let body: Vec<u8> = row.try_get(0)?;
+        let Ok(frame) = serde_json::from_slice::<AdmissionFrame>(&body) else {
+            continue;
+        };
+        if frame.schema == ADMISSION_SCHEMA
+            && frame.chain_key == chain_key
+            && frame.source_id == a.source_id
+            && frame.previous_job_id.is_none()
+        {
+            named.insert(frame.manifest_sha256);
+        }
+    }
+    let mut named = named.into_iter();
+    let (Some(digest), None) = (named.next(), named.next()) else {
+        return Ok(None);
+    };
+    Ok(input(c, env, zid, &digest)?.filter(|body| sha256_hex(body) == digest))
+}
+
 /// The newest job of a chain: the one no other job names as its previous.
 pub fn chain_tail(c: &mut impl GenericClient, env: &str, root: Uuid) -> Result<Option<Uuid>> {
     let rows = c.query(

@@ -2526,6 +2526,58 @@ fn a_kmeans_chain_that_would_pass_over_an_update_is_seeded_again_under_its_key()
     after_a_completed_seed(&line);
 }
 
+/// Updates 1 and 2 followed, update 3 passed over, and the PCA alone at
+/// updates 4 (seeded again after the gap) and 5 before any k-means job is
+/// admitted. The k-means chain then starts at update 5, under a PCA chain
+/// seeded after a gap: the gap is its own too (the build before this read
+/// it as an ordinary first job, ran update 5 again from its document with
+/// none of the gap counted, and judged k 2 against Python's 3 at update 10).
+/// Its first job counts the updates it missed (3 and 4) and stores Python's
+/// document of update 5; every line after it names `alternatives_unseeded`
+/// and leaves k unjudged.
+#[test]
+fn a_kmeans_chain_started_late_under_a_pca_chain_seeded_after_a_gap_carries_the_gap() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    r.cut = true;
+    r.python_writes(3, |_| {});
+    pca_alone(&mut r, 4);
+    pca_alone(&mut r, 5);
+    let before = r.lines.lock().unwrap().len();
+    drive(&mut r.w, &settings(&[ZID]), 2);
+    let line: Value = serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap();
+    assert_eq!(line["math_tick"], 5, "{line}");
+    assert_eq!(line["verdict"], "seed", "{line}");
+    assert_eq!(line["skipped_updates"], 2, "{line}");
+    assert_eq!(
+        names(&line, "window_reasons"),
+        [
+            "reseeded_parted",
+            "skipped_updates",
+            "alternatives_unseeded"
+        ],
+        "{line}"
+    );
+    let (m, _) = r.db.bound(MathKind::Kmeans, 5);
+    assert!(m.completes_a_seed());
+    assert_eq!((m.skipped_updates, m.reseed), (2, Some(Reseed::Parted)));
+    let kmeans = r.db.result(MathKind::Kmeans, 5);
+    assert_eq!(
+        read_kmeans(&kmeans.output).unwrap(),
+        seed_from_document(&r.documents[4]).unwrap().kmeans
+    );
+    assert_eq!(kmeans.facts[observe::ALTERNATIVES_UNSEEDED], true);
+    for tick in 6..=10 {
+        let line = r.update(tick, |_| {});
+        after_a_completed_seed(&line);
+        assert_ne!(
+            names(&line, "unexplained"),
+            ["k", "groups", "repness"],
+            "{line}"
+        );
+    }
+}
+
 /// Update `tick`'s PCA alone, through a worker of its own, so that no pass
 /// admits a k-means or representativeness job on its way.
 fn pca_alone(r: &mut Replay, tick: usize) {
