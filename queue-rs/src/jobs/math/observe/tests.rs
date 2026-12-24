@@ -316,7 +316,8 @@ fn a_seed_completed_after_a_gap_is_a_seed_at_its_update_and_no_window_after_it()
     );
     assert_eq!(verdict(center, next(), unseeded(next())), ("differs", true));
     // Nothing differs: never `agrees` for the k and groups it did not
-    // judge; the rest was judged equal (the read's line: `agrees`, judged 0).
+    // judge; the rest was judged equal (the build before this said
+    // `agrees`, judged 0).
     assert_eq!(
         verdict(same, next(), unseeded(next())),
         ("agrees_in_part", true)
@@ -344,8 +345,8 @@ fn a_seed_completed_after_a_gap_is_a_seed_at_its_update_and_no_window_after_it()
     assert_eq!(verdict(same, window, next()), ("agrees", false));
     // No reason beside it takes the line's judgment away: a centre no
     // reason explains is judged with the PCA chain's row order in its
-    // window, and with its older seed (block of the read: an unexplained
-    // centre left unjudged by the PCA chain's seed at update 1).
+    // window, and with its older seed (the build before this left such a
+    // centre unjudged).
     let window = with(1, |u| u.row_order_differs = true);
     assert_eq!(verdict(center, window, unseeded(next())), ("differs", true));
     let older_seed = with(3, |u| u.root = true);

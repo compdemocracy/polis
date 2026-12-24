@@ -1173,7 +1173,7 @@ fn a_line_after_a_seed_after_a_gap_where_nothing_differs_agrees_in_part() {
     }
 }
 
-/// The read's way back and forward again: this build seeds the chains at
+/// Back to the build before this and forward again: this build seeds the chains at
 /// update 4 after update 3 passed over and follows update 5; another
 /// build's job then stores update 6 without the fact
 /// `alternatives_unseeded` (here: the k-means result of update 6 with the
