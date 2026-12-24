@@ -24,9 +24,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::{
-    Db, LABEL, LOGIN, Recording, Replay, VW, ZID, host, observer_settings, says, url_for,
-};
+use support::{Db, LABEL, LOGIN, Recording, Replay, VW, ZID, host, observer_settings, url_for};
 
 fn sample_with(r: &Replay, settings: &Settings) -> Value {
     r.sample(&mut Observer::default(), settings)
