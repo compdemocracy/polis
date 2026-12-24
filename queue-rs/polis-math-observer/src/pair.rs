@@ -426,6 +426,7 @@ fn check(r: &Records) -> Result<Checked, Refusal> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use polis_pca_kmeans::votes::StorageConvention;
     use polis_queue_adapter::jobs::math::admission::{CaptureRef, MANIFEST_SCHEMA};
     use polis_queue_adapter::jobs::math::due::chain_key;
     use polis_queue_adapter::jobs::math::steps::RUN_SCHEMA;
@@ -435,6 +436,8 @@ mod tests {
     const LABEL: &str = "prod";
     const TICK: i64 = 5;
     const T: i64 = 100;
+    /// The agree value of storage, through the convention module.
+    const AGREE: i32 = StorageConvention::CURRENT.agree;
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -502,7 +505,7 @@ mod tests {
             previous: Some(previous),
             seed: None,
             skipped_updates: 0,
-            storage_agree: -1,
+            storage_agree: AGREE,
             reseed: None,
             pca_start: None,
         }
@@ -522,7 +525,7 @@ mod tests {
             votes: VotesRef {
                 schema: "votes".into(),
                 t: T,
-                storage_agree: -1,
+                storage_agree: AGREE,
                 rows: 3,
                 exact_duplicates: 0,
                 sha256: "votes".into(),
@@ -660,7 +663,7 @@ mod tests {
         let proven = prove(records()).unwrap();
         assert_eq!(
             (proven.tick(), proven.t(), proven.storage_agree()),
-            (TICK, T, -1)
+            (TICK, T, AGREE)
         );
         assert_eq!(proven.pca().job_id, id(11));
         assert_eq!(proven.kmeans().job_id, id(21));
@@ -856,7 +859,7 @@ mod tests {
                 "one run's sign not its manifest's",
                 true,
                 Box::new(|r| {
-                    pca_of(r).record.as_mut().unwrap().votes.storage_agree = 1;
+                    pca_of(r).record.as_mut().unwrap().votes.storage_agree = -AGREE;
                 }),
                 D,
                 "pca_run_record",
@@ -874,7 +877,7 @@ mod tests {
                 "one manifest's sign not the others'",
                 true,
                 Box::new(|r| {
-                    pca_of(r).manifest.as_mut().unwrap().storage_agree = 1;
+                    pca_of(r).manifest.as_mut().unwrap().storage_agree = -AGREE;
                 }),
                 N,
                 "pca_manifest",
