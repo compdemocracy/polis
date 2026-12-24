@@ -33,6 +33,14 @@
 //! **The verdict.** "Agrees" is said only where something was tested.
 //! - `agrees`: every exact value equal and every float within its tolerance,
 //!   at least one update after the younger of the two chains was seeded.
+//!   Never on a chain seeded after updates passed over
+//!   (`alternatives_unseeded`), whose k, groups and group centres no line
+//!   judges; there it is one of the next two.
+//! - `agrees_in_part`: the same on such a chain: every field compared, and
+//!   equal, and those no reason in `window_reasons` covers were judged (the
+//!   reasons and the fields each covers are `math::compare`'s table).
+//! - `equal_unjudged`: the same where a reason covers every field compared:
+//!   nothing on the line was judged.
 //! - `seed`: nothing differs at a seed completed after updates passed over
 //!   (`admission::Manifest::completes_a_seed`): the PCA and k-means results
 //!   there are Python's own document of that update, so their being equal is
@@ -68,7 +76,8 @@
 //! whole line's judgment away: that reason explains k, the groups and what
 //! follows from them, each other reason the fields it covers, and a
 //! `differs` there (in the PCA, the base clusters, any field none of them
-//! explains) is judged. There a reason the PCA chain's facts give covers no
+//! explains) is judged, and so is an `agrees_in_part` (the fields no reason
+//! covers, judged equal). There a reason the PCA chain's facts give covers no
 //! k-means field directly: the k-means chain started from Python's own state. The reason is the k-means
 //! results' own fact ([`ALTERNATIVES_UNSEEDED`]), carried from result to
 //! result beside the history. A conversation whose updates come
@@ -206,13 +215,15 @@ impl From<postgres::Error> for NotCompared {
 }
 
 /// The verdict's names, in the order of the module's notes.
-pub const VERDICTS: [&str; 6] = [
+pub const VERDICTS: [&str; 8] = [
     "agrees",
     "agrees_at_seed",
     "differs_in_window",
     "differs",
     "not_compared",
     "seed",
+    "agrees_in_part",
+    "equal_unjudged",
 ];
 
 /// The key of the k-means results' fact that their chain's first job
@@ -689,14 +700,38 @@ pub struct Judged {
 }
 
 impl Judged {
+    /// The chain was seeded after updates passed over: the reason
+    /// `alternatives_unseeded` holds, on every line of its k-means chain.
+    fn after_a_gap(&self) -> bool {
+        self.reasons.contains_key(&Reason::AlternativesUnseeded)
+    }
+
+    /// The fields compared here (each with something to compare) that no
+    /// reason that holds covers: those a line judges.
+    pub fn judged_fields(&self) -> BTreeSet<Field> {
+        self.compared
+            .outcomes
+            .iter()
+            .filter(|(f, o)| o.said(**f).is_some())
+            .map(|(f, _)| *f)
+            .filter(|f| !self.reasons.values().any(|covered| covered.contains(f)))
+            .collect()
+    }
+
     pub fn verdict(&self) -> &'static str {
         if self.compared.differing().is_empty() {
-            if self.updates_since_seed != 0 {
+            if self.updates_since_seed == 0 {
+                if self.at_completed_seed {
+                    VERDICTS[5]
+                } else {
+                    VERDICTS[1]
+                }
+            } else if !self.after_a_gap() {
                 VERDICTS[0]
-            } else if self.at_completed_seed {
-                VERDICTS[5]
+            } else if self.judged_fields().is_empty() {
+                VERDICTS[7]
             } else {
-                VERDICTS[1]
+                VERDICTS[6]
             }
         } else if self.unexplained.is_empty() {
             VERDICTS[2]
@@ -711,13 +746,24 @@ impl Judged {
     /// over (`alternatives_unseeded` holds) no reason takes the whole line's
     /// judgment away: each reason explains the fields it covers and nothing
     /// else, so a `differs` there (a field no reason explains) is judged,
-    /// whatever else holds.
+    /// whatever else holds, unless a chain's history is not known
+    /// (`history_incomplete`: where the seed was is then not known either).
+    ///
+    /// There, where nothing differs, the line never says `agrees`: the
+    /// fields a reason covers (k, the groups and their centres at least) were
+    /// not judged. It says `agrees_in_part`, judged: every field no reason
+    /// covers was compared and equal; or `equal_unjudged`, not judged, when
+    /// a reason covers every field compared.
     pub fn is_judged(&self) -> bool {
         let verdict = self.verdict();
-        let unseeded = self.reasons.contains_key(&Reason::AlternativesUnseeded);
-        [VERDICTS[0], VERDICTS[3]].contains(&verdict)
-            && self.updates_since_seed >= 1
-            && (self.reasons.is_empty() || (verdict == VERDICTS[3] && unseeded))
+        if self.updates_since_seed < 1 {
+            return false;
+        }
+        if self.after_a_gap() {
+            // A history not known says nothing of where the seed was.
+            return !self.history_incomplete && [VERDICTS[3], VERDICTS[6]].contains(&verdict);
+        }
+        [VERDICTS[0], VERDICTS[3]].contains(&verdict) && self.reasons.is_empty()
     }
 }
 

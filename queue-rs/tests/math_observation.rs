@@ -983,7 +983,9 @@ const BY_THE_GROUPS: [&str; 4] = ["k", "groups", "group_centers", "repness"];
 /// `alternatives_unseeded` holds. A difference it explains (k, the groups,
 /// their centres, the representativeness through them) is `differs_in_window`
 /// and not judged; any other difference (the PCA, the base clusters, the
-/// in-conversation set) is `differs` and judged; agreement is not judged.
+/// in-conversation set) is `differs` and judged; where nothing differs the
+/// line says `agrees_in_part` (never `agrees`: k and the groups were not
+/// judged), judged for the rest.
 fn after_a_completed_seed(line: &Value) {
     assert_eq!(
         names(line, "window_reasons"),
@@ -993,8 +995,8 @@ fn after_a_completed_seed(line: &Value) {
     assert_ne!(line["updates_since_seed"], 0, "{line}");
     let unexplained = names(line, "unexplained");
     if names(line, "differing").is_empty() {
-        assert_eq!(line["verdict"], "agrees", "{line}");
-        assert_eq!(line["judged"], 0, "{line}");
+        assert_eq!(line["verdict"], "agrees_in_part", "{line}");
+        assert_eq!(line["judged"], 1, "{line}");
     } else if unexplained.is_empty() {
         assert_eq!(line["verdict"], "differs_in_window", "{line}");
         assert_eq!(line["judged"], 0, "{line}");
@@ -1137,6 +1139,38 @@ fn a_late_vote_on_a_comment_the_seed_does_not_hold_is_aligned_and_the_chain_goes
         "the chain goes on: {line}"
     );
     assert_eq!(line["updates_since_seed"], 1, "{line}");
+}
+
+/// Updates 1 and 2 followed, 3 passed over, the seed at 4 and update 5
+/// followed: nothing differs at 5. The build before this said `agrees`
+/// there, judged 0, for a line whose k and groups no comparison can judge.
+/// It says `agrees_in_part`, judged: the fields no reason covers (all but
+/// k, the groups and their centres, by `alternatives_unseeded`) were
+/// compared and equal; every `<field>_equal` stays as compared.
+#[test]
+fn a_line_after_a_seed_after_a_gap_where_nothing_differs_agrees_in_part() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    r.python_writes(3, |_| {});
+    assert_eq!(r.update(4, |_| {})["verdict"], "seed");
+    let line = r.update(5, |_| {});
+    assert_eq!(names(&line, "differing"), Vec::<String>::new(), "{line}");
+    assert_eq!(
+        names(&line, "window_reasons"),
+        ["alternatives_unseeded"],
+        "{line}"
+    );
+    assert_eq!(line["verdict"], "agrees_in_part", "{line}");
+    assert_eq!(line["judged"], 1, "{line}");
+    for field in [
+        "k",
+        "groups",
+        "group_centers",
+        "pca_center",
+        "base_clusters",
+    ] {
+        assert_eq!(line[format!("{field}_equal")], true, "{field}: {line}");
+    }
 }
 
 /// A conversation that Python updates faster than its chains follow: every
@@ -3139,10 +3173,11 @@ fn told(passed_over: &[usize], lines: &[Value]) -> String {
     let count = |verdict: &str| lines.iter().filter(|l| l["verdict"] == verdict).count();
     let judged = lines.iter().filter(|l| l["judged"] == 1).count();
     format!(
-        "passed over {passed_over:?}: {} lines, {judged} judged, {} agrees, {} agrees_at_seed, \
-         {} seed, {} differs_in_window, differs at {:?}, of them judged {:?}",
+        "passed over {passed_over:?}: {} lines, {judged} judged, {} agrees, {} agrees_in_part, \
+         {} agrees_at_seed, {} seed, {} differs_in_window, differs at {:?}, of them judged {:?}",
         lines.len(),
         count("agrees"),
+        count("agrees_in_part"),
         count("agrees_at_seed"),
         count("seed"),
         count("differs_in_window"),
@@ -3239,7 +3274,10 @@ fn single_updates_passed_over_leave_the_pca_and_base_clusters_pythons_after_the_
     done.sort_by_key(|(u, _)| *u);
     for (u, lines) in &done {
         println!("{}", told(&[*u], lines));
-        for line in lines.iter().filter(|l| l["verdict"] != "agrees") {
+        for line in lines
+            .iter()
+            .filter(|l| !["agrees", "agrees_in_part"].contains(&l["verdict"].as_str().unwrap()))
+        {
             println!(
                 "  update {}: {} judged {} reasons {} differing {} unexplained {} since seed {} k {}/{}",
                 line["math_tick"],

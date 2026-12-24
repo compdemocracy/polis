@@ -315,7 +315,33 @@ fn a_seed_completed_after_a_gap_is_a_seed_at_its_update_and_no_window_after_it()
         ("differs_in_window", false)
     );
     assert_eq!(verdict(center, next(), unseeded(next())), ("differs", true));
-    assert_eq!(verdict(same, next(), unseeded(next())), ("agrees", false));
+    // Nothing differs: never `agrees` for the k and groups it did not
+    // judge; the rest was judged equal (the read's line: `agrees`, judged 0).
+    assert_eq!(
+        verdict(same, next(), unseeded(next())),
+        ("agrees_in_part", true)
+    );
+    // A reason covering every field compared: nothing judged, and the word
+    // says so.
+    let d = fixture::document();
+    let mut j = judge(&material_with(&d, next(), unseeded(next()))).unwrap();
+    let every: BTreeSet<Field> = Field::ALL.into_iter().collect();
+    j.reasons.insert(Reason::HistoryIncomplete, every.clone());
+    assert!(j.judged_fields().is_empty());
+    assert_eq!((j.verdict(), j.is_judged()), ("equal_unjudged", false));
+    j.reasons.remove(&Reason::HistoryIncomplete);
+    assert_eq!(
+        j.judged_fields(),
+        every
+            .into_iter()
+            .filter(|f| ![Field::K, Field::Groups, Field::GroupCenters].contains(f))
+            .collect()
+    );
+    // Without a gap an agreement past the seed with no reason is `agrees`,
+    // as before, and with one it is `agrees`, not judged, as before.
+    assert_eq!(verdict(same, next(), next()), ("agrees", true));
+    let window = with(1, |u| u.row_order_differs = true);
+    assert_eq!(verdict(same, window, next()), ("agrees", false));
     // No reason beside it takes the line's judgment away: a centre no
     // reason explains is judged with the PCA chain's row order in its
     // window, and with its older seed (block of the read: an unexplained

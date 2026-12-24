@@ -270,8 +270,12 @@ of:
   the next update on, with no window; its k-means lines all name
   `alternatives_unseeded` (the groupings of the k not chosen and the smoother's
   count are not in a document), which explains k, the groups and what follows
-  from them and nothing else, so a `differs` in any other field there is still
-  judged;
+  from them and nothing else, so a `differs` in any other field there is
+  judged, whatever other reason holds. On such a chain no line says `agrees`:
+  where nothing differs it says `agrees_in_part` (judged: the fields no reason
+  in `window_reasons` covers were compared and equal, the others were not
+  judged), or `equal_unjudged` (not judged) when a reason covers every field
+  compared;
 - `differs_in_window`: something differs and `window_reasons` explains each
   difference: the chain was seeded, or seeded again, at most four updates ago;
   its row order was not Python's; it passed over Python updates; and so on. A

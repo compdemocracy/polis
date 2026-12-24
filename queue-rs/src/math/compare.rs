@@ -126,7 +126,9 @@
 //!   chain started from Python's own state, so a reason the PCA chain's facts
 //!   give covers the PCA chain's own fields only, and a k-means field is
 //!   explained through them (`Field::computed_from`). A line where nothing
-//!   differs is not judged.
+//!   differs there never says `agrees`: it says `agrees_in_part` and is
+//!   judged for the fields no reason covers (`equal_unjudged` when a reason
+//!   covers every one).
 //! - The consensus rank is `p-success * p-test`; an x86 Python may order
 //!   exactly tied entries otherwise (`polis_pca_kmeans::repness`, "No
 //!   floating-point sum"). Another comment, or other counts, is never a tie.
