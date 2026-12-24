@@ -13,7 +13,8 @@
 //!   its field. A tie (two comments of equal rank in another order, two
 //!   clusters with exchanged ids) has no exemption.
 //! - `not_compared`: there is no valid pair: a document that cannot be read,
-//!   or a reason the caller states ([`Pairing::Refused`]: the inputs, the
+//!   a bounded number that cannot be compared without loss, or a reason the
+//!   caller states ([`Pairing::Refused`]: the inputs, the
 //!   moderation, the size).
 //!
 //! **The rules.** Participants, comments, base clusters and groups are
@@ -38,7 +39,12 @@
 //!   lists (`repness`, `consensus`, `repness_full`); `1e-9` absolute
 //!   ([`CORRELATION`]) for `participant_info`'s group correlations. A
 //!   bounded value is read as a number, written as an integer or a float,
-//!   and its difference is in its family's largest difference. Only
+//!   and one lossless difference ([`Difference`]) is both what the bound
+//!   reads and what its family's largest difference reports. A bounded
+//!   number that cannot be held without loss (an integer that is no
+//!   binary64 value, such as 2^53 + 1), or that its family cannot hold (a
+//!   group correlation outside [-1, 1]), makes the pair `not_compared`
+//!   (`out_of_range`, with its field), never a comparison. Only
 //!   these carry a bound: a float of a list that is not one of its named
 //!   statistics ([`STATISTICS`]) is exact, as is every other number.
 //! - Ids and counts (comment, participant, group and base cluster ids, every
@@ -92,10 +98,56 @@ pub struct Bound {
 }
 
 impl Bound {
-    /// Whether `|rust - python| <= abs + rel * |python|`; never for a
-    /// number that is not finite.
+    /// Whether `|rust - python| <= abs + rel * |python|`, the difference
+    /// taken exactly ([`Difference`]); never for a number, or a difference,
+    /// that is not finite.
     pub fn holds(self, rust: f64, python: f64) -> bool {
-        (rust - python).abs() <= self.abs + self.rel * python.abs()
+        Difference::of(rust, python).is_some_and(|d| d.within(self, python))
+    }
+}
+
+/// The difference of two finite binary64 values, held without loss: the
+/// binary64 nearest to it (`rounded`) and what rounding left out
+/// (`error`), so that `a - b == rounded + error` exactly (Knuth's
+/// two-sum). One computation gives both the largest difference a
+/// family reports (`|rounded|`) and the bound's answer ([`Difference::within`]),
+/// which reads the exact difference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Difference {
+    pub rounded: f64,
+    pub error: f64,
+}
+
+impl Difference {
+    /// `a - b`; none when either is not finite or the difference is past
+    /// what binary64 holds.
+    pub fn of(a: f64, b: f64) -> Option<Self> {
+        if !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        let nb = -b;
+        let rounded = a + nb;
+        let bv = rounded - a;
+        let error = (a - (rounded - bv)) + (nb - bv);
+        (rounded.is_finite() && error.is_finite()).then_some(Self { rounded, error })
+    }
+
+    /// The largest difference as reported: the binary64 nearest to
+    /// `|a - b|`.
+    pub fn magnitude(self) -> f64 {
+        self.rounded.abs()
+    }
+
+    /// Whether the exact `|a - b|` is at most `abs + rel * |python|` (the
+    /// bound's own value, as binary64). Rounding to nearest is monotone, so
+    /// the exact difference is under the bound when its rounded value is,
+    /// over it when its rounded value is, and at the bound's value only when
+    /// what rounding left out does not lie past it.
+    pub fn within(self, bound: Bound, python: f64) -> bool {
+        let limit = bound.abs + bound.rel * python.abs();
+        let m = self.magnitude();
+        m < limit
+            || (m == limit && (self.error == 0.0 || (self.error < 0.0) != (self.rounded < 0.0)))
     }
 }
 
@@ -139,6 +191,12 @@ pub enum NotCompared {
     Inputs,
     /// Stated by the caller: a document or its inputs are past a size limit.
     Size,
+    /// A number of a bounded family that cannot be compared without loss,
+    /// or that the family cannot hold: an integer that is no binary64 value
+    /// (2^53 + 1), a difference past what binary64 holds, or a value outside
+    /// the family's range ([`Family::range`]: a group correlation outside
+    /// [-1, 1]). The field is where (its path in the fixed names).
+    OutOfRange,
 }
 
 impl NotCompared {
@@ -150,6 +208,7 @@ impl NotCompared {
             Self::Moderation => "moderation",
             Self::Inputs => "inputs",
             Self::Size => "size",
+            Self::OutOfRange => "out_of_range",
         }
     }
 }
@@ -365,6 +424,15 @@ impl Family {
             Self::GroupAwareConsensus => "group_aware_consensus",
         }
     }
+
+    /// The values a family can hold, where it has a range: a correlation is
+    /// in [-1, 1]. A value outside it is not compared ([`NotCompared::OutOfRange`]).
+    pub fn range(self) -> Option<(f64, f64)> {
+        match self {
+            Self::Correlations => Some((-1.0, 1.0)),
+            _ => None,
+        }
+    }
 }
 
 /// The largest absolute difference of each family over the numbers the two
@@ -559,8 +627,12 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
     let mut walk = Walk {
         failures: Vec::new(),
         maxima: Maxima::complete(),
+        refused: None,
     };
     walk.document(r, p, &rr, &pr);
+    if let Some(field) = &walk.refused {
+        return unread(NotCompared::OutOfRange, Some(field));
+    }
     let mut failures = walk.failures;
     // The facts' failures come before the fields', after the keys'.
     let keys = failures.iter().take_while(|f| f.rule == Rule::Keys).count();
@@ -1383,9 +1455,31 @@ fn segment(parent: &[&'static str], key: &str) -> &'static str {
 struct Walk {
     failures: Vec<Failure>,
     maxima: Maxima,
+    /// The first bounded number that cannot be compared without loss or
+    /// that its family cannot hold: the pair is not compared.
+    refused: Option<String>,
+}
+
+/// A number as binary64 without loss: a finite float as it is, an integer
+/// only when it is itself a binary64 value (every integer up to 2^53 in
+/// magnitude, and 10^16, but not 2^53 + 1).
+fn lossless(n: &Number) -> Option<f64> {
+    match integer(n) {
+        Some(i) => {
+            let f = i as f64;
+            (f as i128 == i).then_some(f)
+        }
+        None => n.as_f64().filter(|x| x.is_finite()),
+    }
 }
 
 impl Walk {
+    fn refuse(&mut self, path: &[&'static str]) {
+        if self.refused.is_none() {
+            self.refused = Some(path.join("."));
+        }
+    }
+
     fn fail(&mut self, rule: Rule, path: &[&'static str]) {
         self.failures.push(Failure {
             rule,
@@ -1516,13 +1610,28 @@ impl Walk {
                 }
             }
             Kind::Bounded(bound, rule) => {
-                let (Some(a), Some(b)) = (r.as_f64(), p.as_f64()) else {
-                    self.fail(rule, path);
-                    self.maxima.lose(class.family);
+                // One lossless difference gives both the family's largest
+                // difference and the bound's answer; a number that cannot
+                // be held so, or that the family cannot hold, is not
+                // compared at all.
+                let outside = |x: f64| {
+                    class
+                        .family
+                        .and_then(Family::range)
+                        .is_some_and(|(lo, hi)| !(lo..=hi).contains(&x))
+                };
+                let read = match (lossless(r), lossless(p)) {
+                    (Some(a), Some(b)) if !outside(a) && !outside(b) => {
+                        Difference::of(a, b).map(|d| (d, b))
+                    }
+                    _ => None,
+                };
+                let Some((difference, python)) = read else {
+                    self.refuse(path);
                     return;
                 };
-                self.maxima.record(class.family, (a - b).abs());
-                if !bound.holds(a, b) {
+                self.maxima.record(class.family, difference.magnitude());
+                if !difference.within(bound, python) {
                     self.fail(rule, path);
                 }
             }

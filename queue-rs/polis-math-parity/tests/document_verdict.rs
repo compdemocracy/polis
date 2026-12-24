@@ -27,8 +27,8 @@ use polis_math_outputs::priorities::{CommentPriorities, comment_priorities};
 use polis_math_outputs::raw::fold_raw;
 use polis_math_outputs::tallies::{Tallies, tallies};
 use polis_math_parity::document_verdict::{
-    AXIS, Bound, CORRELATION, Family, Judged, NotCompared, Pairing, Priorities, Rule, STATISTIC,
-    Verdict, identical, judge,
+    AXIS, Bound, CORRELATION, Difference, Family, Judged, NotCompared, Pairing, Priorities, Rule,
+    STATISTIC, Verdict, identical, judge,
 };
 use polis_pca_kmeans::kmeans::{
     KmeansInput, KmeansOutput, KmeansState, Point, kmeans_update, vote_counts_before_moderation,
@@ -261,14 +261,17 @@ const BOUNDED: [(&str, Family, Bound, Rule); 14] = [
 fn each_bound_holds_at_its_edge_and_fails_just_past_it() {
     for (pointer, family, bound, rule) in BOUNDED {
         // P zero: the absolute part alone, met exactly, then passed.
-        // P one: the relative part, inside by the absolute part, then past.
+        // P one: the relative part, inside by the absolute part, then past
+        // (a half for a family whose range ends at one: a correlation past
+        // one is not compared).
+        let one = family.range().map_or(1.0, |(_, hi)| hi / 2.0);
         let cases = [
             (0.0, bound.abs, true),
             (0.0, -bound.abs, true),
             (0.0, bound.abs * 1.5, false),
-            (1.0, 1.0 + bound.rel + bound.abs * 0.5, true),
-            (1.0, 1.0 - bound.rel - bound.abs * 0.5, true),
-            (1.0, 1.0 + bound.rel + bound.abs * 2.0, false),
+            (one, one + one * bound.rel + bound.abs * 0.5, true),
+            (one, one - one * bound.rel - bound.abs * 0.5, true),
+            (one, one + one * bound.rel + bound.abs * 2.0, false),
         ];
         for (python, rust, holds) in cases {
             let (mut p, mut r) = (doc(), doc());
@@ -820,6 +823,23 @@ const REPLAY: [(&str, usize, usize, usize); 4] = [
     ("biodiversity-single", 201, 0, NEGATIVE_ZERO[3]),
 ];
 const NEGATIVE_ZERO: [usize; 4] = [76, 206, 105, 201];
+/// The documents of each recording, in `REPLAY`'s order, where Python
+/// wrote a group correlation of 1.0000000000000002 (one binary64 step past
+/// one): outside the family's range, so not compared, even against itself.
+const CORRELATION_PAST_ONE: [usize; 4] = [0, 9, 0, 4];
+
+/// Whether a document holds a group correlation outside [-1, 1].
+fn correlation_outside_its_range(doc: &Value) -> bool {
+    doc["participant_info"].as_object().is_some_and(|info| {
+        info.values().any(|p| {
+            p["group_correlations"].as_object().is_some_and(|c| {
+                c.values()
+                    .filter_map(Value::as_f64)
+                    .any(|x| !(-1.0..=1.0).contains(&x))
+            })
+        })
+    })
+}
 
 #[test]
 fn every_replay_document_reads_is_identical_to_itself_and_to_its_jsonb_form_only_without_negative_zero()
@@ -827,6 +847,7 @@ fn every_replay_document_reads_is_identical_to_itself_and_to_its_jsonb_form_only
     let folder = support::fixtures::fixtures().join("math-document-replay");
     let mut total = (0, 0, 0);
     let mut found = Vec::new();
+    let mut past_one = Vec::new();
     for (name, updates, windows, negative) in REPLAY {
         let file = format!("{name}.jsonl.xz");
         // The recording is the one SHA256SUMS lists.
@@ -844,7 +865,7 @@ fn every_replay_document_reads_is_identical_to_itself_and_to_its_jsonb_form_only
         let mut lines = text.lines();
         let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(header["updates"], updates);
-        let (mut n, mut in_window, mut with_negative) = (0, 0, 0);
+        let (mut n, mut in_window, mut with_negative, mut outside) = (0, 0, 0, 0);
         let mut polled = 0;
         for (i, line) in lines.enumerate() {
             let u: Value = serde_json::from_str(line).unwrap();
@@ -857,6 +878,37 @@ fn every_replay_document_reads_is_identical_to_itself_and_to_its_jsonb_form_only
                 polled = u["db_comments"].as_i64().unwrap();
             }
             let window = u["db_comments"].as_i64().unwrap() != polled;
+            let stored = jsonb_form(python);
+            let negative_zero = !identical(&stored, python);
+            if negative_zero {
+                with_negative += 1;
+            }
+            // A correlation past one cannot be a correlation: the pair is
+            // not compared, Python's document against itself too.
+            if correlation_outside_its_range(python) {
+                outside += 1;
+                for j in [
+                    judge(python, python, Pairing::Formed),
+                    judge(&stored, python, Pairing::Formed),
+                ] {
+                    assert!(
+                        matches!(
+                            j.verdict,
+                            Verdict::NotCompared {
+                                reason: NotCompared::OutOfRange,
+                                ..
+                            }
+                        ),
+                        "{name} {i}: {:?}",
+                        j.verdict
+                    );
+                }
+                if window {
+                    in_window += 1;
+                }
+                n += 1;
+                continue;
+            }
             let j = judge(python, python, Pairing::Formed);
             assert_eq!(
                 j.verdict,
@@ -876,13 +928,11 @@ fn every_replay_document_reads_is_identical_to_itself_and_to_its_jsonb_form_only
             }
             // Python's document read back from jsonb, the Rust's equal in
             // every bit to Python's as written.
-            let stored = jsonb_form(python);
             let j = judge(&stored, python, Pairing::Formed);
-            if identical(&stored, python) {
-                assert_eq!(j.verdict, Verdict::Identical, "{name} {i}");
-            } else {
-                with_negative += 1;
+            if negative_zero {
                 assert_eq!(j.verdict, Verdict::WithinBounds, "{name} {i}");
+            } else {
+                assert_eq!(j.verdict, Verdict::Identical, "{name} {i}");
             }
             n += 1;
         }
@@ -890,6 +940,7 @@ fn every_replay_document_reads_is_identical_to_itself_and_to_its_jsonb_form_only
             "{name}: {n} updates, {in_window} in a moderation window, {with_negative} with a negative zero"
         );
         found.push((name, n, in_window, with_negative));
+        past_one.push(outside);
         assert_eq!((n, in_window), (updates, windows), "{name}");
         total.0 += n;
         total.1 += in_window;
@@ -906,6 +957,7 @@ fn every_replay_document_reads_is_identical_to_itself_and_to_its_jsonb_form_only
         NEGATIVE_ZERO.to_vec(),
         "{found:?}"
     );
+    assert_eq!(past_one, CORRELATION_PAST_ONE.to_vec());
 }
 
 // ---- pairs formed from files: the writer's chain against Python's documents ----
@@ -1189,7 +1241,14 @@ const NOT_AN_UPDATE: [&str; 3] = [
 ];
 
 /// The verdicts of the 112 updates of the writer's recordings, counted.
-const RECORDED_VERDICTS: [(&str, usize); 2] = [("identical", 61), ("within_bounds", 51)];
+/// Three of the Rust's documents hold group correlations of
+/// ±1.0000000000000002 (one binary64 step past one) where Python's hold
+/// ±1.0: outside the family's range, so not compared.
+const RECORDED_VERDICTS: [(&str, usize); 3] = [
+    ("identical", 61),
+    ("not_compared out_of_range", 3),
+    ("within_bounds", 48),
+];
 
 #[test]
 fn every_recorded_document_of_the_writer_against_the_rust_s_own() {
@@ -1441,10 +1500,6 @@ fn integer_coordinates_count_and_the_failing_copy_is_named() {
         ("/pca/comps/0/0", Family::Components),
         ("/base-clusters/x/0", Family::BaseXy),
         ("/group_clusters/0/center/0", Family::GroupCenters),
-        (
-            "/participant_info/0/group_correlations/0",
-            Family::Correlations,
-        ),
     ] {
         let (mut p, mut r) = (doc(), doc());
         *at(&mut p, pointer) = json!(3);
@@ -1453,6 +1508,14 @@ fn integer_coordinates_count_and_the_failing_copy_is_named() {
         assert_eq!(j.maxima.get(family), Some(2.0), "{pointer}");
         assert!(matches!(j.verdict, Verdict::Differs { .. }), "{pointer}");
     }
+    // A correlation is in [-1, 1]: integers 0 against 1 count; 3 against 5
+    // are not compared (`a_bounded_number_is_compared_by_one_lossless_difference_or_not_at_all`).
+    let (mut p, mut r) = (doc(), doc());
+    *at(&mut p, "/participant_info/0/group_correlations/0") = json!(0);
+    *at(&mut r, "/participant_info/0/group_correlations/0") = json!(1);
+    let j = formed(&p, &r);
+    assert_eq!(j.maxima.get(Family::Correlations), Some(1.0));
+    assert!(matches!(j.verdict, Verdict::Differs { .. }));
     // The reader's case: one participant's group in participant_info.
     let p = json!({"user-vote-counts": {"0": 2}, "participant_info": {"0": {"group": 0}}});
     let r = json!({"user-vote-counts": {"0": 2}, "participant_info": {"0": {"group": 1}}});
@@ -1902,4 +1965,112 @@ fn the_largest_differences_count_integers() {
     let j = formed(&p, &r);
     assert_eq!(differs(&j).0, Rule::Exact);
     assert_eq!(j.maxima.get(Family::GroupAwareConsensus), None);
+}
+
+// ---- the cases of the confirming read ----
+
+/// The confirming read's case: group correlations of 2^53 and 2^53 + 1, in
+/// either order, gave a largest difference of 0 and `within_bounds`: each
+/// was rounded to binary64 before the difference was taken. One lossless
+/// difference is both what the bound reads and what the family's largest
+/// difference reports, and a bounded number that cannot be held without
+/// loss, or that its family cannot hold, makes the pair not compared.
+#[test]
+fn a_bounded_number_is_compared_by_one_lossless_difference_or_not_at_all() {
+    const CORRELATIONS: &str = "participant_info.*.group_correlations.*";
+    const PROJ: &str = "proj.*.*";
+    let n: u64 = 1 << 53;
+    let refused = |j: &Judged, field: &str| {
+        assert_eq!(
+            j.verdict,
+            Verdict::NotCompared {
+                reason: NotCompared::OutOfRange,
+                field: Some(field.to_owned())
+            },
+            "{:?}",
+            j.failures
+        );
+        assert!(j.failures.is_empty(), "{:?}", j.failures);
+        assert!(j.facts.named().iter().all(|(_, v, _)| v.is_none()));
+        assert!(Family::ALL.iter().all(|f| j.maxima.0[f].is_none()));
+        assert_eq!(j.to_value()["reason"], "out_of_range");
+    };
+    let correlation = |x: Value| {
+        json!({"user-vote-counts": {"1": 1},
+               "participant_info": {"1": {"group": null, "group_correlations": {"0": x}}}})
+    };
+    // The read's case, both orders.
+    for (p, r) in [(n, n + 1), (n + 1, n)] {
+        refused(
+            &formed(&correlation(json!(p)), &correlation(json!(r))),
+            CORRELATIONS,
+        );
+    }
+    // Its control: 0 against 1 differs, by 1.
+    let j = formed(&correlation(json!(0)), &correlation(json!(1)));
+    assert_eq!(
+        differs(&j),
+        (Rule::CorrelationBound, CORRELATIONS.to_owned())
+    );
+    assert_eq!(j.maxima.get(Family::Correlations), Some(1.0));
+    // A correlation outside [-1, 1] is not compared, equal or not, written
+    // as an integer or a float, on either side; its ends are compared.
+    for (p, r) in [
+        (json!(2), json!(2)),
+        (json!(1.5), json!(0.5)),
+        (json!(0.5), json!(-1.000_000_000_000_000_2)),
+    ] {
+        refused(&formed(&correlation(p), &correlation(r)), CORRELATIONS);
+    }
+    let j = formed(&correlation(json!(1.0)), &correlation(json!(-1)));
+    assert_eq!(j.maxima.get(Family::Correlations), Some(2.0));
+    // An axis has no range, but an integer that is no binary64 value
+    // (2^53 + 1) cannot be held exactly: not compared, either order, either
+    // side, equal or not. Every integer up to 2^53 in magnitude is compared,
+    // and so is a larger one that binary64 holds (2^53 + 2).
+    let axis = |x: Value| json!({"proj": {"0": [x, 0]}});
+    for (p, r) in [(n, n + 1), (n + 1, n), (n + 1, n + 1)] {
+        refused(&formed(&axis(json!(p)), &axis(json!(r))), PROJ);
+    }
+    let below = -i64::try_from(n).unwrap() - 1;
+    refused(&formed(&axis(json!(below)), &axis(json!(0))), PROJ);
+    let j = formed(&axis(json!(n - 1)), &axis(json!(n)));
+    assert_eq!(j.verdict, Verdict::WithinBounds, "{:?}", j.failures);
+    assert_eq!(j.maxima.get(Family::Proj), Some(1.0));
+    let j = formed(&axis(json!(n)), &axis(json!(n + 2)));
+    assert_eq!(j.verdict, Verdict::WithinBounds, "{:?}", j.failures);
+    assert_eq!(j.maxima.get(Family::Proj), Some(2.0));
+    // A difference past what binary64 holds is not compared.
+    refused(
+        &formed(&axis(json!(f64::MAX)), &axis(json!(-f64::MAX))),
+        PROJ,
+    );
+    // The bound reads the exact difference. Python's correlation -1e-30
+    // against the Rust's 1e-9: the difference rounds to the bound's own value
+    // but lies past it, so it fails; 1e-30 against 1e-9 lies inside it and
+    // holds. The largest difference reported is the same difference, rounded.
+    let tiny = 1e-30;
+    assert_eq!(CORRELATION.abs + tiny, CORRELATION.abs);
+    let j = formed(
+        &correlation(json!(-tiny)),
+        &correlation(json!(CORRELATION.abs)),
+    );
+    assert_eq!(
+        differs(&j),
+        (Rule::CorrelationBound, CORRELATIONS.to_owned())
+    );
+    assert_eq!(j.maxima.get(Family::Correlations), Some(CORRELATION.abs));
+    let j = formed(
+        &correlation(json!(tiny)),
+        &correlation(json!(CORRELATION.abs)),
+    );
+    assert_eq!(j.verdict, Verdict::WithinBounds, "{:?}", j.failures);
+    assert_eq!(j.maxima.get(Family::Correlations), Some(CORRELATION.abs));
+    // The difference itself: exact, or none.
+    let d = Difference::of(CORRELATION.abs, -tiny).unwrap();
+    assert_eq!((d.rounded, d.error), (CORRELATION.abs, tiny));
+    assert_eq!(Difference::of(f64::MAX, -f64::MAX), None);
+    assert_eq!(Difference::of(f64::NAN, 0.0), None);
+    assert!(!CORRELATION.holds(CORRELATION.abs, -tiny));
+    assert!(CORRELATION.holds(CORRELATION.abs, tiny));
 }
