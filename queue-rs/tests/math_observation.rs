@@ -2547,9 +2547,9 @@ fn kmeans_state_at(r: &mut Replay, tick: i64) -> polis_pca_kmeans::kmeans::Kmean
 /// PCA and k-means results are Python's document of update 4, which holds
 /// neither the smoother's count nor the groupings of the k not chosen.
 /// Python, and the chain that followed every update, choose k = 3 from
-/// update 6. What the seeded chain chooses after that, and that its
-/// difference lasts past any window, is pinned here as it is; whatever it
-/// is, each line after the seed names `alternatives_unseeded`, a difference
+/// update 6. The seeded chain's best k is the warm chain's at every update,
+/// yet it keeps choosing 2 to the last update, past any window (pinned as it
+/// is). Each line after the seed names `alternatives_unseeded`, a difference
 /// in k and the groups is not judged, and a difference in any other field
 /// (the PCA, the base clusters) is judged `differs` (on the build that ran
 /// this update again from older components, the PCA's components differed
@@ -2588,6 +2588,19 @@ fn a_seed_after_a_gap_with_a_kmeans_job_in_flight_judges_what_the_groups_do_not_
             line["judged"]
         );
         after_a_completed_seed(&line);
+        // The best k is the warm chain's at every update, yet from update 6
+        // the choice stays 2 where Python's and the warm chain's is 3: the
+        // smoother's count the document could not hold decides it, and the
+        // best k then moves between 2 and 3, so no count of updates ends it.
+        assert_eq!(
+            seeded.state.smoother.last_k, warm.state.smoother.last_k,
+            "update {tick}: the best k"
+        );
+        if tick >= 6 {
+            assert_eq!((seeded.chosen_k, warm.chosen_k), (Some(2), Some(3)));
+            assert_eq!(names(&line, "differing"), ["k", "groups", "repness"]);
+            assert_eq!(line["verdict"], "differs_in_window", "{line}");
+        }
     }
 }
 
