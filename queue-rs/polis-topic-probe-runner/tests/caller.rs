@@ -102,7 +102,8 @@ exit 0
 
 /// The stand-in runtime: answers the runtime's command line as a runtime
 /// that honours every setting, for whatever request directory and name the
-/// runner's `create` gives it; `runtime-scenario` `hold` keeps the
+/// runner's `create` gives it (the baseline's and then the container's,
+/// each removed before the next create); `runtime-scenario` `hold` keeps the
 /// program running until it is removed.
 const RUNTIME: &str = r#"#!/bin/sh
 here=$(dirname "$0")
@@ -183,7 +184,10 @@ impl Case {
                 .replace("@HOSTNAME@", &id()[..12])
                 .replace("@PROGRAM@", PROGRAM)
                 .replace("@IMAGE_ID@", &image_id())
-                .replace("@IMAGE@", IMAGE),
+                .replace("@IMAGE@", IMAGE)
+                // After any run of these tests: the runner holds the
+                // creation time not before its own create.
+                .replace("@CREATED@", "2999-01-01T00:00:00Z"),
         )
         .unwrap();
         let made = json!([made]);
@@ -439,13 +443,14 @@ fn a_signal_while_a_runner_runs_is_passed_on_its_line_printed_and_work_is_gone()
     assert_eq!(printed[0]["reason"], "interrupted");
     assert_eq!(printed[0]["removed"], true);
     assert!(!case.work.exists());
-    // The second request was never run.
+    // The second request was never run: two creates, the first request's
+    // baseline and its container.
     let creates = case
         .read("runtime.trace")
         .lines()
         .filter(|l| *l == "create")
         .count();
-    assert_eq!(creates, 1);
+    assert_eq!(creates, 2);
 }
 
 #[test]

@@ -1,12 +1,12 @@
 {
   "Id": "@ID@",
-  "Created": "2026-01-01T00:00:00.000000000Z",
+  "Created": "@CREATED@",
   "Path": "@PROGRAM@",
   "Args": [
     "/request"
   ],
   "State": {
-    "Status": "exited",
+    "Status": "created",
     "Running": false,
     "Paused": false,
     "Restarting": false,
@@ -15,8 +15,8 @@
     "Pid": 0,
     "ExitCode": 0,
     "Error": "",
-    "StartedAt": "2026-01-01T00:00:00.000000000Z",
-    "FinishedAt": "2026-01-01T00:00:01.000000000Z"
+    "StartedAt": "0001-01-01T00:00:00Z",
+    "FinishedAt": "0001-01-01T00:00:00Z"
   },
   "Image": "@IMAGE_ID@",
   "ResolvConfPath": "",

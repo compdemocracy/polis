@@ -276,30 +276,41 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         return refused("isolation_unavailable", Some("environment"));
     }
 
-    // Nothing was made by a create that failed or printed no id: nothing is
-    // touched.
-    let created = short(plan, &plan.create_args());
-    let message = String::from_utf8_lossy(&created.stderr).into_owned();
-    if !created.ok() {
-        return if isolation::name_in_use(&message) {
-            refused("name_in_use", None)
-        } else if let Some(setting) = isolation::refused_setting(&message) {
-            refused("isolation_unavailable", Some(setting))
-        } else if isolation::image_missing(&message) {
-            refused("image_unavailable", None)
-        } else {
-            refused("runtime_failed", Some("create"))
-        };
+    // The runtime's own defaults, from a container made from the same image
+    // with the same settings and no request, never started, removed before
+    // the request's container is made.
+    let baseline = match read_baseline(plan) {
+        Ok(baseline) => baseline,
+        Err((reason, detail)) => return refused(reason, Some(detail)),
+    };
+    if interrupt::raised() {
+        return refused("interrupted", None);
     }
-    let Some(id) = isolation::created_id(&created.stdout) else {
-        return refused("runtime_failed", Some("create"));
+
+    // Nothing was made by a create that failed or printed no id: nothing is
+    // touched. The container must have been made after this instant.
+    let not_before = now_ns();
+    let (id, message) = match create(plan, &plan.create_args()) {
+        Ok(made) => made,
+        Err((reason, detail)) => return refused(reason, detail),
     };
     let mut container = Container {
         plan,
         id,
         removed: false,
     };
-    let mut report = with_container(plan, identity, started, &mut container, &image, &message);
+    let mut report = with_container(
+        plan,
+        identity,
+        started,
+        &mut container,
+        Evidence {
+            image: &image,
+            baseline: &baseline,
+            not_before,
+        },
+        &message,
+    );
     if !container.removed {
         let _ = container.remove();
     }
@@ -315,6 +326,73 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
     report
 }
 
+/// The runner's clock, in nanoseconds after 1970.
+fn now_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX))
+}
+
+/// A `create` with `args`: the id it printed and its message, or why
+/// nothing was made (a reason and its detail). Nothing is touched when it
+/// fails or prints no id.
+fn create(
+    plan: &Plan,
+    args: &[String],
+) -> Result<(String, String), (&'static str, Option<&'static str>)> {
+    let created = short(plan, args);
+    let message = String::from_utf8_lossy(&created.stderr).into_owned();
+    if !created.ok() {
+        return Err(if isolation::name_in_use(&message) {
+            ("name_in_use", None)
+        } else if let Some(setting) = isolation::refused_setting(&message) {
+            ("isolation_unavailable", Some(setting))
+        } else if isolation::image_missing(&message) {
+            ("image_unavailable", None)
+        } else {
+            ("runtime_failed", Some("create"))
+        });
+    }
+    match isolation::created_id(&created.stdout) {
+        Some(id) => Ok((id, message)),
+        None => Err(("runtime_failed", Some("create"))),
+    }
+}
+
+/// The baseline ([`isolation::Baseline`]): created with
+/// [`Plan::baseline_args`], read by its id, and removed by its id whatever
+/// it said; never started. A failure is a reason and its detail: the
+/// create's own, `isolation_unavailable` for a warning or a baseline that
+/// is not one, `runtime_failed` `remove` for a removal not confirmed.
+fn read_baseline(plan: &Plan) -> Result<isolation::Baseline, (&'static str, &'static str)> {
+    let (id, message) = create(plan, &plan.baseline_args())
+        .map_err(|(reason, detail)| (reason, detail.unwrap_or("baseline")))?;
+    let mut container = Container {
+        plan,
+        id,
+        removed: false,
+    };
+    let read = match isolation::warned_setting(&message) {
+        Some(warned) => Err(warned),
+        None => inspect(plan, "container", &container.id).and_then(|made| {
+            isolation::baseline(&made, &container.id, &isolation::baseline_name(&plan.name))
+        }),
+    };
+    if !container.remove() {
+        return Err(("runtime_failed", "remove"));
+    }
+    read.map_err(|detail| ("isolation_unavailable", detail))
+}
+
+/// What the request's container is compared with besides the plan: the
+/// image's inspection, the baseline, and the runner's clock just before its
+/// `create`.
+struct Evidence<'a> {
+    image: &'a Value,
+    baseline: &'a isolation::Baseline,
+    not_before: i128,
+}
+
 /// The run of a container this run created: everything from its inspection
 /// to its line. The caller removes the container afterwards if this did not.
 fn with_container(
@@ -322,7 +400,7 @@ fn with_container(
     identity: &Identity,
     started: Instant,
     container: &mut Container<'_>,
-    image: &Value,
+    evidence: Evidence<'_>,
     create_message: &str,
 ) -> Report {
     let refused = |reason, detail| Report::not_compared(identity, &plan.name, reason, detail);
@@ -331,7 +409,13 @@ fn with_container(
         Some(warned) => Some(Cow::Borrowed(warned)),
         None => match &made {
             Ok(made) if isolation::is_the_created(made, &container.id, &plan.name) => {
-                isolation::unhonoured(plan, made, image)
+                isolation::unhonoured(
+                    plan,
+                    made,
+                    evidence.image,
+                    evidence.baseline,
+                    evidence.not_before,
+                )
             }
             Ok(_) => Some(Cow::Borrowed("inspect")),
             Err(why) => Some(Cow::Borrowed(*why)),

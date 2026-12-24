@@ -10,11 +10,16 @@
 //! configuration), parsed strictly (a key twice in any object, at any depth,
 //! refuses it), and compares it with the configuration it expects, built from
 //! the same values ([`unhonoured`]): the container's configuration, its host
-//! configuration, its mounts and its network settings, field by field, each
-//! exactly. A field the runner does not know is refused with its name
-//! (`unknown:<path>`), so a runtime that adds a setting, or reports one twice or
-//! in another form, never runs the program. A field that is known and not
-//! compared says why beside it, in [`expected`].
+//! configuration, its mounts and its network settings, field by field. Every
+//! field is compared, each in one of two ways ([`Want::kind`]): exactly with
+//! a value written in [`expected`], or with a value derived from what the
+//! runner itself knows (its id, its name, the request directory, the image
+//! and its inspection, the limits, its own clock at `create`, and the
+//! runtime's own defaults, read once per run from a [`Baseline`] container
+//! made from the same image with the same settings and no request). A field
+//! the runner does not know is refused with its name (`unknown:<path>`), so a
+//! runtime that adds a setting, or reports one twice or in another form,
+//! never runs the program.
 //!
 //! The settings: no network (`--network=none`); a read-only root; the request
 //! directory mounted read-only at [`MOUNT_TARGET`] as the only mount; the user
@@ -289,10 +294,21 @@ impl Plan {
     /// it are the runner's own figures and the values [`Plan::check`] passed. The
     /// image is the one positional value before the program's argument.
     pub fn create_args(&self) -> Vec<String> {
+        self.vector(&self.name, true)
+    }
+
+    /// The baseline's `create` command ([`Baseline`]): the same vector, named
+    /// [`baseline_name`], with no request (no mount of the request directory
+    /// and no scratch). It is never started.
+    pub fn baseline_args(&self) -> Vec<String> {
+        self.vector(&baseline_name(&self.name), false)
+    }
+
+    fn vector(&self, name: &str, request: bool) -> Vec<String> {
         let mut args = vec![
             "create".to_owned(),
             "--pull=never".to_owned(),
-            format!("--name={}", self.name),
+            format!("--name={name}"),
             "--network=none".to_owned(),
             "--read-only".to_owned(),
             format!("--user={USER}"),
@@ -305,14 +321,16 @@ impl Plan {
             format!("--memory-swap={}", self.limits.memory_bytes),
             format!("--pids-limit={}", self.limits.pids),
         ];
-        if let Some(options) = self.tmpfs_options() {
-            args.push(format!("--tmpfs={SCRATCH_TARGET}:{options}"));
-        }
-        args.extend([
-            format!(
+        if request {
+            if let Some(options) = self.tmpfs_options() {
+                args.push(format!("--tmpfs={SCRATCH_TARGET}:{options}"));
+            }
+            args.push(format!(
                 "--mount=type=bind,source={},target={MOUNT_TARGET},readonly",
                 self.source()
-            ),
+            ));
+        }
+        args.extend([
             format!("--workdir={MOUNT_TARGET}"),
             "--log-driver=none".to_owned(),
             format!("--entrypoint={}", self.program),
@@ -369,7 +387,8 @@ pub fn warned_setting(message: &str) -> Option<&'static str> {
 /// on the runner's line. A private user namespace is not one of them.
 /// `image`: the container is made from the image whose configuration was
 /// read. `configuration`: every field of the inspection is one the runner
-/// knows, compared exactly or not compared for the reason written beside it.
+/// knows, compared exactly or with a value derived from what the runner
+/// knows (the baseline's defaults among them).
 pub const PROVEN: [&str; 23] = [
     "network",
     "read-only",
@@ -429,38 +448,118 @@ pub fn no_such_container(message: &str) -> bool {
     m.contains("no such container") || m.contains("no such object")
 }
 
-/// What one field of the inspection must hold.
-#[derive(Debug, Clone)]
-pub enum Want {
-    /// Exactly this value: the same type, the same figure (an integer is
-    /// never equal to a fraction), every object with exactly these keys
-    /// (another key is refused by name), every list of this length.
-    Is(Value),
-    /// Null or an empty list: a list with nothing in it.
-    Nothing,
-    /// Null or an empty object: a map with nothing in it.
-    NoKeys,
-    /// The image's own value for the field. Absent, null, an empty list and
-    /// an empty object are all none, on either side; anything else must be
-    /// exactly the image's.
-    AsImage(Value),
-    /// A list of text holding at least these entries.
-    Holds(&'static [&'static str]),
-    /// Text, one of these.
-    OneOf(&'static [&'static str]),
-    /// An object with these fields and no other.
-    Fields(Vec<Field>),
-    /// Known and not compared, for the reason given.
-    Ignored(&'static str),
+/// The source of a value the runner derives from what it knows itself, and
+/// the rule that derives it (for the comparison's own description, and its
+/// test).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Known {
+    /// The id the runner's own `create` printed.
+    Id,
+    /// The first 12 digits of that id: the runtime names the container's
+    /// host after it.
+    Hostname,
+    /// The container's name, as the runner gave it, after a `/`.
+    Name,
+    /// The request directory's canonical path, the mount's source.
+    RequestDir,
+    /// The program's path, as the runner gave it.
+    Program,
+    /// The image as the runner names it.
+    Image,
+    /// The id of the image the runner inspected before its `create`.
+    ImageId,
+    /// The environment of the image the runner inspected, entry for entry.
+    ImageEnv,
+    /// A limit the runner checked and wrote into its vector, in the
+    /// runtime's own unit.
+    Limit,
 }
 
-/// One field: its key, the property a difference in it is named by, whether
-/// it may be absent (then read as null), and what it must hold.
+impl Known {
+    /// The rule, in words.
+    pub fn rule(self) -> &'static str {
+        match self {
+            Known::Id => "the id the runner's create printed",
+            Known::Hostname => "the first 12 digits of the id the runner's create printed",
+            Known::Name => "a slash and the name the runner gave the container",
+            Known::RequestDir => "the request directory's canonical path, read-only at /request",
+            Known::Program => "the program's path the runner was given",
+            Known::Image => "the image as the runner names it",
+            Known::ImageId => "the id of the image the runner inspected before its create",
+            Known::ImageEnv => "the inspected image's own environment, entry for entry",
+            Known::Limit => "the limit the runner checked and asked for, in the runtime's unit",
+        }
+    }
+}
+
+/// What one field of the inspection must hold. Every field the runner reads
+/// is of one of two kinds, and there is no third (nothing is "known and not
+/// compared"): compared exactly with a value written here ([`Want::Is`],
+/// [`Want::Absent`]), or compared with a value derived from what the runner
+/// itself knows ([`Want::From`], [`Want::Created`], [`Want::AsImage`],
+/// [`Want::Baseline`], [`Want::Paths`]). An object of fields
+/// ([`Want::Fields`]) holds exactly those keys, each one of the two kinds.
+#[derive(Debug, Clone)]
+pub enum Want {
+    /// Reported, and exactly this value: the same type, the same figure (an
+    /// integer is never equal to a fraction), every object with exactly
+    /// these keys (another key is refused by name), every list of this
+    /// length.
+    Is(Value),
+    /// Not reported: the runtime leaves the field out.
+    Absent,
+    /// Exactly this value, as [`Want::Is`], derived from what the runner knows.
+    From(Known, Value),
+    /// A time, `YYYY-MM-DDTHH:MM:SS` with up to nine places of a second and
+    /// `Z`, not before this many nanoseconds after 1970: the runner's own
+    /// clock just before its `create`.
+    Created(i128),
+    /// What the container takes from its image. When the inspected image's
+    /// own value (`image`) is something, exactly that; when it is none
+    /// (absent, null, an empty list or an empty object), exactly what the
+    /// baseline reports (`baseline`; absent when it reports nothing),
+    /// which must itself be none.
+    AsImage {
+        image: Value,
+        baseline: Option<Value>,
+    },
+    /// Exactly what the baseline reports for the field; absent when it
+    /// reports nothing.
+    Baseline(Option<Value>),
+    /// None, in the form the baseline reports it (absent, or exactly its
+    /// null, empty list or empty object); the baseline's own must be none.
+    NoneAs(Option<Value>),
+    /// A list of paths the runtime hides or makes read-only: exactly the
+    /// baseline's list, nothing appended, removed or reordered, and no entry
+    /// at, above or under [`MOUNT_TARGET`] or [`SCRATCH_TARGET`].
+    Paths(Value),
+    /// An object with these fields and no other.
+    Fields(Vec<Field>),
+}
+
+impl Want {
+    /// Which of the two kinds: `exact` or `derived`; `fields` for an object
+    /// whose fields each say.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Want::Is(_) | Want::Absent => "exact",
+            Want::From(..)
+            | Want::Created(_)
+            | Want::AsImage { .. }
+            | Want::Baseline(_)
+            | Want::NoneAs(_)
+            | Want::Paths(_) => "derived",
+            Want::Fields(_) => "fields",
+        }
+    }
+}
+
+/// One field: its key, the property a difference in it is named by, and
+/// what it must hold.
 #[derive(Debug, Clone)]
 pub struct Field {
     pub key: &'static str,
     pub property: &'static str,
-    pub absent: bool,
     pub want: Want,
 }
 
@@ -468,17 +567,6 @@ fn f(key: &'static str, property: &'static str, want: Want) -> Field {
     Field {
         key,
         property,
-        absent: false,
-        want,
-    }
-}
-
-/// A field the runtime leaves out when it holds nothing.
-fn opt(key: &'static str, property: &'static str, want: Want) -> Field {
-    Field {
-        key,
-        property,
-        absent: true,
         want,
     }
 }
@@ -487,9 +575,10 @@ fn is(v: Value) -> Want {
     Want::Is(v)
 }
 
-/// The paths the runtime hides inside every container (it may hide more on
-/// a host with more devices: the thermal-throttle entries of each CPU, for
-/// one). Fewer would show the container more of the host's `/proc` and `/sys`.
+/// The paths the runtime hides inside every container: the baseline must
+/// hold at least these (a host with more devices hides more: the
+/// thermal-throttle entry of each CPU, for one). Fewer would show the
+/// container more of the host's `/proc` and `/sys`.
 pub const MASKED: [&str; 12] = [
     "/proc/acpi",
     "/proc/asound",
@@ -505,7 +594,8 @@ pub const MASKED: [&str; 12] = [
     "/sys/firmware",
 ];
 
-/// The paths the runtime makes read-only inside every container.
+/// The paths the runtime makes read-only inside every container: the
+/// baseline must hold at least these.
 pub const READ_ONLY_PATHS: [&str; 5] = [
     "/proc/bus",
     "/proc/fs",
@@ -513,6 +603,184 @@ pub const READ_ONLY_PATHS: [&str; 5] = [
     "/proc/sys",
     "/proc/sysrq-trigger",
 ];
+
+/// The fields of the configuration the container takes from its image,
+/// each with the property a difference in it is named by.
+pub const FROM_IMAGE: [(&str, &str); 7] = [
+    ("ExposedPorts", "ports"),
+    ("Volumes", "mount"),
+    ("Labels", "labels"),
+    ("StopSignal", "stop-signal"),
+    ("Healthcheck", "healthcheck"),
+    ("OnBuild", "configuration"),
+    ("Shell", "configuration"),
+];
+
+/// The baseline's name for a run whose container is `name`: at most 54 of
+/// its bytes and `-baseline`, so at most 63.
+pub fn baseline_name(name: &str) -> String {
+    format!(
+        "{}-baseline",
+        name.get(..name.len().min(54)).unwrap_or(name)
+    )
+}
+
+/// Whether `path` is `target`, above it or under it.
+fn touches(path: &str, target: &str) -> bool {
+    path == target
+        || target
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || path
+            .strip_prefix(target)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// A list of plain absolute paths, none at, above or under the request's
+/// mount or the scratch, holding every one of `base`.
+fn clear_paths(list: &Value, base: &[&str]) -> bool {
+    let Some(paths) = list
+        .as_array()
+        .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<&str>>>())
+    else {
+        return false;
+    };
+    paths
+        .iter()
+        .all(|p| plain_absolute(p) && !touches(p, MOUNT_TARGET) && !touches(p, SCRATCH_TARGET))
+        && base.iter().all(|b| paths.contains(b))
+}
+
+/// The runtime's own defaults, read from a container the runner creates
+/// from the same image with the same settings and no request (no mount of
+/// the request directory, no scratch: [`Plan::baseline_args`]), never
+/// started and removed before the request's container is made. The fields
+/// read from it are those whose value is the host's or the runtime's own
+/// and cannot be a constant here: the masked and read-only paths (the
+/// runtime's default lists, which grow with the host's CPUs), the storage
+/// driver and where it keeps layers, the image's manifest as the runtime
+/// chose it, the size of `/dev/shm` (the daemon's default), the AppArmor
+/// profile (whether the host has the module) and the configuration the
+/// container takes from its image when the image has none. Nothing else of
+/// it is read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Baseline {
+    inspection: Value,
+}
+
+impl Baseline {
+    fn get(&self, path: &[&str]) -> Option<Value> {
+        path.iter()
+            .try_fold(&self.inspection, |at, key| at.get(*key))
+            .cloned()
+    }
+}
+
+/// The baseline, from the runtime's inspection of the container made with
+/// [`Plan::baseline_args`] (its id and name are the ones the runner gave and
+/// its create printed): its masked and read-only paths must each be a list
+/// of plain absolute paths holding [`MASKED`] and [`READ_ONLY_PATHS`], none at,
+/// above or under `/request` or the scratch, and its AppArmor profile none
+/// or the runtime's default. `Err` names what is not.
+pub fn baseline(inspection: &Value, id: &str, name: &str) -> Result<Baseline, &'static str> {
+    if !is_the_created(inspection, id, name) {
+        return Err("inspect");
+    }
+    let host = inspection.get("HostConfig").ok_or("configuration")?;
+    if !host
+        .get("MaskedPaths")
+        .is_some_and(|l| clear_paths(l, &MASKED))
+    {
+        return Err("masked-paths");
+    }
+    if !host
+        .get("ReadonlyPaths")
+        .is_some_and(|l| clear_paths(l, &READ_ONLY_PATHS))
+    {
+        return Err("readonly-paths");
+    }
+    if !matches!(
+        inspection.get("AppArmorProfile").and_then(Value::as_str),
+        Some("" | "docker-default")
+    ) {
+        return Err("apparmor");
+    }
+    Ok(Baseline {
+        inspection: inspection.clone(),
+    })
+}
+
+/// A time as the runtime writes it (`2026-12-24T10:39:25.280933549Z`: UTC,
+/// up to nine places of a second, or none), in nanoseconds after 1970; none
+/// for any other text.
+pub fn time_ns(text: &str) -> Option<i128> {
+    let b = text.as_bytes();
+    if !text.is_ascii() || b.len() < 20 || b[b.len() - 1] != b'Z' {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<i64> {
+        let s = &text[from..to];
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    let rest = &text[19..text.len() - 1];
+    let nanos = match rest.strip_prefix('.') {
+        None if rest.is_empty() => 0,
+        Some(fraction)
+            if (1..=9).contains(&fraction.len())
+                && fraction.bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            format!("{fraction:0<9}").parse::<i64>().ok()?
+        }
+        _ => return None,
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let month_days = usize::try_from(month - 1)
+        .ok()
+        .and_then(|m| days_in.get(m))?;
+    if day < 1 || day > *month_days || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // Days after 1970-01-01 of a date in the proleptic Gregorian calendar.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let year_of_era = y - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(i128::from(seconds) * 1_000_000_000 + i128::from(nanos))
+}
+
+/// The state of a container that was created and never started.
+pub fn created_state() -> Value {
+    json!({
+        "Status": "created", "Running": false, "Paused": false, "Restarting": false,
+        "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 0, "Error": "",
+        "StartedAt": "0001-01-01T00:00:00Z", "FinishedAt": "0001-01-01T00:00:00Z"
+    })
+}
 
 fn image_field(image: &Value, key: &str) -> Value {
     image
@@ -523,10 +791,19 @@ fn image_field(image: &Value, key: &str) -> Value {
 }
 
 /// The whole inspection the runner expects of the container it created
-/// with `plan` from `image` (the image's inspection), whose id `create` printed.
-/// The image's id and environment must be reported, the environment as text
-/// only; otherwise `Err` names what is missing.
-pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'static str> {
+/// with `plan` from `image` (the image's inspection), whose id `create` printed,
+/// before it starts: `baseline` is the runtime's own defaults
+/// ([`baseline`]) and `not_before` the runner's clock just before its
+/// `create`, in nanoseconds after 1970. The image's id and environment must
+/// be reported, the environment as text only; otherwise `Err` names what is
+/// missing.
+pub fn expected(
+    plan: &Plan,
+    id: &str,
+    image: &Value,
+    baseline: &Baseline,
+    not_before: i128,
+) -> Result<Vec<Field>, &'static str> {
     let image_id = image
         .get("Id")
         .and_then(Value::as_str)
@@ -537,14 +814,20 @@ pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'st
     let pids = i64::try_from(plan.limits.pids).map_err(|_| "pids-limit")?;
     let source = plan.dir.to_str().ok_or("mount")?;
     let tmpfs = match plan.tmpfs_options() {
-        None => opt("Tmpfs", "tmpfs", Want::Nothing),
-        Some(options) => f("Tmpfs", "tmpfs", is(json!({ SCRATCH_TARGET: options }))),
+        None => f("Tmpfs", "tmpfs", Want::Absent),
+        Some(options) => f(
+            "Tmpfs",
+            "tmpfs",
+            Want::From(Known::Limit, json!({ SCRATCH_TARGET: options })),
+        ),
     };
-    let none = || Want::Nothing;
+    let null = || is(Value::Null);
+    let list = || is(json!([]));
     let zero = || is(json!(0));
     let empty = || is(json!(""));
+    let limit = |v: Value| Want::From(Known::Limit, v);
     let host = vec![
-        f("Binds", "mount", none()),
+        f("Binds", "mount", null()),
         f("ContainerIDFile", "container-id-file", empty()),
         f(
             "LogConfig",
@@ -552,7 +835,7 @@ pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'st
             is(json!({"Type": "none", "Config": {}})),
         ),
         f("NetworkMode", "network", is(json!("none"))),
-        f("PortBindings", "ports", Want::NoKeys),
+        f("PortBindings", "ports", is(json!({}))),
         f(
             "RestartPolicy",
             "restart",
@@ -560,20 +843,20 @@ pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'st
         ),
         f("AutoRemove", "auto-remove", is(json!(false))),
         f("VolumeDriver", "mount", empty()),
-        f("VolumesFrom", "mount", none()),
+        f("VolumesFrom", "mount", null()),
         // No terminal: the runtime's size of one, unset.
         f("ConsoleSize", "stdin", is(json!([0, 0]))),
-        f("CapAdd", "cap-drop", none()),
+        f("CapAdd", "cap-drop", null()),
         f("CapDrop", "cap-drop", is(json!(["ALL"]))),
         f("CgroupnsMode", "cgroupns", is(json!("private"))),
-        f("Dns", "network", none()),
-        f("DnsOptions", "network", none()),
-        f("DnsSearch", "network", none()),
-        f("ExtraHosts", "network", none()),
-        f("GroupAdd", "user", none()),
+        f("Dns", "network", null()),
+        f("DnsOptions", "network", list()),
+        f("DnsSearch", "network", list()),
+        f("ExtraHosts", "network", null()),
+        f("GroupAdd", "user", null()),
         f("IpcMode", "ipc", is(json!("none"))),
         f("Cgroup", "cgroupns", empty()),
-        f("Links", "network", none()),
+        f("Links", "network", null()),
         f("OomScoreAdj", "memory", zero()),
         // The runtime's own PID namespace for the container.
         f("PidMode", "pid-namespace", empty()),
@@ -593,42 +876,50 @@ pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'st
         // Not promised (see the module's head), and not asked for: the
         // runtime's default.
         f("UsernsMode", "userns", empty()),
+        // The size of a /dev/shm that IpcMode none (compared above) does not
+        // mount: the daemon's default, which a host may set.
         f(
             "ShmSize",
             "ipc",
-            Want::Ignored(
-                "the size of /dev/shm, which IpcMode none (compared above) does not mount: it limits nothing",
-            ),
+            Want::Baseline(baseline.get(&["HostConfig", "ShmSize"])),
         ),
         f("Runtime", "runtime", is(json!("runc"))),
         f("Isolation", "isolation", empty()),
         f("CpuShares", "cpus", zero()),
-        f("Memory", "memory", is(json!(memory))),
+        f("Memory", "memory", limit(json!(memory))),
         // In the runtime's own integer unit, billionths of a processor.
-        f("NanoCpus", "cpus", is(json!(plan.limits.nano_cpus()))),
+        f("NanoCpus", "cpus", limit(json!(plan.limits.nano_cpus()))),
         f("CgroupParent", "cgroupns", empty()),
         f("BlkioWeight", "blkio", zero()),
-        f("BlkioWeightDevice", "blkio", none()),
-        f("BlkioDeviceReadBps", "blkio", none()),
-        f("BlkioDeviceWriteBps", "blkio", none()),
-        f("BlkioDeviceReadIOps", "blkio", none()),
-        f("BlkioDeviceWriteIOps", "blkio", none()),
+        f("BlkioWeightDevice", "blkio", list()),
+        f("BlkioDeviceReadBps", "blkio", list()),
+        f("BlkioDeviceWriteBps", "blkio", list()),
+        f("BlkioDeviceReadIOps", "blkio", list()),
+        f("BlkioDeviceWriteIOps", "blkio", list()),
         f("CpuPeriod", "cpus", zero()),
         f("CpuQuota", "cpus", zero()),
         f("CpuRealtimePeriod", "cpus", zero()),
         f("CpuRealtimeRuntime", "cpus", zero()),
         f("CpusetCpus", "cpus", empty()),
         f("CpusetMems", "memory", empty()),
-        f("Devices", "devices", none()),
-        // Absent and an empty list both mean none.
-        opt("DeviceCgroupRules", "devices", none()),
-        opt("DeviceRequests", "devices", none()),
+        f("Devices", "devices", list()),
+        // None, as this runtime reports none (some leave both out).
+        f(
+            "DeviceCgroupRules",
+            "devices",
+            Want::NoneAs(baseline.get(&["HostConfig", "DeviceCgroupRules"])),
+        ),
+        f(
+            "DeviceRequests",
+            "devices",
+            Want::NoneAs(baseline.get(&["HostConfig", "DeviceRequests"])),
+        ),
         f("MemoryReservation", "memory", zero()),
-        f("MemorySwap", "memory-swap", is(json!(memory))),
-        f("MemorySwappiness", "memory", is(Value::Null)),
+        f("MemorySwap", "memory-swap", limit(json!(memory))),
+        f("MemorySwappiness", "memory", null()),
         f("OomKillDisable", "memory", is(json!(false))),
-        f("PidsLimit", "pids-limit", is(json!(pids))),
-        f("Ulimits", "ulimits", none()),
+        f("PidsLimit", "pids-limit", limit(json!(pids))),
+        f("Ulimits", "ulimits", null()),
         f("CpuCount", "cpus", zero()),
         f("CpuPercent", "cpus", zero()),
         f("IOMaximumIOps", "blkio", zero()),
@@ -636,23 +927,35 @@ pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'st
         f(
             "Mounts",
             "mount",
-            is(
+            Want::From(
+                Known::RequestDir,
                 json!([{"Type": "bind", "Source": source, "Target": MOUNT_TARGET, "ReadOnly": true}]),
             ),
         ),
-        f("MaskedPaths", "masked-paths", Want::Holds(&MASKED)),
+        f(
+            "MaskedPaths",
+            "masked-paths",
+            Want::Paths(
+                baseline
+                    .get(&["HostConfig", "MaskedPaths"])
+                    .ok_or("masked-paths")?,
+            ),
+        ),
         f(
             "ReadonlyPaths",
             "readonly-paths",
-            Want::Holds(&READ_ONLY_PATHS),
+            Want::Paths(
+                baseline
+                    .get(&["HostConfig", "ReadonlyPaths"])
+                    .ok_or("readonly-paths")?,
+            ),
         ),
     ];
-    let config = vec![
-        // The runtime names the container's host after the id.
+    let mut config = vec![
         f(
             "Hostname",
             "hostname",
-            is(json!(id.get(..12).unwrap_or(id))),
+            Want::From(Known::Hostname, json!(id.get(..12).unwrap_or(id))),
         ),
         f("Domainname", "hostname", empty()),
         f("User", "user", is(json!(USER))),
@@ -661,54 +964,41 @@ pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'st
         // read); standard input is not.
         f("AttachStdout", "attach", is(json!(true))),
         f("AttachStderr", "attach", is(json!(true))),
-        opt(
-            "ExposedPorts",
-            "ports",
-            Want::AsImage(image_field(image, "ExposedPorts")),
-        ),
         f("Tty", "stdin", is(json!(false))),
         f("OpenStdin", "stdin", is(json!(false))),
         f("StdinOnce", "stdin", is(json!(false))),
-        f("Env", "environment", is(Value::from(env))),
+        f(
+            "Env",
+            "environment",
+            Want::From(Known::ImageEnv, Value::from(env)),
+        ),
         f("Cmd", "entrypoint", is(json!([MOUNT_TARGET]))),
-        f("Image", "image", is(json!(plan.image))),
-        opt(
-            "Volumes",
-            "mount",
-            Want::AsImage(image_field(image, "Volumes")),
+        f(
+            "Image",
+            "image",
+            Want::From(Known::Image, json!(plan.image)),
         ),
         f("WorkingDir", "entrypoint", is(json!(MOUNT_TARGET))),
-        f("Entrypoint", "entrypoint", is(json!([plan.program]))),
-        opt(
-            "Labels",
-            "labels",
-            Want::AsImage(image_field(image, "Labels")),
-        ),
-        opt(
-            "StopSignal",
-            "stop-signal",
-            Want::AsImage(image_field(image, "StopSignal")),
-        ),
-        opt(
-            "Healthcheck",
-            "healthcheck",
-            Want::AsImage(image_field(image, "Healthcheck")),
-        ),
-        opt(
-            "OnBuild",
-            "configuration",
-            Want::AsImage(image_field(image, "OnBuild")),
-        ),
-        opt(
-            "Shell",
-            "configuration",
-            Want::AsImage(image_field(image, "Shell")),
+        f(
+            "Entrypoint",
+            "entrypoint",
+            Want::From(Known::Program, json!([plan.program])),
         ),
     ];
+    config.extend(FROM_IMAGE.iter().map(|(key, property)| {
+        f(
+            key,
+            property,
+            Want::AsImage {
+                image: image_field(image, key),
+                baseline: baseline.get(&["Config", key]),
+            },
+        )
+    }));
     let network = vec![
         f("SandboxID", "network", empty()),
         f("SandboxKey", "network", empty()),
-        f("Ports", "ports", Want::NoKeys),
+        f("Ports", "ports", is(json!({}))),
         f(
             "Networks",
             "network",
@@ -724,93 +1014,65 @@ pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'st
             )]),
         ),
     ];
+    let from_baseline = |key: &'static str, property: &'static str| {
+        f(key, property, Want::Baseline(baseline.get(&[key])))
+    };
     Ok(vec![
-        f("Id", "inspect", is(json!(id))),
+        f("Id", "inspect", Want::From(Known::Id, json!(id))),
+        f("Created", "created", Want::Created(not_before)),
         f(
-            "Created",
-            "configuration",
-            Want::Ignored("when the runtime made the container: a time, not a setting"),
+            "Path",
+            "entrypoint",
+            Want::From(Known::Program, json!(plan.program)),
         ),
-        f("Path", "entrypoint", is(json!(plan.program))),
         f("Args", "entrypoint", is(json!([MOUNT_TARGET]))),
+        // Read before the program starts: created, never started.
+        f("State", "state", is(created_state())),
         f(
-            "State",
-            "configuration",
-            Want::Ignored("the container's run, not a setting: read after the program ends"),
+            "Image",
+            "image",
+            Want::From(Known::ImageId, json!(image_id)),
         ),
-        f("Image", "image", is(json!(image_id))),
-        f(
-            "ResolvConfPath",
-            "configuration",
-            Want::Ignored(
-                "the runtime's own file for the container's /etc/resolv.conf: a path under the runtime's directory, not a host file",
-            ),
-        ),
-        f(
-            "HostnamePath",
-            "configuration",
-            Want::Ignored(
-                "the runtime's own file for the container's /etc/hostname: a path under the runtime's directory, not a host file",
-            ),
-        ),
-        f(
-            "HostsPath",
-            "configuration",
-            Want::Ignored(
-                "the runtime's own file for the container's /etc/hosts: a path under the runtime's directory, not a host file",
-            ),
-        ),
+        // The runtime's own files for the container's /etc/resolv.conf,
+        // /etc/hostname and /etc/hosts: it writes them when it sets up the
+        // network at start, and with no network none exists before it.
+        f("ResolvConfPath", "network-files", empty()),
+        f("HostnamePath", "network-files", empty()),
+        f("HostsPath", "network-files", empty()),
         f("LogPath", "log-driver", empty()),
-        f("Name", "inspect", is(json!(format!("/{}", plan.name)))),
-        f("RestartCount", "restart", zero()),
         f(
-            "Driver",
-            "configuration",
-            Want::Ignored(
-                "the storage driver that holds the root's layers; the root is read-only (compared)",
-            ),
+            "Name",
+            "inspect",
+            Want::From(Known::Name, json!(format!("/{}", plan.name))),
         ),
+        f("RestartCount", "restart", zero()),
+        // The storage driver the daemon is set up with, and where it keeps
+        // the root's layers (the root is read-only, compared above).
+        from_baseline("Driver", "storage"),
         f("Platform", "configuration", is(json!("linux"))),
         f("MountLabel", "selinux", empty()),
         f("ProcessLabel", "selinux", empty()),
         // The runtime's default profile where the host has the security
-        // module, none where it has not; never another.
-        f(
-            "AppArmorProfile",
-            "apparmor",
-            Want::OneOf(&["", "docker-default"]),
-        ),
-        f("ExecIDs", "exec", none()),
+        // module, none where it has not (the baseline holds one of the two).
+        from_baseline("AppArmorProfile", "apparmor"),
+        f("ExecIDs", "exec", null()),
         f("HostConfig", "configuration", Want::Fields(host)),
-        opt(
-            "Storage",
-            "configuration",
-            Want::Ignored(
-                "where the runtime keeps the root's layers; the root is read-only (compared)",
-            ),
-        ),
-        opt(
-            "GraphDriver",
-            "configuration",
-            Want::Ignored(
-                "where the runtime keeps the root's layers; the root is read-only (compared)",
-            ),
-        ),
+        from_baseline("Storage", "storage"),
+        from_baseline("GraphDriver", "storage"),
         f(
             "Mounts",
             "mount",
-            is(
+            Want::From(
+                Known::RequestDir,
                 json!([{"Type": "bind", "Source": source, "Destination": MOUNT_TARGET,
                        "Mode": "", "RW": false, "Propagation": "rprivate"}]),
             ),
         ),
         f("Config", "configuration", Want::Fields(config)),
         f("NetworkSettings", "network", Want::Fields(network)),
-        opt(
-            "ImageManifestDescriptor",
-            "configuration",
-            Want::Ignored("the image's manifest; the image itself is compared by its id"),
-        ),
+        // The image's manifest for this host's platform, as the runtime
+        // chose it from the image (whose own inspection names only its index).
+        from_baseline("ImageManifestDescriptor", "image"),
     ])
 }
 
@@ -897,41 +1159,48 @@ fn exactly(
     }
 }
 
-fn holds(path: &str, field: &Field, seen: &Value) -> Result<(), Cow<'static, str>> {
+/// `seen` (none when the key is absent) holds what `field` says.
+fn holds(path: &str, field: &Field, seen: Option<&Value>) -> Result<(), Cow<'static, str>> {
     let refused = || Cow::Borrowed(field.property);
+    let same = |want: Option<&Value>| match (want, seen) {
+        (None, None) => Ok(()),
+        (Some(w), Some(s)) if w == s => Ok(()),
+        _ => Err(refused()),
+    };
     match &field.want {
-        Want::Is(want) => exactly(path, field.property, want, seen),
-        Want::Nothing => matches!(seen, Value::Null)
-            .then_some(())
-            .or_else(|| seen.as_array().filter(|a| a.is_empty()).map(|_| ()))
-            .ok_or_else(refused),
-        Want::NoKeys => matches!(seen, Value::Null)
-            .then_some(())
-            .or_else(|| seen.as_object().filter(|o| o.is_empty()).map(|_| ()))
-            .ok_or_else(refused),
-        Want::AsImage(want) => (nothing(want) && nothing(seen) || want == seen)
-            .then_some(())
-            .ok_or_else(refused),
-        Want::Holds(entries) => {
-            let list: Option<Vec<&str>> = seen
-                .as_array()
-                .and_then(|a| a.iter().map(Value::as_str).collect());
-            list.filter(|l| entries.iter().all(|e| l.contains(e)))
-                .map(|_| ())
-                .ok_or_else(refused)
+        Want::Is(want) | Want::From(_, want) => {
+            exactly(path, field.property, want, seen.ok_or_else(refused)?)
         }
-        Want::OneOf(texts) => seen
-            .as_str()
-            .filter(|s| texts.contains(s))
+        Want::Absent => same(None),
+        Want::Created(not_before) => seen
+            .and_then(Value::as_str)
+            .and_then(time_ns)
+            .filter(|t| t >= not_before)
             .map(|_| ())
             .ok_or_else(refused),
-        Want::Fields(fields) => compare(path, field.property, fields, seen),
-        Want::Ignored(_) => Ok(()),
+        Want::AsImage { image, .. } if !nothing(image) => same(Some(image)),
+        Want::AsImage { baseline, .. } | Want::NoneAs(baseline) => {
+            if baseline.as_ref().is_some_and(|b| !nothing(b)) {
+                Err(refused())
+            } else {
+                same(baseline.as_ref())
+            }
+        }
+        Want::Baseline(want) => same(want.as_ref()),
+        Want::Paths(want) => {
+            let seen = seen.ok_or_else(refused)?;
+            if clear_paths(seen, &[]) && seen == want {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+        Want::Fields(fields) => compare(path, field.property, fields, seen.ok_or_else(refused)?),
     }
 }
 
-/// `seen` is an object holding every field of `fields` as it says (an absent
-/// one only where it may be) and no other key.
+/// `seen` is an object holding every field of `fields` as it says and no
+/// other key.
 fn compare(
     path: &str,
     property: &'static str,
@@ -940,12 +1209,7 @@ fn compare(
 ) -> Result<(), Cow<'static, str>> {
     let object = seen.as_object().ok_or(Cow::Borrowed(property))?;
     for field in fields {
-        let here = join(path, field.key);
-        match object.get(field.key) {
-            Some(v) => holds(&here, field, v)?,
-            None if field.absent => holds(&here, field, &Value::Null)?,
-            None => return Err(Cow::Borrowed(field.property)),
-        }
+        holds(&join(path, field.key), field, object.get(field.key))?;
     }
     match object
         .keys()
@@ -957,18 +1221,25 @@ fn compare(
 }
 
 /// The first difference between the runtime's inspection of the container
-/// this run created (`container`, one object, parsed strictly) and the one
-/// expected ([`expected`]), or none: the property it is named by, or
-/// `unknown:<path>` for a field the runner does not know. `image` is the image's
-/// inspection.
-pub fn unhonoured(plan: &Plan, container: &Value, image: &Value) -> Option<Cow<'static, str>> {
+/// this run created (`container`, one object, parsed strictly, read before
+/// it starts) and the one expected ([`expected`]), or none: the property it
+/// is named by, or `unknown:<path>` for a field the runner does not know.
+/// `image` is the image's inspection, `baseline` the runtime's own defaults
+/// and `not_before` the runner's clock just before its `create`.
+pub fn unhonoured(
+    plan: &Plan,
+    container: &Value,
+    image: &Value,
+    baseline: &Baseline,
+    not_before: i128,
+) -> Option<Cow<'static, str>> {
     if plan.check().is_err() {
         return Some(Cow::Borrowed("arguments"));
     }
     let Some(id) = container.get("Id").and_then(Value::as_str) else {
         return Some(Cow::Borrowed("inspect"));
     };
-    let fields = match expected(plan, id, image) {
+    let fields = match expected(plan, id, image, baseline, not_before) {
         Ok(fields) => fields,
         Err(property) => return Some(Cow::Borrowed(property)),
     };

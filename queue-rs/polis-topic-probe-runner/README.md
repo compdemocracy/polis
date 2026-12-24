@@ -35,7 +35,18 @@ string: its only dependencies are `serde` and `serde_json`
 2. Asks the runtime for the image's own id and configuration (`image
    inspect`). An image not on the host is `image_unavailable`: nothing is
    pulled.
-3. Creates the container (`create`) with every setting below. From here it
+3. Reads the runtime's own defaults from a baseline: a container created
+   from the same image with the same settings and no request (no mount of
+   the request directory, no scratch), named the container's name (at most
+   54 bytes of it) and `-baseline`, inspected by the id its `create`
+   printed, never started, and removed by that id before anything else is
+   made. Its masked and read-only paths must each hold the runtime's base
+   list, and none may be at, above or under `/request` or `/tmp`; its
+   AppArmor profile must be none or the runtime's default. A baseline that
+   is not, or whose removal is not confirmed (`runtime_failed`, `remove`),
+   ends the run there: nothing else is made.
+4. Creates the container (`create`) with every setting below, noting the
+   runner's own clock just before. From here it
    acts only on the container it created, by the id `create` printed, never
    by its name: a name already taken (by a container of another run, the
    job daemon or anyone) is `name_in_use` and nothing is touched, and a
@@ -46,13 +57,13 @@ string: its only dependencies are `serde` and `serde_json`
    and a field it reports that the runner does not know, is
    `isolation_unavailable` with the setting's name (or `unknown:<path>`)
    in `detail`, and the program never starts.
-4. Starts it attached (`start --attach`). Standard output is kept up to one
+5. Starts it attached (`start --attach`). Standard output is kept up to one
    line's bound (4,096 bytes) and counted to its end; standard error is
    counted and dropped, never copied. A stream counted past its bound is
    `output_over_bound` even when the program had ended before the runner
    saw it. Past the time limit, past the line's bound on standard output or
    past `--stderr-bytes` on standard error, the container is removed.
-5. Reads how the program ended. An exit status of 137 (killed) with the
+6. Reads how the program ended. An exit status of 137 (killed) with the
    runtime's out-of-memory flag false is read once more, half a second
    later: the runtime can record the out-of-memory event after the exit.
    Set then, it is `memory_limit`; still false, `program_failed` with
@@ -61,8 +72,8 @@ string: its only dependencies are `serde` and `serde_json`
    when the removal succeeded and the runtime then says it has no such
    container; a removal that failed or is not confirmed is `runtime_failed`
    (`remove`), and the program's line is not relayed.
-6. Checks the line (below) and writes its own line.
-7. Removes the request directory, whatever happened (`request_cleared`),
+7. Checks the line (below) and writes its own line.
+8. Removes the request directory, whatever happened (`request_cleared`),
    and the reader's scratch with it once it holds nothing else: after the
    last request of a reader's run, nothing of it is left on disk.
 
@@ -111,27 +122,41 @@ The user is not an argument: it is always `65534:65534`.
 | scratch | none, or `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=<n>` (`--scratch-bytes`, default 0: none) | `Tmpfs` absent or empty, or exactly that one |
 | no log kept by the runtime | `--log-driver=none` | `LogConfig` exactly, `LogPath` empty |
 | no image pulled, the image inspected | `--pull=never` | the container's image is the inspected image's id |
-| no environment, device or secret | nothing passed | `Config.Env` exactly the image's own; `Devices` none, `DeviceRequests` and `DeviceCgroupRules` absent or none (anything else, an empty object included, refused); no block-device limits; what the container takes from the image (labels, volumes, ports, stop signal, health check) exactly the image's |
+| no environment, device or secret | nothing passed | `Config.Env` exactly the image's own; `Devices` none, `DeviceRequests` and `DeviceCgroupRules` none in exactly the form the baseline reports none (a baseline that reports any is refused); no block-device limits; what the container takes from the image (labels, volumes, ports, stop signal, health check, build triggers, shell) exactly the image's, or where the image has none exactly the baseline's form of none |
 | the program and its one argument | `--entrypoint=<program>`, `/request`, `--workdir=/request` | `Entrypoint`, `Cmd`, `Path` and `Args` exactly, every element text; `WorkingDir`; no standard input or terminal |
-| the runtime's own hardening | the runtime's default | `runc`; the default masked and read-only paths of `/proc` and `/sys` all present (more is allowed); no SELinux label; the default AppArmor profile or none |
+| the runtime's own hardening | the runtime's default | `runc`; the masked and read-only paths exactly the baseline's lists, nothing appended, removed or reordered, and none at, above or under `/request` or `/tmp`; no SELinux label; the AppArmor profile the baseline's |
+| a container made now and never started | `create` | `Created` a time not before the runner's clock just before its `create`; `State` exactly created and never started; `ResolvConfPath`, `HostnamePath` and `HostsPath` empty (the runtime writes those files when it sets up a network at start, and there is none) |
+| the runtime's storage, the image's manifest | the runtime's default | `Driver`, `Storage`, `GraphDriver` and `ImageManifestDescriptor` exactly the baseline's, absent where it reports none; `ShmSize` the baseline's |
 
 The inspection is read with the strict JSON reader (a key twice in any
 object, at any depth, is `isolation_unavailable` with `duplicate_key`) and
 compared, field by field, with the whole configuration the runner expects
 (`expected` in `src/isolation.rs`, built from the same values as the
 vector): the top level, `Config`, `HostConfig`, `Mounts` and
-`NetworkSettings`. Every field is compared exactly (the same type and the same
-figure: an integer is never equal to a fraction, a list has exactly its
-elements, an object exactly its keys), unless it is one of the few known
-and not compared, each with its reason beside it: the creation time, the
-run's state (read after the program), the runtime's own files for
-`/etc/resolv.conf`, `/etc/hostname` and `/etc/hosts`, the storage driver and
-where it keeps the layers, the image's manifest, and the size of a
-`/dev/shm` that `--ipc=none` does not mount. A field the runner does not know is
+`NetworkSettings`. Every field is compared, in one of two ways and no
+third (`Want::kind`): exactly, with a value written in `expected` (the same
+type and the same figure: an integer is never equal to a fraction, a list
+has exactly its elements, an object exactly its keys); or with a value
+derived from what the runner knows: the id its `create` printed (and the
+host name the runtime makes of it), the container's name, the request
+directory, the program, the image's name, id and environment, the limits,
+its own clock at `create`, and the runtime's own defaults read from the
+baseline. The baseline is used only where the value is the host's or the
+runtime's and cannot be written as a constant: the masked paths (the
+runtime's default list grows with the host's CPUs: one thermal-throttle
+entry each), the read-only paths (the runtime's default list, its own to
+change), the storage driver and where it keeps layers (the daemon's
+setting), the image's manifest (the platform's manifest the runtime chose;
+the image's own inspection names only its index), the size of `/dev/shm`
+(the daemon's default), the AppArmor profile (whether the host has the
+module), the form in which the runtime reports no device request or rule,
+and the form of none for what the container takes from an image that has
+none. A field the runner does not know is
 `isolation_unavailable` with `unknown:<its path>` in `detail`: the runner fails
 closed when the runtime reports something new. A field that is missing is
-no evidence (the setting's name in `detail`); only the fields the runtime
-leaves out when they hold nothing may be absent. The fields known are those
+no evidence (the setting's name in `detail`); a field may be absent only
+where the runner expects it absent (`Tmpfs` with no scratch) or where the
+baseline leaves it out too. The fields known are those
 the runtime reports on Linux (Docker Engine, API 1.54 and 1.57);
 `tests/fixtures/inspection/` holds a generated inspection of that shape.
 

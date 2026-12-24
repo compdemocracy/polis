@@ -220,13 +220,25 @@ fn relayed(line: &Value, out: &Output, expected: &[u8]) {
 #[ignore = "needs a container runtime and the stand-ins' image: see the header"]
 fn the_contract_fixture_s_line_is_relayed_whole() {
     let host = host();
-    let case = Case::new(&host, "contract", LINE);
-    let (line, out) = runner(&host, &case, &host.runtime, "line.sh", &[], &[]);
-    relayed(&line, &out, LINE);
-    assert_eq!(line["verdict"], "measured");
-    assert_eq!(line["removed"], true);
-    assert_eq!(line["exit_code"], 0);
-    assert!(gone(&host, &case.name));
+    // Without scratch and with it: the whole inspection, compared with the
+    // runtime's own defaults read from the baseline, holds either way.
+    for (test, extra) in [
+        ("contract", &[][..]),
+        ("contract-scratch", &["--scratch-bytes", "1048576"][..]),
+    ] {
+        let case = Case::new(&host, test, LINE);
+        let (line, out) = runner(&host, &case, &host.runtime, "line.sh", extra, &[]);
+        relayed(&line, &out, LINE);
+        assert_eq!(line["verdict"], "measured");
+        assert_eq!(line["removed"], true);
+        assert_eq!(line["exit_code"], 0);
+        assert!(gone(&host, &case.name));
+        // The baseline was removed too.
+        assert!(gone(
+            &host,
+            &polis_topic_probe_runner::isolation::baseline_name(&case.name)
+        ));
+    }
 }
 
 #[test]
@@ -549,13 +561,18 @@ fn no_connection_string_reaches_the_runtime_s_command_line() {
     let seen = ok(std::fs::read_to_string(case.root.join("runtime.log.env")));
     assert!(!seen.contains("generated-env-marker"), "{seen}");
     assert!(!seen.contains("DATABASE_URL"));
-    // The commands it ran, in order, and nothing else.
+    // The commands it ran, in order, and nothing else: the baseline made,
+    // read and removed, then the container.
     let mut ran = commands(&case);
     ran.dedup();
     assert_eq!(
         ran,
         [
             "image",
+            "create",
+            "container",
+            "rm",
+            "container",
             "create",
             "container",
             "start",

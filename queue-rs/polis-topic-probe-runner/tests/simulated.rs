@@ -79,6 +79,15 @@ fn id() -> String {
     "c0ffee".repeat(11)[..64].to_owned()
 }
 
+/// The id the stand-in's `create` prints for the baseline.
+fn baseline_id() -> String {
+    "ba5e11".repeat(11)[..64].to_owned()
+}
+
+/// When the stand-in says the container was made: after any run of these
+/// tests (the runner holds it not before its own `create`).
+const LATER: &str = "2999-01-01T00:00:00Z";
+
 /// The stand-in runtime. `scenario` beside it says what it does.
 const RUNTIME: &str = r#"#!/bin/sh
 here=$(dirname "$0")
@@ -92,16 +101,23 @@ create)
   case "$scenario" in
     busy) echo 'Error response from daemon: Conflict. The container name "/x" is already in use by container "abc". You have to remove (or rename) that container to be able to reuse that name.' >&2; exit 125;;
     no-id) echo created;;
-    *) cat "$here/id";;
+    *) case " $* " in
+         *" --name="*"-baseline "*) cat "$here/baseline-id";;
+         *) cat "$here/id";;
+       esac;;
   esac;;
 container)
+  if [ "$3" = "$(cat "$here/baseline-id")" ]; then
+    [ -f "$here/baseline-gone" ] && { echo "Error: No such container: $3" >&2; exit 1; }
+    cat "$here/baseline.json"; exit 0
+  fi
   if [ -f "$here/gone" ]; then
     [ "$scenario" = inspect-fails ] && { echo "Cannot connect to the runtime" >&2; exit 1; }
     echo "Error: No such container: $3" >&2; exit 1
   fi
   # After the program, a second reading of the state may differ.
   if [ -f "$here/state-read" ] && [ -f "$here/made-late.json" ]; then cat "$here/made-late.json"; exit 0; fi
-  [ -f "$here/after-start" ] && touch "$here/state-read"
+  if [ -f "$here/after-start" ]; then touch "$here/state-read"; cat "$here/ran.json"; exit 0; fi
   cat "$here/made.json";;
 start)
   touch "$here/after-start"
@@ -110,6 +126,11 @@ start)
     *) cat "$here/stdout";;
   esac;;
 rm)
+  if [ "$3" = "$(cat "$here/baseline-id")" ]; then
+    touch "$here/baseline-gone"
+    [ "$scenario" = baseline-rm-fails ] && { echo "Error: could not remove" >&2; exit 1; }
+    echo "$3"; exit 0
+  fi
   touch "$here/gone"
   [ "$scenario" = rm-fails ] && { echo "Error: could not remove" >&2; exit 1; }
   echo "$3";;
@@ -149,6 +170,7 @@ impl Sim {
         }
         std::fs::write(base.join("scenario"), scenario).unwrap();
         std::fs::write(base.join("id"), format!("{}\n", id())).unwrap();
+        std::fs::write(base.join("baseline-id"), baseline_id()).unwrap();
         std::fs::write(base.join("stdout"), stdout).unwrap();
         std::fs::write(base.join("trace"), "").unwrap();
         let mut image: Value = serde_json::from_str(
@@ -168,32 +190,58 @@ impl Sim {
             name: format!("generated-sim-{test}"),
         };
         sim.made(|_| {});
+        sim.baseline(|_| {});
         sim
     }
 
-    /// The inspection the stand-in gives, as a runtime that honours every
-    /// setting gives it (the generated fixture), edited.
+    /// The inspections the stand-in gives, as a runtime that honours every
+    /// setting gives them (the generated fixture), edited: before the
+    /// program starts (its state left as created, never started) and after.
     fn made(&self, edit: impl Fn(&mut Value)) {
-        self.write_made("made.json", edit);
+        self.write_made("ran.json", &edit, false);
+        self.write_made("made.json", &edit, true);
+    }
+
+    /// The inspection before the program starts alone, edited, its state
+    /// included.
+    fn made_before(&self, edit: impl Fn(&mut Value)) {
+        self.write_made("made.json", &edit, false);
     }
 
     /// The inspection a second reading after the program gives.
     fn made_late(&self, edit: impl Fn(&mut Value)) {
-        self.write_made("made-late.json", edit);
+        self.write_made("made-late.json", &edit, false);
     }
 
-    fn write_made(&self, file: &str, edit: impl Fn(&mut Value)) {
+    /// The baseline's inspection (the same settings, its own id and name,
+    /// no request), edited.
+    fn baseline(&self, edit: impl Fn(&mut Value)) {
+        let mut v = self.inspection(&baseline_id(), &format!("{}-baseline", self.name));
+        edit(&mut v);
+        std::fs::write(self.base.join("baseline.json"), json!([v]).to_string()).unwrap();
+    }
+
+    fn inspection(&self, id: &str, name: &str) -> Value {
         let source = self.request.canonicalize().unwrap();
         let text = CONTAINER
-            .replace("@ID@", &id())
-            .replace("@HOSTNAME@", &id()[..12])
-            .replace("@NAME@", &self.name)
+            .replace("@ID@", id)
+            .replace("@HOSTNAME@", &id[..12])
+            .replace("@NAME@", name)
             .replace("@SOURCE@", source.to_str().unwrap())
             .replace("@PROGRAM@", PROGRAM)
             .replace("@IMAGE_ID@", &image_id())
-            .replace("@IMAGE@", IMAGE);
-        let mut made: Value = serde_json::from_str(&text).unwrap();
+            .replace("@IMAGE@", IMAGE)
+            .replace("@CREATED@", LATER);
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn write_made(&self, file: &str, edit: &impl Fn(&mut Value), created: bool) {
+        let mut made = self.inspection(&id(), &self.name);
+        let state = made["State"].clone();
         edit(&mut made);
+        if created {
+            made["State"] = state;
+        }
         std::fs::write(self.base.join(file), json!([made]).to_string()).unwrap();
     }
 
@@ -260,14 +308,21 @@ impl Sim {
             .collect()
     }
 
-    /// Every command after create names the created id and never the name.
+    /// Every command after a create names an id a create printed and never
+    /// a name; only the request's container is started.
     fn only_the_id_after_create(&self) {
         for command in self.trace() {
             if command.starts_with("create ") {
                 assert!(
-                    command.contains(&format!("--name={}", self.name)),
+                    command.contains(&format!("--name={} ", self.name))
+                        || command.contains(&format!("--name={}-baseline ", self.name)),
                     "{command}"
                 );
+                continue;
+            }
+            if (command.starts_with("container ") || command.starts_with("rm "))
+                && command.ends_with(&baseline_id())
+            {
                 continue;
             }
             assert!(
@@ -321,12 +376,23 @@ fn a_run_acts_on_the_created_id_and_proves_its_isolation_before_it_starts() {
             "image",
             "create",
             "container",
+            "rm",
+            "container",
+            "create",
+            "container",
             "start",
             "container",
             "rm",
             "container"
         ]
     );
+    // The baseline first: made with the same settings and no request, read,
+    // removed by its id, never started.
+    let trace = sim.trace();
+    assert!(trace[1].contains(&format!("--name={}-baseline ", sim.name)));
+    assert!(!trace[1].contains("--mount=") && !trace[1].contains("--tmpfs="));
+    assert!(trace[2].ends_with(&baseline_id()) && trace[3].ends_with(&baseline_id()));
+    assert!(trace[5].contains("--mount=type=bind,source="));
     sim.only_the_id_after_create();
 }
 
@@ -452,15 +518,24 @@ fn a_device_request_or_a_device_rule_never_starts_the_program() {
         let line = sim.run();
         never_started(&sim, &line, "devices");
     }
-    // Neither list reported: none, as an empty list is.
-    let sim = Sim::new("dev-unreported", "line", LINE);
-    sim.made(|v| {
+    // Neither list reported, by the baseline or the container: none, in the
+    // form this runtime reports none.
+    let unreported = |v: &mut Value| {
         let host = v["HostConfig"].as_object_mut().unwrap();
         host.remove("DeviceRequests");
         host.remove("DeviceCgroupRules");
-    });
+    };
+    let sim = Sim::new("dev-unreported", "line", LINE);
+    sim.made(unreported);
+    sim.baseline(unreported);
     let line = sim.run();
     assert_eq!(line["verdict"], "measured", "{line}");
+    // Left out by the container where the baseline reports them: another
+    // form, refused.
+    let sim = Sim::new("dev-left-out", "line", LINE);
+    sim.made(unreported);
+    let line = sim.run();
+    never_started(&sim, &line, "devices");
 }
 
 /// The runner refused its arguments as misuse: exit 2, nothing on standard
@@ -753,4 +828,273 @@ fn a_request_directory_outside_the_reader_s_scratch_is_refused_and_left_as_it_wa
     assert!(out.stdout.is_empty());
     assert!(request.join("topic-compare-request.json").exists());
     assert!(sim.trace().is_empty(), "{:?}", sim.trace());
+}
+
+/// A test's name, whether it asks for scratch, the detail its refusal
+/// names, and an edit of the inspection before the program starts.
+type FieldCase = (&'static str, bool, &'static str, fn(&mut Value));
+
+/// An edit of an inspection.
+type Change = fn(&mut Value);
+
+/// One run as the runner's line and the stand-in's trace show it: how many
+/// times the program was started, how many properties were claimed, and
+/// the line's verdict and detail.
+fn outcome(sim: &Sim, line: &Value) -> String {
+    let starts = sim.verbs().iter().filter(|v| *v == "start").count();
+    let claims = line["isolation"].as_array().map_or(0, Vec::len);
+    format!(
+        "starts={starts} claims={claims} verdict={} detail={}",
+        line["verdict"], line["detail"]
+    )
+}
+
+#[test]
+fn a_change_to_any_field_once_left_uncompared_or_a_mount_covered_never_starts_the_program() {
+    // Each of these started the program, claiming every property, before
+    // every field was compared: the ten fields then known and not compared,
+    // the four masked or read-only paths that cover the request or the
+    // scratch, and an extra masked path the runtime's own default list for
+    // this host does not hold.
+    let cases: [FieldCase; 15] = [
+        ("created", false, "created", |v| {
+            v["Created"] = json!("2001-01-01T00:00:00Z")
+        }),
+        ("state", false, "state", |v| {
+            v["State"]["Status"] = json!("exited")
+        }),
+        ("resolver", false, "network-files", |v| {
+            v["ResolvConfPath"] = json!("/generated/other/resolv.conf")
+        }),
+        ("hostname", false, "network-files", |v| {
+            v["HostnamePath"] = json!("/generated/other/hostname")
+        }),
+        ("hosts", false, "network-files", |v| {
+            v["HostsPath"] = json!("/generated/other/hosts")
+        }),
+        ("driver", false, "storage", |v| {
+            v["Driver"] = json!("overlay2")
+        }),
+        ("storage", false, "storage", |v| {
+            v["Storage"]["RootFS"]["Snapshot"]["Name"] = json!("other")
+        }),
+        (
+            "graph",
+            false,
+            "storage",
+            |v| {
+                v["GraphDriver"] =
+                    json!({"Name": "overlay2", "Data": {"MergedDir": "/generated/merged"}})
+            },
+        ),
+        ("descriptor", false, "image", |v| {
+            v["ImageManifestDescriptor"]["digest"] = json!(format!("sha256:{}", "1".repeat(64)))
+        }),
+        ("shm", false, "ipc", |v| {
+            v["HostConfig"]["ShmSize"] = json!(1_073_741_824)
+        }),
+        ("hide-input", false, "masked-paths", |v| {
+            v["HostConfig"]["MaskedPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/request"))
+        }),
+        ("hide-file", false, "masked-paths", |v| {
+            v["HostConfig"]["MaskedPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/request/topic-compare-request.json"))
+        }),
+        ("hide-scratch", true, "masked-paths", |v| {
+            v["HostConfig"]["MaskedPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/tmp"))
+        }),
+        ("readonly-scratch", true, "readonly-paths", |v| {
+            v["HostConfig"]["ReadonlyPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/tmp"))
+        }),
+        ("cpu-mask", false, "masked-paths", |v| {
+            v["HostConfig"]["MaskedPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/sys/devices/system/cpu/cpu7/thermal_throttle"))
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (test, scratch, detail, edit) in cases {
+        let sim = Sim::new(&format!("field-{test}"), "line", LINE);
+        sim.made(|v| {
+            if scratch {
+                v["HostConfig"]["Tmpfs"] = json!({"/tmp": "rw,noexec,nosuid,nodev,size=1048576"});
+            }
+        });
+        // Before the program starts: the state too.
+        sim.made_before(|v| {
+            if scratch {
+                v["HostConfig"]["Tmpfs"] = json!({"/tmp": "rw,noexec,nosuid,nodev,size=1048576"});
+            }
+            edit(v);
+        });
+        let mut command = sim.command(&sim.request);
+        if scratch {
+            command.args(["--scratch-bytes", "1048576"]);
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let line = sim.line_of(start(&mut command).wait_with_output().unwrap());
+        let seen = outcome(&sim, &line);
+        println!("case={test} scratch={scratch} {seen}");
+        let refused = line["reason"] == "isolation_unavailable"
+            && line["detail"] == detail
+            && line["isolation"] == json!([])
+            && line["removed"] == true
+            && !sim.verbs().iter().any(|v| v == "start");
+        if !refused {
+            wrong.push(format!("{test}: {seen}"));
+        }
+        sim.only_the_id_after_create();
+    }
+    assert!(
+        wrong.is_empty(),
+        "started or refused for another reason: {wrong:?}"
+    );
+}
+
+#[test]
+fn the_runtime_s_own_lists_are_the_baseline_s_exactly() {
+    // A host with more CPUs hides more: the same extra entries in the
+    // baseline and the container are its default, with and without scratch.
+    let more = |v: &mut Value| {
+        let masked = v["HostConfig"]["MaskedPaths"].as_array_mut().unwrap();
+        for cpu in 0..12 {
+            masked.push(json!(format!(
+                "/sys/devices/system/cpu/cpu{cpu}/thermal_throttle"
+            )));
+        }
+    };
+    for scratch in [false, true] {
+        let sim = Sim::new(&format!("cpus-{scratch}"), "line", LINE);
+        sim.baseline(more);
+        sim.made(|v| {
+            more(v);
+            if scratch {
+                v["HostConfig"]["Tmpfs"] = json!({"/tmp": "rw,noexec,nosuid,nodev,size=1048576"});
+            }
+        });
+        let mut command = sim.command(&sim.request);
+        if scratch {
+            command.args(["--scratch-bytes", "1048576"]);
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let line = sim.line_of(start(&mut command).wait_with_output().unwrap());
+        assert_eq!(line["verdict"], "measured", "{line}");
+        assert_eq!(line["isolation"].as_array().unwrap().len(), 23);
+        // Fewer than the baseline's, or the same in another order: refused.
+        for (test, edit) in [
+            (
+                "fewer",
+                (|v: &mut Value| {
+                    v["HostConfig"]["MaskedPaths"].as_array_mut().unwrap().pop();
+                }) as fn(&mut Value),
+            ),
+            ("order", |v| {
+                v["HostConfig"]["ReadonlyPaths"]
+                    .as_array_mut()
+                    .unwrap()
+                    .reverse();
+            }),
+        ] {
+            let sim = Sim::new(&format!("cpus-{test}-{scratch}"), "line", LINE);
+            sim.baseline(more);
+            sim.made(|v| {
+                more(v);
+                edit(v);
+            });
+            let line = sim.run();
+            let detail = if test == "fewer" {
+                "masked-paths"
+            } else {
+                "readonly-paths"
+            };
+            never_started(&sim, &line, detail);
+        }
+    }
+}
+
+#[test]
+fn a_baseline_that_covers_the_request_or_is_not_the_runtime_s_default_makes_nothing_else() {
+    let cases: [(&str, &str, Change); 8] = [
+        ("masks-scratch", "masked-paths", |v| {
+            v["HostConfig"]["MaskedPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/tmp"))
+        }),
+        ("masks-request", "masked-paths", |v| {
+            v["HostConfig"]["MaskedPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/request/x"))
+        }),
+        ("masks-above", "masked-paths", |v| {
+            v["HostConfig"]["MaskedPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/"))
+        }),
+        ("readonly-request", "readonly-paths", |v| {
+            v["HostConfig"]["ReadonlyPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/request"))
+        }),
+        ("too-few", "masked-paths", |v| {
+            v["HostConfig"]["MaskedPaths"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+        }),
+        ("not-text", "readonly-paths", |v| {
+            v["HostConfig"]["ReadonlyPaths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(1))
+        }),
+        ("apparmor", "apparmor", |v| {
+            v["AppArmorProfile"] = json!("unconfined")
+        }),
+        ("other-name", "inspect", |v| {
+            v["Name"] = json!("/generated-other-baseline")
+        }),
+    ];
+    for (test, detail, edit) in cases {
+        let sim = Sim::new(&format!("baseline-{test}"), "line", LINE);
+        sim.baseline(edit);
+        let line = sim.run();
+        assert_eq!(line["reason"], "isolation_unavailable", "{test}: {line}");
+        assert_eq!(line["detail"], detail, "{test}: {line}");
+        assert_eq!(line["isolation"], json!([]));
+        // The baseline was read and removed; the request's container was
+        // never made.
+        assert_eq!(
+            sim.verbs(),
+            ["image", "create", "container", "rm", "container"],
+            "{test}: {:?}",
+            sim.trace()
+        );
+        sim.only_the_id_after_create();
+    }
+    // A baseline whose removal is not confirmed: nothing else is made.
+    let sim = Sim::new("baseline-kept", "baseline-rm-fails", LINE);
+    let line = sim.run();
+    assert_eq!(line["reason"], "runtime_failed", "{line}");
+    assert_eq!(line["detail"], "remove", "{line}");
+    assert_eq!(line["removed"], false);
+    assert_eq!(
+        sim.verbs(),
+        ["image", "create", "container", "rm", "container"]
+    );
 }
