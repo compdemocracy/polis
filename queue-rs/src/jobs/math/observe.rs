@@ -34,8 +34,10 @@
 //! - `agrees`: every exact value equal and every float within its tolerance,
 //!   at least one update after the younger of the two chains was seeded.
 //!   Never on a chain seeded after updates passed over
-//!   (`alternatives_unseeded`), whose k, groups and group centres no line
-//!   judges; there it is one of the next two.
+//!   (`alternatives_unseeded`), or one whose PCA root's gap could not be
+//!   read within its bound (`gap_not_found`, read the same), whose k,
+//!   groups and group centres no line judges; there it is one of the next
+//!   two.
 //! - `agrees_in_part`: the same on such a chain: every field compared, and
 //!   equal, and those no reason in `window_reasons` covers were judged (the
 //!   reasons and the fields each covers are `math::compare`'s table).
@@ -233,6 +235,20 @@ pub const VERDICTS: [&str; 8] = [
 /// history as before.
 pub const ALTERNATIVES_UNSEEDED: &str = "alternatives_unseeded";
 
+/// The key of the k-means results' fact that their chain started after its
+/// PCA chain's first update and that PCA chain's first job's admission was
+/// not found within the read's bound (`admission::RootGap::NotFound`):
+/// `true` on every result of such a chain, absent on every other. Read
+/// exactly as [`ALTERNATIVES_UNSEEDED`] (k, the groups and their centres are
+/// not judged on any line of the chain), with a reason of its own
+/// (`gap_not_found`): a gap that cannot be read is never read as none.
+pub const GAP_NOT_FOUND: &str = "gap_not_found";
+
+/// The reasons under which a line judges neither k, the groups nor their
+/// centres, and no reason takes the whole line's judgment away
+/// ([`Judged::is_judged`]).
+const K_UNJUDGED: [Reason; 2] = [Reason::AlternativesUnseeded, Reason::GapNotFound];
+
 /// A chain's first result that completed a seed after updates passed over:
 /// its own update's entry, by the facts its step wrote.
 pub fn completed_a_seed(u: &PastUpdate) -> bool {
@@ -291,6 +307,10 @@ pub struct ChainPast {
     /// over, at any update of the chain (the result's
     /// [`ALTERNATIVES_UNSEEDED`] fact).
     pub alternatives_unseeded: bool,
+    /// k-means: whether the chain's PCA root completed a seed after updates
+    /// passed over was not found within the read's bound (the result's
+    /// [`GAP_NOT_FOUND`] fact): read as [`Self::alternatives_unseeded`].
+    pub gap_not_found: bool,
     /// The carried history could not be built whole (`carried::Incomplete`):
     /// the counts since the seed and the root's facts are not known, and
     /// `recent` holds only the updates since. The chain is then read as
@@ -335,8 +355,9 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     // row order, its history) covers no k-means field of it directly. A
     // k-means field that differs because a PCA field differs is explained
     // through that field (`Field::computed_from`), and only then.
+    let after_a_gap = kmeans.alternatives_unseeded || kmeans.gap_not_found;
     let by = |chain: Chain, mut covered: BTreeSet<Field>| {
-        if chain == Chain::Pca && kmeans.alternatives_unseeded {
+        if chain == Chain::Pca && after_a_gap {
             covered.retain(|f| !KMEANS_FIELDS.contains(f));
         }
         covered
@@ -374,6 +395,10 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     }
     if kmeans.alternatives_unseeded {
         let reason = Reason::AlternativesUnseeded;
+        hold(reason, reason.covers(Chain::Kmeans, can_move));
+    }
+    if kmeans.gap_not_found {
+        let reason = Reason::GapNotFound;
         hold(reason, reason.covers(Chain::Kmeans, can_move));
     }
     if pca.started_from_an_older_update {
@@ -509,6 +534,7 @@ impl Reading<'_, '_> {
                 (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
             if i == 0 {
                 past.alternatives_unseeded = facts[ALTERNATIVES_UNSEEDED] == true;
+                past.gap_not_found = facts[GAP_NOT_FOUND] == true;
             }
             let update = PastUpdate::of_facts(job == root, &facts);
             if update.root && update.reseed.is_some() {
@@ -534,6 +560,7 @@ impl Reading<'_, '_> {
 pub fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
     let mut past = carried_past(row, tick);
     past.alternatives_unseeded = row.facts[ALTERNATIVES_UNSEEDED] == true;
+    past.gap_not_found = row.facts[GAP_NOT_FOUND] == true;
     past
 }
 
@@ -700,10 +727,12 @@ pub struct Judged {
 }
 
 impl Judged {
-    /// The chain was seeded after updates passed over: the reason
-    /// `alternatives_unseeded` holds, on every line of its k-means chain.
+    /// k, the groups and their centres are judged on no line of this
+    /// k-means chain: it was seeded after updates passed over
+    /// (`alternatives_unseeded`), or whether it was could not be read
+    /// (`gap_not_found`).
     fn after_a_gap(&self) -> bool {
-        self.reasons.contains_key(&Reason::AlternativesUnseeded)
+        K_UNJUDGED.iter().any(|r| self.reasons.contains_key(r))
     }
 
     /// The fields compared here (each with something to compare) that no

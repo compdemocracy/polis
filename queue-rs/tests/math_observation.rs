@@ -2669,6 +2669,118 @@ fn a_kmeans_chain_started_late_under_a_pca_chain_seeded_after_a_gap_carries_the_
     }
 }
 
+/// Admission frames of other sources, each well formed and under its own
+/// digest, until the conversation's inputs hold `total` admission frames:
+/// what a long-lived conversation's chains leave there. None is a chain's
+/// first, so none is a frame the read of a root's admission looks for.
+fn frames_up_to(r: &mut Replay, total: i64) {
+    let prefix = format!("{{\"schema\":\"{}\"", store::ADMISSION_SCHEMA);
+    let have: i64 =
+        r.db.su
+            .query_one(
+                "SELECT count(*) FROM public.math_job_inputs WHERE env=$1 AND zid=$2 \
+             AND octet_length(body) <= 4096 \
+             AND substring(body FROM 1 FOR octet_length(convert_to($3::text,'UTF8'))) \
+                 = convert_to($3::text,'UTF8')",
+                &[&ENV, &ZID, &prefix],
+            )
+            .unwrap()
+            .get(0);
+    let k = r.db.result(MathKind::Kmeans, 2);
+    let mut frame = store::AdmissionFrame {
+        schema: store::ADMISSION_SCHEMA.into(),
+        kind: MathKind::Kmeans.name().into(),
+        chain_key: k.chain_key.as_str().into(),
+        source_id: String::new(),
+        order_key: 0,
+        previous_job_id: Some(k.job_id.to_string()),
+        manifest_sha256: "c".repeat(64),
+    };
+    let mut tx = r.db.su.transaction().unwrap();
+    for n in 0..(total - have) {
+        frame.source_id = format!("tick:{};capture:{n:064x}", 100 + n);
+        frame.order_key = 100 + n;
+        store::put_input(&mut tx, ENV, ZID, &serde_json::to_vec(&frame).unwrap()).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// The k-means chain started late under a PCA chain seeded after a gap (as
+/// above), in a conversation whose inputs hold as many admission frames as
+/// the read of the PCA root's admission reads (`store::ROOT_FRAMES_READ`),
+/// and then one more. At the bound the gap is found, as above. One more and
+/// it is not found within the bound, which is never read as no gap: the
+/// first job computes its update (its manifest has no field for a gap not
+/// found), its results carry `gap_not_found`, and every line after it names
+/// it and leaves k (2 against Python's 3), the groups and their centres
+/// unjudged, as after a gap (the build before this read it as no gap,
+/// counted none of it and judged k 2 against 3 at update 10).
+#[test]
+fn a_kmeans_chain_started_late_whose_pca_roots_gap_is_past_the_reads_bound_leaves_k_unjudged() {
+    for over in [0, 1] {
+        let mut r = Replay::new(KSWITCH);
+        r.run(1, 2);
+        r.cut = true;
+        r.python_writes(3, |_| {});
+        pca_alone(&mut r, 4);
+        pca_alone(&mut r, 5);
+        frames_up_to(&mut r, store::ROOT_FRAMES_READ + over);
+        let before = r.lines.lock().unwrap().len();
+        drive(&mut r.w, &settings(&[ZID]), 2);
+        let line: Value = serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap();
+        assert_eq!(line["math_tick"], 5, "{line}");
+        let kmeans = r.db.result(MathKind::Kmeans, 5);
+        if over == 0 {
+            assert_eq!(line["verdict"], "seed", "{line}");
+            assert_eq!(line["skipped_updates"], 2, "{line}");
+            assert_eq!(kmeans.facts[observe::ALTERNATIVES_UNSEEDED], true);
+            assert!(kmeans.facts.get(observe::GAP_NOT_FOUND).is_none());
+            continue;
+        }
+        let (m, _) = r.db.bound(MathKind::Kmeans, 5);
+        assert!(!m.completes_a_seed());
+        assert_eq!(
+            kmeans.facts[observe::GAP_NOT_FOUND],
+            true,
+            "{}",
+            kmeans.facts
+        );
+        assert!(kmeans.facts.get(observe::ALTERNATIVES_UNSEEDED).is_none());
+        assert!(
+            names(&line, "window_reasons").contains(&"gap_not_found".to_owned()),
+            "{line}"
+        );
+        assert_eq!(line["judged"], 0, "{line}");
+        let mut k_apart = 0;
+        for tick in 6..=10 {
+            let line = r.update(tick, |_| {});
+            let reasons = names(&line, "window_reasons");
+            assert!(reasons.contains(&"gap_not_found".to_owned()), "{line}");
+            assert!(
+                !reasons.contains(&"alternatives_unseeded".to_owned()),
+                "{line}"
+            );
+            assert_ne!(line["verdict"], "agrees", "{line}");
+            assert!(
+                names(&line, "unexplained")
+                    .iter()
+                    .all(|f| !BY_THE_GROUPS[..3].contains(&f.as_str())),
+                "{line}"
+            );
+            if line["k_rust"] != line["k_python"] {
+                k_apart += 1;
+                assert_eq!(line["judged"], 0, "k apart is not judged: {line}");
+            }
+            assert_eq!(
+                r.db.result(MathKind::Kmeans, tick as i64).facts[observe::GAP_NOT_FOUND],
+                true,
+                "update {tick}"
+            );
+        }
+        assert!(k_apart > 0, "k apart at some update after the seed");
+    }
+}
+
 /// The k-means chain alone seeded again after an update it passed over
 /// (update 1 followed, the PCA alone at 2 and 3, then the k-means at 3), and
 /// Python's update 4 written with its PCA centre, a component and a base

@@ -68,7 +68,7 @@
 //! neither the toolchain nor the platform can move a bit; a test
 //! (`serde_json_reads_every_float_correctly_rounded`) fails if the feature
 //! is lost. A comment change in a covered file changes the digest.
-use super::admission::{Manifest, Reseed};
+use super::admission::{self, Manifest, Reseed, RootGap};
 use super::observe;
 use super::store::{self, JobContext, Output};
 use super::{MathKind, Read, Step, StepFailure, Steps};
@@ -320,6 +320,11 @@ struct Bound {
     /// over, read from that job's manifest because the result this job
     /// continues from was stored by other code without the fact.
     unseeded: bool,
+    /// k-means: whether the chain's PCA root completed a seed after updates
+    /// passed over was not found within the read's bound
+    /// (`RootGap::NotFound`), here or by the result this job continues from:
+    /// read as `unseeded`, never as no gap (`observe::GAP_NOT_FOUND`).
+    gap_not_found: bool,
     /// A PCA chain's first job seeded again: the superseded chain's newest
     /// PCA output (`Manifest::pca_start`), whose components start the
     /// power iteration.
@@ -491,6 +496,11 @@ impl MathStep {
         // the chain's first job's own manifest, which every build leaves as
         // it is and which stays while the chain does (`store::root_manifest`).
         let mut unseeded = false;
+        let mut gap_not_found = false;
+        let root_gap = |tx: &mut postgres::Transaction<'_>, key: &str, root: uuid::Uuid| {
+            admission::root_gap(tx, env, zid, key, root)
+                .map_err(|_| StepFailure::retry("math_reads_failed"))
+        };
         let start = if self.kind == MathKind::Repness {
             Start::Nothing
         } else if let Some(p) = &m.previous {
@@ -501,20 +511,18 @@ impl MathStep {
                 "math_previous_missing",
                 "math_previous_mismatch",
             )?;
+            if self.kind == MathKind::Kmeans {
+                gap_not_found = row.facts[observe::GAP_NOT_FOUND] == true;
+            }
             if self.kind == MathKind::Kmeans
                 && row.facts[observe::ALTERNATIVES_UNSEEDED] != true
                 && row.code_digest != code_digest()
             {
-                unseeded = store::root_manifest(
-                    &mut tx,
-                    env,
-                    zid,
-                    job.chain_key().as_str(),
-                    job.root_job_id(),
-                )
-                .map_err(|_| StepFailure::retry("math_reads_failed"))?
-                .and_then(|bytes| Manifest::parse(&bytes).ok())
-                .is_some_and(|root| root.completes_a_seed());
+                match root_gap(&mut tx, job.chain_key().as_str(), job.root_job_id())? {
+                    RootGap::Gap { .. } => unseeded = true,
+                    RootGap::NotFound => gap_not_found = true,
+                    RootGap::None => {}
+                }
             }
             Start::Previous(at, row.output)
         } else if let Some(s) = &m.seed {
@@ -560,6 +568,22 @@ impl MathStep {
             }
             .ok_or_else(|| permanent("math_upstream_run_missing"))?;
             upstream_votes = Some(record.votes.clone());
+            // A k-means chain's first job admitted after its PCA chain's
+            // first update that does not complete a seed: the admission found
+            // no gap at the PCA root, or did not find the root's admission
+            // within its bound and could not say so (`admission`). The root's
+            // gap is read again here, in this read-only transaction; not
+            // found, the chain's results carry `gap_not_found`, never no gap.
+            if self.kind == MathKind::Kmeans
+                && m.previous.is_none()
+                && !m.completes_a_seed()
+                && row.job_id != row.root_job_id
+            {
+                match root_gap(&mut tx, row.chain_key.as_str(), row.root_job_id)? {
+                    RootGap::NotFound => gap_not_found = true,
+                    RootGap::Gap { .. } | RootGap::None => {}
+                }
+            }
             let got = Got {
                 at,
                 output: row.output,
@@ -618,6 +642,7 @@ impl MathStep {
             reseed: m.reseed,
             completes: m.completes_a_seed(),
             unseeded,
+            gap_not_found,
             pca_start,
             votes,
             start,
@@ -745,6 +770,9 @@ impl MathStep {
                 }
                 if b.unseeded {
                     facts[observe::ALTERNATIVES_UNSEEDED] = json!(true);
+                }
+                if b.gap_not_found {
+                    facts[observe::GAP_NOT_FOUND] = json!(true);
                 }
                 // A seed after a gap is Python's finished result: its base
                 // clusters and its grouping at Python's k, stored as they
@@ -990,6 +1018,7 @@ mod tests {
             reseed: Some(Reseed::Rebuilt),
             completes: false,
             unseeded: false,
+            gap_not_found: false,
             pca_start: Some(pca_start),
             votes: test_votes_read(votes),
             start: Start::Seed("b".repeat(64), Box::new(seed)),
@@ -1033,6 +1062,7 @@ mod tests {
             reseed: Some(Reseed::Parted),
             completes: true,
             unseeded: false,
+            gap_not_found: false,
             pca_start: None,
             votes: test_votes_read(votes),
             start: Start::Seed("b".repeat(64), Box::new(seed.clone())),

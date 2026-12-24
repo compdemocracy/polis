@@ -850,6 +850,49 @@ fn previous_ref(start: &Start) -> Option<(JobRef, Uuid)> {
 /// Why a chain whose newest job is `p` cannot go on to the update `tick`:
 /// Python wrote updates in between that the chain has no job for. None when
 /// `tick` is the update right after `p`'s.
+/// What a chain's first job's own admission says of a gap behind it, read
+/// back by [`root_gap`]: one of three things, and only the first is a root
+/// with no gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootGap {
+    /// Found: the root completed no seed after updates passed over.
+    None,
+    /// Found: the root completed a seed after `skipped` updates passed over,
+    /// with its class, at its update `tick`.
+    Gap {
+        reseed: Option<Reseed>,
+        skipped: i64,
+        tick: i64,
+    },
+    /// Not found within the read's bound (`store::ROOT_FRAMES_READ`), or
+    /// not there, or not readable. Never read as a root with no gap: a
+    /// k-means chain that cannot read its PCA root's gap leaves k, the groups
+    /// and their centres unjudged as after a gap (`observe::GAP_NOT_FOUND`).
+    NotFound,
+}
+
+/// [`RootGap`] of the chain `chain_key` whose first job is `root`, from
+/// that job's own admission manifest (`store::root_manifest`, bounded).
+pub fn root_gap(
+    c: &mut impl postgres::GenericClient,
+    env: &str,
+    zid: i32,
+    chain_key: &str,
+    root: Uuid,
+) -> Result<RootGap> {
+    let manifest = store::root_manifest(c, env, zid, chain_key, root)?
+        .and_then(|bytes| Manifest::parse(&bytes).ok());
+    Ok(match manifest {
+        None => RootGap::NotFound,
+        Some(m) if m.completes_a_seed() => RootGap::Gap {
+            reseed: m.reseed,
+            skipped: m.skipped_updates,
+            tick: m.capture.math_tick,
+        },
+        Some(_) => RootGap::None,
+    })
+}
+
 fn passed_over(tick: i64, p: &due::Previous) -> Option<String> {
     let n = tick - p.tick - 1;
     (n > 0).then(|| format!("{n} of python's updates since tick {} passed over", p.tick))
@@ -1450,20 +1493,24 @@ fn admit_downstream(
         // starts. It missed those updates and the PCA chain's own since its
         // first, so it counts them and completes this update's seed. Read
         // from the PCA root's own admission, which stays while that chain
-        // does (`store::root_manifest`).
+        // does (`root_gap`). Not found within the read's bound, the manifest
+        // cannot say so (it has no field for it, and another build reads it):
+        // it is admitted as here, and its step reads the root's gap again and
+        // stores the fact `gap_not_found` (`steps`), never no gap.
         let root_gap = match (view.kind, start) {
             (MathKind::Kmeans, Start::Root)
                 if reseeded.is_none()
                     && upstream_reseed.is_none()
                     && up.job_id != up.root_job_id =>
             {
-                store::root_manifest(&mut tx, env, view.zid, &up_chain_key, up.root_job_id)?
-                    .and_then(|bytes| Manifest::parse(&bytes).ok())
-                    .filter(Manifest::completes_a_seed)
-                    .map(|m| {
-                        let since = (tick - m.capture.math_tick).max(0);
-                        (m.reseed, m.skipped_updates + since)
-                    })
+                match root_gap(&mut tx, env, view.zid, &up_chain_key, up.root_job_id)? {
+                    RootGap::Gap {
+                        reseed,
+                        skipped,
+                        tick: at,
+                    } => Some((reseed, skipped + (tick - at).max(0))),
+                    RootGap::None | RootGap::NotFound => None,
+                }
             }
             _ => None,
         };

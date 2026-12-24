@@ -168,6 +168,7 @@ impl Carried {
                 started_from_an_older_update: self.root_started_from_an_older_update
                     && self.recent.iter().any(|u| u.root),
                 alternatives_unseeded: false,
+                gap_not_found: false,
                 history_incomplete: false,
             },
             _ => ChainPast {

@@ -457,8 +457,12 @@ pub fn admission_for_source(
 }
 
 /// The most admission frames [`root_manifest`] reads; more, and the root's
-/// manifest is not known.
-const ROOT_FRAMES_READ: i64 = 10_000;
+/// manifest is not found (`admission::RootGap::NotFound`), which is never
+/// read as a root with no gap. The read stays bounded: at the bound it is one
+/// statement on `math_job_inputs` returning at most 10,001 bodies of at most
+/// 4 KiB each (an admission frame is a few hundred bytes), in a transaction
+/// that already exists, only on the rare paths that read it.
+pub const ROOT_FRAMES_READ: i64 = 10_000;
 
 /// The admission manifest of a chain's first job, read back from what stays
 /// as long as the chain does: keep-one retention keeps an active chain's

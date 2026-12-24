@@ -145,6 +145,7 @@ fn a_chains_first_result_carries_its_own_facts_and_tick() {
             in_conv_at_root: Some(40),
             started_from_an_older_update: false,
             alternatives_unseeded: false,
+            gap_not_found: false,
             history_incomplete: false,
         }
     );

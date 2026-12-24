@@ -1055,3 +1055,60 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
     assert_eq!(v["window_reasons"], "none");
     assert_eq!(v["judged"], 1);
 }
+
+/// A k-means chain whose PCA root's gap was not found within the read's
+/// bound (`gap_not_found`) is read exactly as one seeded after a gap
+/// (`alternatives_unseeded`), under its own reason: k, the groups and their
+/// centres unjudged on every line, the PCA chain's reasons covering no
+/// k-means field, a difference nothing explains judged, and never `agrees`.
+#[test]
+fn a_gap_not_found_is_read_as_a_gap_never_as_none() {
+    let next = || ChainPast {
+        updates_since_seed: 1,
+        ..with(1, |u| {
+            u.root = true;
+            u.reseed = Some(Reseed::Parted);
+            u.skipped = 1;
+        })
+    };
+    let not_found = |past: ChainPast| ChainPast {
+        gap_not_found: true,
+        ..past
+    };
+    let unseeded = |past: ChainPast| ChainPast {
+        alternatives_unseeded: true,
+        ..past
+    };
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (j.verdict(), j.is_judged(), j.reasons)
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    let base_centre: fn(&mut Value) = |d| d["base-clusters"]["x"][0] = json!(99.0);
+    for change in [same, center, groups, base_centre] {
+        let (gap_word, gap_judged, gap_reasons) = verdict(change, next(), unseeded(next()));
+        let (word, judged, reasons) = verdict(change, next(), not_found(next()));
+        assert_eq!((word, judged), (gap_word, gap_judged));
+        assert_eq!(
+            reasons[&Reason::GapNotFound],
+            gap_reasons[&Reason::AlternativesUnseeded]
+        );
+        assert!(!reasons.contains_key(&Reason::AlternativesUnseeded));
+        assert_ne!(word, "agrees");
+    }
+    assert_eq!(
+        reasons(&next(), &not_found(next()))[&Reason::GapNotFound],
+        BTreeSet::from([Field::K, Field::Groups, Field::GroupCenters])
+    );
+    let older_seed = with(3, |u| u.root = true);
+    assert_eq!(
+        reasons(&older_seed, &not_found(next()))[&Reason::Seeded],
+        BTreeSet::from([Field::PcaComps])
+    );
+    let (word, judged, _) = verdict(same, next(), not_found(next()));
+    assert_eq!((word, judged), ("agrees_in_part", true));
+}
