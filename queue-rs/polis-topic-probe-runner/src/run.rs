@@ -18,7 +18,9 @@ use crate::interrupt;
 use crate::isolation::{self, Plan};
 use crate::line::{self, Identity};
 use crate::output::Report;
+use crate::strict;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -51,6 +53,10 @@ const POLL: Duration = Duration::from_millis(10);
 /// After the container is removed, how long its attached client may take to
 /// end before it is ended.
 const CLIENT_GRACE: Duration = Duration::from_secs(10);
+/// An exit status of 137 (killed) with the runtime's out-of-memory flag
+/// false is read once more after this long: the runtime can record the
+/// out-of-memory event after the exit.
+pub const OOM_RECHECK: Duration = Duration::from_millis(500);
 
 /// The variables of [`PASSED_TO_RUNTIME`] this process has, with their
 /// values: the whole environment the runtime's command line is given (and,
@@ -171,17 +177,29 @@ fn args(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
-/// The runtime's inspection of one container or image: its one object.
-fn inspect(plan: &Plan, what: &str, target: &str) -> Option<Value> {
+/// The runtime's inspection of one container or image: its one object,
+/// read with the strict reader (a key twice in any object, at any depth, is
+/// `duplicate_key`); `inspect` for any other failure.
+fn inspect(plan: &Plan, what: &str, target: &str) -> Result<Value, &'static str> {
     let done = short(plan, &args(&[what, "inspect", target]));
     if !done.ok() {
-        return None;
+        return Err("inspect");
     }
-    let mut all: Value = serde_json::from_slice(&done.stdout).ok()?;
+    let mut all = strict::parse(&done.stdout).map_err(|e| match e {
+        strict::JsonError::Duplicate => "duplicate_key",
+        strict::JsonError::Invalid => "inspect",
+    })?;
     match all.as_array_mut() {
-        Some(list) if list.len() == 1 => list.pop(),
-        _ => None,
+        Some(list) if list.len() == 1 => list.pop().ok_or("inspect"),
+        _ => Err("inspect"),
     }
+}
+
+/// The state of the container, from a fresh inspection.
+fn state_of(plan: &Plan, id: &str) -> Option<Value> {
+    inspect(plan, "container", id)
+        .ok()
+        .and_then(|c| c.get("State").cloned())
 }
 
 /// The container this run created, by the id `create` printed; removed by
@@ -232,21 +250,31 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
     if interrupt::raised() {
         return refused("interrupted", None);
     }
+    // A value of the vector that does not fit (the binary refuses it as
+    // misuse first): nothing is asked of the runtime.
+    if let Err(setting) = plan.check() {
+        return refused("isolation_unavailable", Some(setting));
+    }
 
-    // The image's own environment: exactly what the container must hold.
-    // An image whose inspection reports none, or an entry that is not text,
-    // is no evidence: nothing is created.
-    let Some(image) = inspect(plan, "image", &plan.image) else {
-        return refused("image_unavailable", None);
+    // The image's own id and environment: the container must be made from
+    // that image and hold exactly that environment. An image whose
+    // inspection reports neither, or an entry that is not text, is no
+    // evidence: nothing is created.
+    let image = match inspect(plan, "image", &plan.image) {
+        Ok(image) => image,
+        Err("duplicate_key") => return refused("isolation_unavailable", Some("duplicate_key")),
+        Err(_) => return refused("image_unavailable", None),
     };
-    let image_env: Option<Vec<String>> = image
-        .get("Config")
-        .and_then(|c| c.get("Env"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.iter().map(|e| e.as_str().map(str::to_owned)).collect());
-    let Some(image_env) = image_env else {
+    if image
+        .get("Id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return refused("isolation_unavailable", Some("image"));
+    }
+    if isolation::image_env(&image).is_none() {
         return refused("isolation_unavailable", Some("environment"));
-    };
+    }
 
     // Nothing was made by a create that failed or printed no id: nothing is
     // touched.
@@ -271,14 +299,7 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         id,
         removed: false,
     };
-    let mut report = with_container(
-        plan,
-        identity,
-        started,
-        &mut container,
-        &image_env,
-        &message,
-    );
+    let mut report = with_container(plan, identity, started, &mut container, &image, &message);
     if !container.removed {
         let _ = container.remove();
     }
@@ -289,7 +310,7 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         report.verdict = "not_compared".to_owned();
         report.observation = None;
         report.reason = Some("runtime_failed");
-        report.detail = Some("remove");
+        report.detail = Some(Cow::Borrowed("remove"));
     }
     report
 }
@@ -301,19 +322,25 @@ fn with_container(
     identity: &Identity,
     started: Instant,
     container: &mut Container<'_>,
-    image_env: &[String],
+    image: &Value,
     create_message: &str,
 ) -> Report {
     let refused = |reason, detail| Report::not_compared(identity, &plan.name, reason, detail);
     let made = inspect(plan, "container", &container.id);
-    let setting = isolation::warned_setting(create_message).or_else(|| match &made {
-        Some(made) if isolation::is_the_created(made, &container.id, &plan.name) => {
-            isolation::unhonoured(plan, made, image_env)
-        }
-        _ => Some("inspect"),
-    });
+    let setting: Option<Cow<'static, str>> = match isolation::warned_setting(create_message) {
+        Some(warned) => Some(Cow::Borrowed(warned)),
+        None => match &made {
+            Ok(made) if isolation::is_the_created(made, &container.id, &plan.name) => {
+                isolation::unhonoured(plan, made, image)
+            }
+            Ok(_) => Some(Cow::Borrowed("inspect")),
+            Err(why) => Some(Cow::Borrowed(*why)),
+        },
+    };
     if let Some(setting) = setting {
-        return refused("isolation_unavailable", Some(setting));
+        let mut report = refused("isolation_unavailable", None);
+        report.detail = Some(setting);
+        return report;
     }
     if interrupt::raised() {
         return refused("interrupted", None);
@@ -393,11 +420,29 @@ fn with_container(
         }
     }
 
-    let state = if container.removed {
+    let mut state = if container.removed {
         None
     } else {
-        inspect(plan, "container", &container.id).and_then(|c| c.get("State").cloned())
+        state_of(plan, &container.id)
     };
+    // Killed (137) with the out-of-memory flag false, on its own: the
+    // runtime may not have recorded the out-of-memory event yet. Read once
+    // more; if it still says false, the reason stays `program_failed`, with
+    // `oom_unconfirmed` beside it.
+    let killed_unexplained = |state: &Option<Value>| {
+        state.as_ref().is_some_and(|s| {
+            s.get("ExitCode").and_then(Value::as_i64) == Some(137)
+                && s.get("OOMKilled").and_then(Value::as_bool) == Some(false)
+        })
+    };
+    let mut rechecked = false;
+    if ended.is_none() && !container.removed && killed_unexplained(&state) {
+        thread::sleep(OOM_RECHECK);
+        if let Some(again) = state_of(plan, &container.id) {
+            state = Some(again);
+        }
+        rechecked = true;
+    }
     let mut report = refused("runtime_failed", Some("state"));
     report.stdout_bytes = stdout_total;
     report.stderr_bytes = stderr_total;
@@ -442,7 +487,10 @@ fn with_container(
                     .unwrap_or("start"),
             ),
         ),
-        None if report.exit_code != Some(0) => (Some("program_failed"), None),
+        None if report.exit_code != Some(0) => (
+            Some("program_failed"),
+            (rechecked && report.oom_killed != Some(true)).then_some("oom_unconfirmed"),
+        ),
         None => match line::check(&printed, identity) {
             Ok(verdict) => {
                 report.verdict = verdict;
@@ -453,6 +501,6 @@ fn with_container(
         },
     };
     report.reason = reason;
-    report.detail = detail;
+    report.detail = detail.map(Cow::Borrowed);
     report
 }

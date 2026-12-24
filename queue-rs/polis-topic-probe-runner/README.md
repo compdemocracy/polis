@@ -11,7 +11,7 @@ fixed `not_compared` reason, to its own standard output.
 
 ```
 polis-topic-probe-runner --runtime <path> --image <image> --program <path in the image> \
-    --request-dir <dir> [--container-name <name>] [--user <uid:gid>] [--cpus <n>] \
+    --request-dir <dir> [--container-name <name>] [--cpus <n>] \
     [--memory-bytes <n>] [--pids <n>] [--scratch-bytes <n>] [--time-limit-ms <n>] \
     [--stderr-bytes <n>]
 ```
@@ -32,24 +32,32 @@ string: its only dependencies are `serde` and `serde_json`
    inside the reader's scratch (an owner-only directory holding the mark
    `.polis-topic-probe-scratch`); any other is misuse, and nothing is
    touched.
-2. Asks the runtime for the image's own environment (`image inspect`). An
-   image not on the host is `image_unavailable`: nothing is pulled.
+2. Asks the runtime for the image's own id and configuration (`image
+   inspect`). An image not on the host is `image_unavailable`: nothing is
+   pulled.
 3. Creates the container (`create`) with every setting below. From here it
    acts only on the container it created, by the id `create` printed, never
    by its name: a name already taken (by a container of another run, the
    job daemon or anyone) is `name_in_use` and nothing is touched, and a
    `create` that printed no id is `runtime_failed` and nothing is touched.
-   It then reads back what the runtime made of each setting (`container
-   inspect` of the id). A setting the runtime refused, warned that it
-   dropped, or made as something else is `isolation_unavailable` with the
-   setting's name in `detail`, and the program never starts.
+   It then reads back what the runtime made (`container inspect` of the
+   id) and compares the whole of it with what it expects (below). A setting
+   the runtime refused, warned that it dropped, or made as something else,
+   and a field it reports that the runner does not know, is
+   `isolation_unavailable` with the setting's name (or `unknown:<path>`)
+   in `detail`, and the program never starts.
 4. Starts it attached (`start --attach`). Standard output is kept up to one
    line's bound (4,096 bytes) and counted to its end; standard error is
    counted and dropped, never copied. A stream counted past its bound is
    `output_over_bound` even when the program had ended before the runner
    saw it. Past the time limit, past the line's bound on standard output or
    past `--stderr-bytes` on standard error, the container is removed.
-5. Removes the container by its id whatever happened. It is `removed` only
+5. Reads how the program ended. An exit status of 137 (killed) with the
+   runtime's out-of-memory flag false is read once more, half a second
+   later: the runtime can record the out-of-memory event after the exit.
+   Set then, it is `memory_limit`; still false, `program_failed` with
+   `oom_unconfirmed` in `detail`. Either way the line is `not_compared`.
+   Removes the container by its id whatever happened. It is `removed` only
    when the removal succeeded and the runtime then says it has no such
    container; a removal that failed or is not confirmed is `runtime_failed`
    (`remove`), and the program's line is not relayed.
@@ -65,47 +73,78 @@ line says `interrupted`.
 It keeps nothing: no checkpoint, no file, no log. The line and the counts are
 held in memory; the container and its scratch go with it. Exit status 0 when
 its line is written, whatever the line says; 2 for its own misuse (an
-argument it cannot take, a directory without a readable request, a
-directory outside the reader's scratch), with one line on standard error,
+argument it cannot take, a value outside its range or its bytes, a
+directory without a readable request, a directory outside the reader's
+scratch), with one line on standard error,
 nothing on standard output, and nothing touched.
 
 ## The container
 
-| Setting | Asked for with | Checked in the inspection |
-|---|---|---|
-| no network | `--network=none` | `NetworkMode` is `none` |
-| read-only root | `--read-only` | `ReadonlyRootfs` |
-| the request directory, read-only, as the only mount | `--mount=type=bind,source=<dir>,target=/request,readonly` | one mount, a bind of `<dir>` at `/request`, not writable; no other bind, volume or anonymous volume |
-| a user that is not root | `--user=65534:65534` (`--user`; 0 is refused) | `Config.User` |
-| every capability dropped | `--cap-drop=ALL` | `CapDrop` is `ALL`, `CapAdd` empty, not privileged |
-| no privilege gain | `--security-opt=no-new-privileges` | `SecurityOpt` |
-| no shared IPC, no `/dev/shm` | `--ipc=none` | `IpcMode` |
-| a private cgroup namespace | `--cgroupns=private` | `CgroupnsMode` |
-| a private PID namespace | the runtime's default | `PidMode` there and `""` or `private` |
-| CPU | `--cpus` (default 1) | `NanoCpus` there, a whole number, equal to what was asked |
-| memory, no swap | `--memory`, `--memory-swap` the same (default 1.5 GiB) | `Memory` and `MemorySwap` there, whole numbers, both equal to what was asked |
-| processes | `--pids-limit` (default 16) | `PidsLimit` there, a whole number, equal to what was asked |
-| scratch | none, or `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=<n>` (`--scratch-bytes`, default 0: none) | `Tmpfs` |
-| no log kept by the runtime | `--log-driver=none` | `LogConfig.Type` |
-| no image pulled | `--pull=never` | the image was inspected first |
-| no environment, socket, device, port or secret | nothing passed | `Config.Env` is exactly the image's own `Config.Env` (entry for entry, in order, `PATH` included; the image must report one); `Devices`, `DeviceRequests` and `DeviceCgroupRules` there and empty; no port |
-| the program and its one argument | `--entrypoint=<program>`, `/request`, `--workdir=/request` | `Entrypoint`, `Cmd`, `WorkingDir`; no standard input, no terminal |
+The runner builds the runtime's `create` command from a fixed vector
+(`Plan::create_args` in `src/isolation.rs`): every option in it is the runner's
+own, none is taken from an argument. Only values go in, each checked before
+anything is asked of the runtime, and refused as misuse otherwise:
 
-Each setting is proven by the inspection, affirmatively: a field the runtime
-always reports must be there and say the setting, and a missing field is no
-evidence (`isolation_unavailable`, naming the setting). Only `Tmpfs`, which
-the runtime leaves out when there is none, may be absent, and only when no
-scratch was asked for. A limit the runner cannot express as the runtime's
-number (above its range) is never compared with a missing one: it is
-`isolation_unavailable` too. The line names what was proven (`isolation`), the
-fixed set: `network`, `read-only`, `user`, `cap-drop`, `privileged`,
-`no-new-privileges`, `ipc`, `cgroupns`, `pid-namespace`, `cpus`, `memory`,
-`memory-swap`, `pids-limit`, `tmpfs`, `mount`, `devices`, `log-driver`,
-`entrypoint`, `stdin`, `environment`, `ports`.
+| Value | From | Checked |
+|---|---|---|
+| the image | `--image` | 1 to 255 bytes of letters, digits and `. _ - / : @`, starting with a letter or digit (never an option); the one positional value before the program's argument |
+| the program's path | `--program` | absolute, letters, digits and `. _ - / +` only, no empty, `.` or `..` part |
+| the request directory | `--request-dir` | its canonical path, absolute, of the same bytes as the program's path (so none of the mount's separators: no comma, equals sign, quote, colon, space or control) |
+| the container's name | `--container-name`, or the runner's own | letters, digits, `-`, `_`, `.`, at most 63, starting with a letter or digit, holding a `-` |
+| the limits | `--cpus`, `--memory-bytes`, `--pids`, `--scratch-bytes` | decimal digits only (CPUs: at most three places), every step of the arithmetic checked, within a range that keeps every figure inside the runtime's signed 64-bit numbers: CPUs 0.01 to 1,024, memory 6 MiB to 1 TiB, processes 1 to 4,194,304, scratch none to 1 TiB; the runner writes the figure itself |
+
+The user is not an argument: it is always `65534:65534`.
+
+| Setting | Asked for with | The inspection must say |
+|---|---|---|
+| no network | `--network=none` | `NetworkMode` `none`; no DNS, host, link or port; the one network `none` with every address empty |
+| read-only root | `--read-only` | `ReadonlyRootfs` true |
+| the request directory, read-only, as the only mount | `--mount=type=bind,source=<dir>,target=/request,readonly` | exactly that one mount, in the host configuration and in `Mounts` (not writable, propagation `rprivate`); no bind, volume or volume driver |
+| a user that is not root | `--user=65534:65534` | `Config.User` exactly; no group added |
+| every capability dropped | `--cap-drop=ALL` | `CapDrop` exactly `["ALL"]`, `CapAdd` none, not privileged |
+| no privilege gain | `--security-opt=no-new-privileges` | `SecurityOpt` exactly `["no-new-privileges"]`: no other, no conflicting and no repeated entry |
+| no shared IPC, no `/dev/shm` | `--ipc=none` | `IpcMode` |
+| private cgroup, PID and UTS namespaces | `--cgroupns=private`, the runtime's default | `CgroupnsMode` `private`, no cgroup parent; `PidMode`, `UTSMode`, `UsernsMode` all `""` |
+| CPU | `--cpus` (default 1) | `NanoCpus` the integer asked for, in the runtime's unit (billionths); no shares, period, quota, real-time or CPU set |
+| memory, no swap | `--memory`, `--memory-swap` the same (default 1.5 GiB) | `Memory` and `MemorySwap` that integer; no reservation, swappiness, out-of-memory killer turned off or score changed |
+| processes | `--pids-limit` (default 16) | `PidsLimit` that integer; no ulimit |
+| scratch | none, or `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=<n>` (`--scratch-bytes`, default 0: none) | `Tmpfs` absent or empty, or exactly that one |
+| no log kept by the runtime | `--log-driver=none` | `LogConfig` exactly, `LogPath` empty |
+| no image pulled, the image inspected | `--pull=never` | the container's image is the inspected image's id |
+| no environment, device or secret | nothing passed | `Config.Env` exactly the image's own; `Devices` none, `DeviceRequests` and `DeviceCgroupRules` absent or none (anything else, an empty object included, refused); no block-device limits; what the container takes from the image (labels, volumes, ports, stop signal, health check) exactly the image's |
+| the program and its one argument | `--entrypoint=<program>`, `/request`, `--workdir=/request` | `Entrypoint`, `Cmd`, `Path` and `Args` exactly, every element text; `WorkingDir`; no standard input or terminal |
+| the runtime's own hardening | the runtime's default | `runc`; the default masked and read-only paths of `/proc` and `/sys` all present (more is allowed); no SELinux label; the default AppArmor profile or none |
+
+The inspection is read with the strict JSON reader (a key twice in any
+object, at any depth, is `isolation_unavailable` with `duplicate_key`) and
+compared, field by field, with the whole configuration the runner expects
+(`expected` in `src/isolation.rs`, built from the same values as the
+vector): the top level, `Config`, `HostConfig`, `Mounts` and
+`NetworkSettings`. Every field is compared exactly (the same type and the same
+figure: an integer is never equal to a fraction, a list has exactly its
+elements, an object exactly its keys), unless it is one of the few known
+and not compared, each with its reason beside it: the creation time, the
+run's state (read after the program), the runtime's own files for
+`/etc/resolv.conf`, `/etc/hostname` and `/etc/hosts`, the storage driver and
+where it keeps the layers, the image's manifest, and the size of a
+`/dev/shm` that `--ipc=none` does not mount. A field the runner does not know is
+`isolation_unavailable` with `unknown:<its path>` in `detail`: the runner fails
+closed when the runtime reports something new. A field that is missing is
+no evidence (the setting's name in `detail`); only the fields the runtime
+leaves out when they hold nothing may be absent. The fields known are those
+the runtime reports on Linux (Docker Engine, API 1.54 and 1.57);
+`tests/fixtures/inspection/` holds a generated inspection of that shape.
+
+The line names what was proven (`isolation`), the fixed set: `network`,
+`read-only`, `user`, `cap-drop`, `privileged`, `no-new-privileges`, `ipc`,
+`cgroupns`, `pid-namespace`, `cpus`, `memory`, `memory-swap`, `pids-limit`,
+`tmpfs`, `mount`, `devices`, `log-driver`, `entrypoint`, `stdin`,
+`environment`, `ports`, `image` (made from the inspected image) and
+`configuration` (every field known, as above).
 
 Not promised: a user namespace of its own. The runtime's command line offers
 none per container (only a daemon set to remap users gives one), so the
-container shares the host's user namespace and its user (65534 by default)
+container shares the host's user namespace and its user (65534)
 is that user on the host too, with no capability and no privilege gain. A
 private mount namespace comes with every container and is not a setting.
 
@@ -156,7 +195,7 @@ One JSON object on one line, `observation` last:
 | `container` | the container's name |
 | `verdict` | the program's line's, when it is relayed; else `not_compared` |
 | `reason` | null when the line is relayed; else one of `isolation_unavailable`, `name_in_use`, `image_unavailable`, `runtime_failed`, `time_limit`, `memory_limit`, `output_over_bound`, `program_failed`, `line_inconsistent`, `interrupted` |
-| `detail` | a fixed word: the setting, the stream (`stdout`, `stderr`), the check, or the runtime command that failed |
+| `detail` | a fixed word: the setting, the stream (`stdout`, `stderr`), the check, the runtime command that failed, `duplicate_key`, `oom_unconfirmed`; or `unknown:` and the path of an inspection's field the runner does not know |
 | `exit_code`, `oom_killed` | the runtime's record of the program's end, or null |
 | `stdout_bytes`, `stderr_bytes` | what the program wrote, counted |
 | `removed` | the container this run created is gone: removed by its id, and the runtime then said it has no such container (false when none was made) |
@@ -182,7 +221,9 @@ given the database settings and only the runner the runtime's; a reader
 that is off, declines every run or fails; a directory named outside the
 scratch; a runner that fails or leaves its request directory; a signal
 while the reader reads and while a runner runs; and `--work` refused when
-it exists or its parent is shared. After each, `--work` is gone.
+it exists or its parent is shared. After each, `--work` is gone; and when
+it cannot be looked at (its parent's search permission taken away), the
+caller does not take it for gone: only "no such file" proves that.
 
 ## Tests
 
@@ -203,7 +244,15 @@ and a stream of one valid line and four bytes more; an inspection without its
 PID and user namespace fields, one whose environment is not exactly the
 image's (`PATH` changed, an entry changed, added or missing), one with a
 device request or a device rule, and one without a limit, with or without
-an oversized argument: none of these starts the program.
+an oversized argument: none of these starts the program. Then the cases
+that reached the program before the comparison was made whole: a second,
+conflicting `no-new-privileges` option, a command with a null after its
+argument, a device request given twice (a reader that keeps the last key
+sees none), and a field of any compared part that the runner does not know;
+and a CPU figure that once wrapped to 0.250, an oversized limit, and a
+value that could carry an option, each refused before the runtime is asked
+anything. A kill without the out-of-memory flag is read once more before it
+is reported.
 
 The checks of the line (the contract fixture's line, an all-`equal` line,
 `equal` beside a `measured` stage, another run's identity, a duplicate key at

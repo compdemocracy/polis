@@ -1,45 +1,39 @@
-//! The container the program runs in, and the checks that it is the one asked
+//! The container the program runs in, and the proof that it is the one asked
 //! for before the program starts.
 //!
 //! The runner creates the container with the runtime's command line
-//! (`create`), reads back what the runtime made of every setting
-//! (`container inspect`, and `image inspect` for the image's own
-//! environment) and starts it only when every setting is there as asked. A
-//! runtime that refuses a setting, warns that it dropped one, or accepted it
-//! and made something else is `isolation_unavailable`, with the setting's
-//! name, and the program never runs.
+//! (`create`) from a fixed argument vector ([`Plan::create_args`]): every option in
+//! it is the runner's own, and only values the runner has checked go into it
+//! (the image, the program's path, the request directory, the container's
+//! name and the limits, each by [`Plan::check`]). It then reads back what the
+//! runtime made (`container inspect`, and `image inspect` for the image's own
+//! configuration), parsed strictly (a key twice in any object, at any depth,
+//! refuses it), and compares it with the configuration it expects, built from
+//! the same values ([`unhonoured`]): the container's configuration, its host
+//! configuration, its mounts and its network settings, field by field, each
+//! exactly. A field the runner does not know is refused with its name
+//! (`unknown:<path>`), so a runtime that adds a setting, or reports one twice or
+//! in another form, never runs the program. A field that is known and not
+//! compared says why beside it, in [`expected`].
 //!
 //! The settings: no network (`--network=none`); a read-only root; the request
-//! directory mounted read-only at [`MOUNT_TARGET`] as the only mount; a user
-//! that is not root; every capability dropped; no privilege gain; no IPC
+//! directory mounted read-only at [`MOUNT_TARGET`] as the only mount; the user
+//! [`USER`], not root; every capability dropped; no privilege gain; no IPC
 //! namespace shared and no `/dev/shm`; a private cgroup namespace; a private
 //! PID namespace; limits on CPU, memory (with no swap beyond it) and process
-//! count; scratch either none or a size-capped `tmpfs` at
-//! [`SCRATCH_TARGET`]; no log kept by the runtime; no image pulled; no
-//! environment variable passed, no socket, no device and no secret mounted.
-//!
-//! Each is proven by the inspection, affirmatively: a field the runtime
-//! always reports must be there and say the setting; a field that is
-//! missing is no evidence and the setting is `isolation_unavailable`. Only
-//! `Tmpfs`, which the runtime leaves out when there is none, may be absent,
-//! and only when no scratch was asked for. What is proven is [`PROVEN`],
-//! the fixed set the runner's line names.
-//!
-//! Three of them are held exactly. The environment: the container's must be
-//! the image's own, entry for entry and in order, with nothing added or
-//! changed (`PATH` included), and the image's inspection must report one.
-//! The devices: no device mapped, no device request (a GPU among them) and
-//! no device permission rule. The limits: each of CPU, memory, memory with
-//! swap and process count must be reported as a whole number, above zero,
-//! equal to what the runner asked for; a limit the runner cannot express as
-//! the runtime's number is never compared with a missing one.
+//! count; scratch either none or a size-capped `tmpfs` at [`SCRATCH_TARGET`];
+//! no log kept by the runtime; no image pulled; no environment variable
+//! passed (the container's is the image's own, exactly), no socket, no
+//! device and no secret mounted. What is proven is [`PROVEN`], the fixed set
+//! the runner's line names.
 //!
 //! Not promised: a user namespace of its own. The runtime's command line
 //! offers none per container (only a daemon set to remap users gives one),
-//! so the container shares the host's user namespace, and its user (65534 by
-//! default) is that user on the host too, without capabilities.
+//! so the container shares the host's user namespace, and its user is that
+//! user on the host too, without capabilities.
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// Where the request directory is mounted, read-only, and the program's
@@ -47,6 +41,8 @@ use std::path::PathBuf;
 pub const MOUNT_TARGET: &str = "/request";
 /// Where the size-capped scratch is, when there is any.
 pub const SCRATCH_TARGET: &str = "/tmp";
+/// The container's user: not root, and not taken from any argument.
+pub const USER: &str = "65534:65534";
 
 /// The limits on the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,8 +75,55 @@ impl Default for Limits {
     }
 }
 
+/// Each limit's name (as `detail` and the misuse message give it), its
+/// least and its most. The most keeps every figure the runner writes inside
+/// the runtime's signed 64-bit range, in the runtime's own units.
+pub const LIMIT_RANGES: [(&str, u64, u64); 6] = [
+    // 0.01 to 1,024 processors, in thousandths.
+    ("cpus", 10, 1_024_000),
+    // The runtime's least, 6 MiB, to 1 TiB.
+    ("memory", 6 << 20, 1 << 40),
+    // The kernel's largest PID count.
+    ("pids-limit", 1, 1 << 22),
+    // None, or up to 1 TiB.
+    ("tmpfs", 0, 1 << 40),
+    // A tenth of a second to a day.
+    ("time-limit", 100, 86_400_000),
+    // Up to 1 GiB.
+    ("stderr-bytes", 0, 1 << 30),
+];
+
+impl Limits {
+    fn figures(&self) -> [u64; 6] {
+        [
+            self.cpus_milli,
+            self.memory_bytes,
+            self.pids,
+            self.scratch_bytes,
+            self.time_limit_ms,
+            self.stderr_bytes,
+        ]
+    }
+
+    /// The first limit outside its range, by name; none when all are in.
+    pub fn check(&self) -> Result<(), &'static str> {
+        for ((name, least, most), n) in LIMIT_RANGES.iter().zip(self.figures()) {
+            if n < *least || n > *most {
+                return Err(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// CPU in the runtime's own unit: billionths of a processor.
+    pub fn nano_cpus(&self) -> i64 {
+        // In range by [`Limits::check`]: at most 1,024 * 10^9.
+        i64::try_from(self.cpus_milli.saturating_mul(1_000_000)).unwrap_or(i64::MAX)
+    }
+}
+
 /// One run: the runtime, the image, the program in it, the directory, the
-/// container's name, the user and the limits.
+/// container's name and the limits.
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub runtime: PathBuf,
@@ -88,7 +131,6 @@ pub struct Plan {
     pub program: String,
     pub dir: PathBuf,
     pub name: String,
-    pub user: String,
     pub limits: Limits,
 }
 
@@ -116,7 +158,114 @@ pub const FLAGS: [(&str, &str); 17] = [
     ("entrypoint", "--entrypoint"),
 ];
 
+/// Bytes allowed in an image reference: letters, digits and `. _ - / : @`.
+fn image_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@')
+}
+
+/// Bytes allowed in a path the runner puts in its vector: letters, digits
+/// and `. _ - / +` (no comma, quote, equals sign, space, colon or control).
+fn path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'+')
+}
+
+/// An absolute path of [`path_byte`]s with no empty, `.` or `..` part.
+fn plain_absolute(text: &str) -> bool {
+    text.len() <= 4096
+        && text.starts_with('/')
+        && text.len() > 1
+        && text.bytes().all(path_byte)
+        && text[1..]
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// An image reference the vector can hold as its one positional value
+/// before the program's argument: 1 to 255 bytes of [`image_byte`], starting
+/// with a letter or digit (so never an option).
+pub fn image_fits(text: &str) -> bool {
+    (1..=255).contains(&text.len())
+        && text.as_bytes()[0].is_ascii_alphanumeric()
+        && text.bytes().all(image_byte)
+}
+
+/// The program's path inside the image: absolute and plain.
+pub fn program_fits(text: &str) -> bool {
+    plain_absolute(text)
+}
+
+/// The request directory as the mount names it: absolute and plain, so it
+/// can hold none of the mount's separators.
+pub fn source_fits(text: &str) -> bool {
+    plain_absolute(text)
+}
+
+/// A container name the runtime cannot read as an id (it holds a `-`) and
+/// that starts with a letter or digit: letters, digits, `-`, `_` and `.`,
+/// at most 63.
+pub fn name_fits(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 63
+        && text.contains('-')
+        && text.as_bytes()[0].is_ascii_alphanumeric()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A whole number written in decimal digits only (no sign, no space, no
+/// other base), at most 20 of them, within `least..=most`.
+pub fn whole(text: &str, least: u64, most: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>()
+        .ok()
+        .filter(|n| (least..=most).contains(n))
+}
+
+/// Processors as a decimal with at most three places (`1`, `0.5`, `2.125`), in
+/// thousandths, within [`LIMIT_RANGES`]; every step checked, so a figure that
+/// would overflow is refused, never wrapped.
+pub fn cpus_milli(text: &str) -> Option<u64> {
+    let (units, fraction) = match text.split_once('.') {
+        Some((u, f)) if !f.is_empty() && f.len() <= 3 => (u, f),
+        Some(_) => return None,
+        None => (text, ""),
+    };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if units.is_empty() || units.len() > 20 || !digits(units) || !digits(fraction) {
+        return None;
+    }
+    let padded = format!("{fraction:0<3}");
+    let (_, least, most) = LIMIT_RANGES[0];
+    units
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(padded.parse::<u64>().ok()?)
+        .filter(|m| (least..=most).contains(m))
+}
+
 impl Plan {
+    /// Every value the vector holds, checked: the first that does not fit,
+    /// by name. Nothing is created from a plan that does not pass.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if !image_fits(&self.image) {
+            return Err("image");
+        }
+        if !program_fits(&self.program) {
+            return Err("entrypoint");
+        }
+        if !self.dir.to_str().is_some_and(source_fits) {
+            return Err("mount");
+        }
+        if !name_fits(&self.name) {
+            return Err("name");
+        }
+        self.limits.check()
+    }
+
     /// The scratch's `tmpfs` options, or none.
     pub fn tmpfs_options(&self) -> Option<String> {
         (self.limits.scratch_bytes > 0)
@@ -131,14 +280,14 @@ impl Plan {
         )
     }
 
-    fn mount_text(&self) -> String {
-        format!(
-            "type=bind,source={},target={MOUNT_TARGET},readonly",
-            self.dir.display()
-        )
+    fn source(&self) -> &str {
+        self.dir.to_str().unwrap_or("")
     }
 
-    /// The runtime's `create` command, after the runtime's path.
+    /// The runtime's `create` command, after the runtime's path: a fixed
+    /// vector. Each option is written here and nowhere else; the values in
+    /// it are the runner's own figures and the values [`Plan::check`] passed. The
+    /// image is the one positional value before the program's argument.
     pub fn create_args(&self) -> Vec<String> {
         let mut args = vec![
             "create".to_owned(),
@@ -146,7 +295,7 @@ impl Plan {
             format!("--name={}", self.name),
             "--network=none".to_owned(),
             "--read-only".to_owned(),
-            format!("--user={}", self.user),
+            format!("--user={USER}"),
             "--cap-drop=ALL".to_owned(),
             "--security-opt=no-new-privileges".to_owned(),
             "--ipc=none".to_owned(),
@@ -160,7 +309,10 @@ impl Plan {
             args.push(format!("--tmpfs={SCRATCH_TARGET}:{options}"));
         }
         args.extend([
-            format!("--mount={}", self.mount_text()),
+            format!(
+                "--mount=type=bind,source={},target={MOUNT_TARGET},readonly",
+                self.source()
+            ),
             format!("--workdir={MOUNT_TARGET}"),
             "--log-driver=none".to_owned(),
             format!("--entrypoint={}", self.program),
@@ -212,47 +364,13 @@ pub fn warned_setting(message: &str) -> Option<&'static str> {
     })
 }
 
-fn text<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
-    path.iter().try_fold(v, |v, key| v.get(*key))?.as_str()
-}
-
-fn number(v: &Value, path: &[&str]) -> Option<i64> {
-    path.iter().try_fold(v, |v, key| v.get(*key))?.as_i64()
-}
-
-fn flag(v: &Value, path: &[&str]) -> Option<bool> {
-    path.iter().try_fold(v, |v, key| v.get(*key))?.as_bool()
-}
-
-fn strings<'a>(v: &'a Value, path: &[&str]) -> Vec<&'a str> {
-    path.iter()
-        .try_fold(v, |v, key| v.get(*key))
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
-}
-
-/// There, and null, an empty list or an empty object: the runtime reports
-/// the field and it holds nothing. Absent is no evidence.
-fn empty(v: &Value, path: &[&str]) -> bool {
-    match path.iter().try_fold(v, |v, key| v.get(*key)) {
-        Some(Value::Null) => true,
-        Some(Value::Array(a)) => a.is_empty(),
-        Some(Value::Object(o)) => o.is_empty(),
-        None | Some(_) => false,
-    }
-}
-
-/// Absent, or as [`empty`]: only for a field the runtime leaves out when
-/// it holds nothing.
-fn absent_or_empty(v: &Value, path: &[&str]) -> bool {
-    path.iter().try_fold(v, |v, key| v.get(*key)).is_none() || empty(v, path)
-}
-
 /// The isolation properties the inspection proves before the program
 /// starts, by the names `isolation_unavailable` gives them: the fixed set
 /// on the runner's line. A private user namespace is not one of them.
-pub const PROVEN: [&str; 21] = [
+/// `image`: the container is made from the image whose configuration was
+/// read. `configuration`: every field of the inspection is one the runner
+/// knows, compared exactly or not compared for the reason written beside it.
+pub const PROVEN: [&str; 23] = [
     "network",
     "read-only",
     "user",
@@ -274,6 +392,8 @@ pub const PROVEN: [&str; 21] = [
     "stdin",
     "environment",
     "ports",
+    "image",
+    "configuration",
 ];
 
 /// Whether a refused `create` is a name already taken: a container this run
@@ -309,559 +429,551 @@ pub fn no_such_container(message: &str) -> bool {
     m.contains("no such container") || m.contains("no such object")
 }
 
-/// The first setting the created container does not have as asked, or none.
-/// `container` is the runtime's inspection of it (one object);
-/// `image_env` the image's own environment, which is all the container may
-/// hold.
-pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Option<&'static str> {
-    let host = |key: &'static str| ["HostConfig", key];
-    // What the runner asked for, as the runtime reports it; none when it
-    // cannot be (above the runtime's range, or zero), and then no limit
-    // holds.
-    let asked = |n: Option<u64>| n.and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0);
-    let memory = asked(Some(plan.limits.memory_bytes));
-    let nano_cpus = asked(plan.limits.cpus_milli.checked_mul(1_000_000));
-    let pids = asked(Some(plan.limits.pids));
-    // Both there, and the same.
-    let limit = |key: &'static str, asked: Option<i64>| matches!((number(container, &host(key)), asked), (Some(seen), Some(asked)) if seen == asked);
-    let mounts = container.get("Mounts").and_then(Value::as_array);
-    let env = container
-        .get("Config")
-        .and_then(|c| c.get("Env"))
-        .and_then(Value::as_array);
-    let checks: [(&'static str, bool); 21] = [
-        (
-            "network",
-            text(container, &host("NetworkMode")) == Some("none"),
-        ),
-        (
-            "read-only",
-            flag(container, &host("ReadonlyRootfs")) == Some(true),
-        ),
-        (
-            "user",
-            text(container, &["Config", "User"]) == Some(plan.user.as_str()),
-        ),
-        (
-            "cap-drop",
-            strings(container, &host("CapDrop"))
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case("all"))
-                && empty(container, &host("CapAdd")),
-        ),
-        (
-            "privileged",
-            flag(container, &host("Privileged")) == Some(false),
-        ),
-        (
-            "no-new-privileges",
-            strings(container, &host("SecurityOpt"))
-                .iter()
-                .any(|o| *o == "no-new-privileges" || *o == "no-new-privileges:true"),
-        ),
-        ("ipc", text(container, &host("IpcMode")) == Some("none")),
-        (
-            "cgroupns",
-            text(container, &host("CgroupnsMode")) == Some("private"),
-        ),
-        // Reported as "" (the runtime's own PID namespace for the
-        // container) or "private"; "host" or "container:<id>" shares one.
-        (
-            "pid-namespace",
-            matches!(text(container, &host("PidMode")), Some("" | "private")),
-        ),
-        ("cpus", limit("NanoCpus", nano_cpus)),
-        ("memory", limit("Memory", memory)),
-        ("memory-swap", limit("MemorySwap", memory)),
-        ("pids-limit", limit("PidsLimit", pids)),
-        ("tmpfs", tmpfs_holds(plan, container)),
-        (
-            "mount",
-            mounts.is_some_and(|m| {
-                m.len() == 1
-                    && text(&m[0], &["Type"]) == Some("bind")
-                    && text(&m[0], &["Destination"]) == Some(MOUNT_TARGET)
-                    && plan
-                        .dir
-                        .to_str()
-                        .is_some_and(|dir| text(&m[0], &["Source"]) == Some(dir))
-                    && flag(&m[0], &["RW"]) == Some(false)
-            }) && empty(container, &host("Binds"))
-                && empty(container, &host("VolumesFrom")),
-        ),
-        (
-            "devices",
-            empty(container, &host("Devices"))
-                && empty(container, &host("DeviceRequests"))
-                && empty(container, &host("DeviceCgroupRules")),
-        ),
-        (
-            "log-driver",
-            text(container, &["HostConfig", "LogConfig", "Type"]) == Some("none"),
-        ),
-        (
-            "entrypoint",
-            strings(container, &["Config", "Entrypoint"]) == [plan.program.as_str()]
-                && strings(container, &["Config", "Cmd"]) == [MOUNT_TARGET]
-                && text(container, &["Config", "WorkingDir"]) == Some(MOUNT_TARGET),
-        ),
-        (
-            "stdin",
-            flag(container, &["Config", "OpenStdin"]) == Some(false)
-                && flag(container, &["Config", "Tty"]) == Some(false),
-        ),
-        (
-            "environment",
-            env.is_some_and(|e| {
-                e.len() == image_env.len()
-                    && e.iter()
-                        .zip(image_env)
-                        .all(|(e, i)| e.as_str() == Some(i.as_str()))
-            }),
-        ),
-        (
-            "ports",
-            empty(container, &host("PortBindings"))
-                && flag(container, &host("PublishAllPorts")) == Some(false),
-        ),
-    ];
-    checks.iter().find(|(_, ok)| !ok).map(|(name, _)| *name)
+/// What one field of the inspection must hold.
+#[derive(Debug, Clone)]
+pub enum Want {
+    /// Exactly this value: the same type, the same figure (an integer is
+    /// never equal to a fraction), every object with exactly these keys
+    /// (another key is refused by name), every list of this length.
+    Is(Value),
+    /// Null or an empty list: a list with nothing in it.
+    Nothing,
+    /// Null or an empty object: a map with nothing in it.
+    NoKeys,
+    /// The image's own value for the field. Absent, null, an empty list and
+    /// an empty object are all none, on either side; anything else must be
+    /// exactly the image's.
+    AsImage(Value),
+    /// A list of text holding at least these entries.
+    Holds(&'static [&'static str]),
+    /// Text, one of these.
+    OneOf(&'static [&'static str]),
+    /// An object with these fields and no other.
+    Fields(Vec<Field>),
+    /// Known and not compared, for the reason given.
+    Ignored(&'static str),
 }
 
-fn tmpfs_holds(plan: &Plan, container: &Value) -> bool {
-    match plan.tmpfs_options() {
-        None => absent_or_empty(container, &["HostConfig", "Tmpfs"]),
-        Some(options) => container
-            .get("HostConfig")
-            .and_then(|h| h.get("Tmpfs"))
-            .and_then(Value::as_object)
-            .is_some_and(|t| {
-                t.len() == 1
-                    && t.get(SCRATCH_TARGET).and_then(Value::as_str) == Some(options.as_str())
-            }),
+/// One field: its key, the property a difference in it is named by, whether
+/// it may be absent (then read as null), and what it must hold.
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub key: &'static str,
+    pub property: &'static str,
+    pub absent: bool,
+    pub want: Want,
+}
+
+fn f(key: &'static str, property: &'static str, want: Want) -> Field {
+    Field {
+        key,
+        property,
+        absent: false,
+        want,
     }
+}
+
+/// A field the runtime leaves out when it holds nothing.
+fn opt(key: &'static str, property: &'static str, want: Want) -> Field {
+    Field {
+        key,
+        property,
+        absent: true,
+        want,
+    }
+}
+
+fn is(v: Value) -> Want {
+    Want::Is(v)
+}
+
+/// The paths the runtime hides inside every container (it may hide more on
+/// a host with more devices: the thermal-throttle entries of each CPU, for
+/// one). Fewer would show the container more of the host's `/proc` and `/sys`.
+pub const MASKED: [&str; 12] = [
+    "/proc/acpi",
+    "/proc/asound",
+    "/proc/interrupts",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/sys/devices/virtual/powercap",
+    "/sys/firmware",
+];
+
+/// The paths the runtime makes read-only inside every container.
+pub const READ_ONLY_PATHS: [&str; 5] = [
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
+
+fn image_field(image: &Value, key: &str) -> Value {
+    image
+        .get("Config")
+        .and_then(|c| c.get(key))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// The whole inspection the runner expects of the container it created
+/// with `plan` from `image` (the image's inspection), whose id `create` printed.
+/// The image's id and environment must be reported, the environment as text
+/// only; otherwise `Err` names what is missing.
+pub fn expected(plan: &Plan, id: &str, image: &Value) -> Result<Vec<Field>, &'static str> {
+    let image_id = image
+        .get("Id")
+        .and_then(Value::as_str)
+        .filter(|i| !i.is_empty())
+        .ok_or("image")?;
+    let env = image_env(image).ok_or("environment")?;
+    let memory = i64::try_from(plan.limits.memory_bytes).map_err(|_| "memory")?;
+    let pids = i64::try_from(plan.limits.pids).map_err(|_| "pids-limit")?;
+    let source = plan.dir.to_str().ok_or("mount")?;
+    let tmpfs = match plan.tmpfs_options() {
+        None => opt("Tmpfs", "tmpfs", Want::Nothing),
+        Some(options) => f("Tmpfs", "tmpfs", is(json!({ SCRATCH_TARGET: options }))),
+    };
+    let none = || Want::Nothing;
+    let zero = || is(json!(0));
+    let empty = || is(json!(""));
+    let host = vec![
+        f("Binds", "mount", none()),
+        f("ContainerIDFile", "container-id-file", empty()),
+        f(
+            "LogConfig",
+            "log-driver",
+            is(json!({"Type": "none", "Config": {}})),
+        ),
+        f("NetworkMode", "network", is(json!("none"))),
+        f("PortBindings", "ports", Want::NoKeys),
+        f(
+            "RestartPolicy",
+            "restart",
+            is(json!({"Name": "no", "MaximumRetryCount": 0})),
+        ),
+        f("AutoRemove", "auto-remove", is(json!(false))),
+        f("VolumeDriver", "mount", empty()),
+        f("VolumesFrom", "mount", none()),
+        // No terminal: the runtime's size of one, unset.
+        f("ConsoleSize", "stdin", is(json!([0, 0]))),
+        f("CapAdd", "cap-drop", none()),
+        f("CapDrop", "cap-drop", is(json!(["ALL"]))),
+        f("CgroupnsMode", "cgroupns", is(json!("private"))),
+        f("Dns", "network", none()),
+        f("DnsOptions", "network", none()),
+        f("DnsSearch", "network", none()),
+        f("ExtraHosts", "network", none()),
+        f("GroupAdd", "user", none()),
+        f("IpcMode", "ipc", is(json!("none"))),
+        f("Cgroup", "cgroupns", empty()),
+        f("Links", "network", none()),
+        f("OomScoreAdj", "memory", zero()),
+        // The runtime's own PID namespace for the container.
+        f("PidMode", "pid-namespace", empty()),
+        f("Privileged", "privileged", is(json!(false))),
+        f("PublishAllPorts", "ports", is(json!(false))),
+        f("ReadonlyRootfs", "read-only", is(json!(true))),
+        // Exactly the one option asked for: another, a conflicting one
+        // (`no-new-privileges=false` after it ends with privilege gain allowed)
+        // or the same twice is refused.
+        f(
+            "SecurityOpt",
+            "no-new-privileges",
+            is(json!(["no-new-privileges"])),
+        ),
+        tmpfs,
+        f("UTSMode", "uts", empty()),
+        // Not promised (see the module's head), and not asked for: the
+        // runtime's default.
+        f("UsernsMode", "userns", empty()),
+        f(
+            "ShmSize",
+            "ipc",
+            Want::Ignored(
+                "the size of /dev/shm, which IpcMode none (compared above) does not mount: it limits nothing",
+            ),
+        ),
+        f("Runtime", "runtime", is(json!("runc"))),
+        f("Isolation", "isolation", empty()),
+        f("CpuShares", "cpus", zero()),
+        f("Memory", "memory", is(json!(memory))),
+        // In the runtime's own integer unit, billionths of a processor.
+        f("NanoCpus", "cpus", is(json!(plan.limits.nano_cpus()))),
+        f("CgroupParent", "cgroupns", empty()),
+        f("BlkioWeight", "blkio", zero()),
+        f("BlkioWeightDevice", "blkio", none()),
+        f("BlkioDeviceReadBps", "blkio", none()),
+        f("BlkioDeviceWriteBps", "blkio", none()),
+        f("BlkioDeviceReadIOps", "blkio", none()),
+        f("BlkioDeviceWriteIOps", "blkio", none()),
+        f("CpuPeriod", "cpus", zero()),
+        f("CpuQuota", "cpus", zero()),
+        f("CpuRealtimePeriod", "cpus", zero()),
+        f("CpuRealtimeRuntime", "cpus", zero()),
+        f("CpusetCpus", "cpus", empty()),
+        f("CpusetMems", "memory", empty()),
+        f("Devices", "devices", none()),
+        // Absent and an empty list both mean none.
+        opt("DeviceCgroupRules", "devices", none()),
+        opt("DeviceRequests", "devices", none()),
+        f("MemoryReservation", "memory", zero()),
+        f("MemorySwap", "memory-swap", is(json!(memory))),
+        f("MemorySwappiness", "memory", is(Value::Null)),
+        f("OomKillDisable", "memory", is(json!(false))),
+        f("PidsLimit", "pids-limit", is(json!(pids))),
+        f("Ulimits", "ulimits", none()),
+        f("CpuCount", "cpus", zero()),
+        f("CpuPercent", "cpus", zero()),
+        f("IOMaximumIOps", "blkio", zero()),
+        f("IOMaximumBandwidth", "blkio", zero()),
+        f(
+            "Mounts",
+            "mount",
+            is(
+                json!([{"Type": "bind", "Source": source, "Target": MOUNT_TARGET, "ReadOnly": true}]),
+            ),
+        ),
+        f("MaskedPaths", "masked-paths", Want::Holds(&MASKED)),
+        f(
+            "ReadonlyPaths",
+            "readonly-paths",
+            Want::Holds(&READ_ONLY_PATHS),
+        ),
+    ];
+    let config = vec![
+        // The runtime names the container's host after the id.
+        f(
+            "Hostname",
+            "hostname",
+            is(json!(id.get(..12).unwrap_or(id))),
+        ),
+        f("Domainname", "hostname", empty()),
+        f("User", "user", is(json!(USER))),
+        f("AttachStdin", "stdin", is(json!(false))),
+        // Standard output and error are attached (that is how they are
+        // read); standard input is not.
+        f("AttachStdout", "attach", is(json!(true))),
+        f("AttachStderr", "attach", is(json!(true))),
+        opt(
+            "ExposedPorts",
+            "ports",
+            Want::AsImage(image_field(image, "ExposedPorts")),
+        ),
+        f("Tty", "stdin", is(json!(false))),
+        f("OpenStdin", "stdin", is(json!(false))),
+        f("StdinOnce", "stdin", is(json!(false))),
+        f("Env", "environment", is(Value::from(env))),
+        f("Cmd", "entrypoint", is(json!([MOUNT_TARGET]))),
+        f("Image", "image", is(json!(plan.image))),
+        opt(
+            "Volumes",
+            "mount",
+            Want::AsImage(image_field(image, "Volumes")),
+        ),
+        f("WorkingDir", "entrypoint", is(json!(MOUNT_TARGET))),
+        f("Entrypoint", "entrypoint", is(json!([plan.program]))),
+        opt(
+            "Labels",
+            "labels",
+            Want::AsImage(image_field(image, "Labels")),
+        ),
+        opt(
+            "StopSignal",
+            "stop-signal",
+            Want::AsImage(image_field(image, "StopSignal")),
+        ),
+        opt(
+            "Healthcheck",
+            "healthcheck",
+            Want::AsImage(image_field(image, "Healthcheck")),
+        ),
+        opt(
+            "OnBuild",
+            "configuration",
+            Want::AsImage(image_field(image, "OnBuild")),
+        ),
+        opt(
+            "Shell",
+            "configuration",
+            Want::AsImage(image_field(image, "Shell")),
+        ),
+    ];
+    let network = vec![
+        f("SandboxID", "network", empty()),
+        f("SandboxKey", "network", empty()),
+        f("Ports", "ports", Want::NoKeys),
+        f(
+            "Networks",
+            "network",
+            Want::Fields(vec![f(
+                "none",
+                "network",
+                is(json!({
+                    "IPAMConfig": null, "Links": null, "Aliases": null, "DriverOpts": null,
+                    "GwPriority": 0, "NetworkID": "", "EndpointID": "", "Gateway": "",
+                    "IPAddress": "", "MacAddress": "", "IPPrefixLen": 0, "IPv6Gateway": "",
+                    "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "DNSNames": null
+                })),
+            )]),
+        ),
+    ];
+    Ok(vec![
+        f("Id", "inspect", is(json!(id))),
+        f(
+            "Created",
+            "configuration",
+            Want::Ignored("when the runtime made the container: a time, not a setting"),
+        ),
+        f("Path", "entrypoint", is(json!(plan.program))),
+        f("Args", "entrypoint", is(json!([MOUNT_TARGET]))),
+        f(
+            "State",
+            "configuration",
+            Want::Ignored("the container's run, not a setting: read after the program ends"),
+        ),
+        f("Image", "image", is(json!(image_id))),
+        f(
+            "ResolvConfPath",
+            "configuration",
+            Want::Ignored(
+                "the runtime's own file for the container's /etc/resolv.conf: a path under the runtime's directory, not a host file",
+            ),
+        ),
+        f(
+            "HostnamePath",
+            "configuration",
+            Want::Ignored(
+                "the runtime's own file for the container's /etc/hostname: a path under the runtime's directory, not a host file",
+            ),
+        ),
+        f(
+            "HostsPath",
+            "configuration",
+            Want::Ignored(
+                "the runtime's own file for the container's /etc/hosts: a path under the runtime's directory, not a host file",
+            ),
+        ),
+        f("LogPath", "log-driver", empty()),
+        f("Name", "inspect", is(json!(format!("/{}", plan.name)))),
+        f("RestartCount", "restart", zero()),
+        f(
+            "Driver",
+            "configuration",
+            Want::Ignored(
+                "the storage driver that holds the root's layers; the root is read-only (compared)",
+            ),
+        ),
+        f("Platform", "configuration", is(json!("linux"))),
+        f("MountLabel", "selinux", empty()),
+        f("ProcessLabel", "selinux", empty()),
+        // The runtime's default profile where the host has the security
+        // module, none where it has not; never another.
+        f(
+            "AppArmorProfile",
+            "apparmor",
+            Want::OneOf(&["", "docker-default"]),
+        ),
+        f("ExecIDs", "exec", none()),
+        f("HostConfig", "configuration", Want::Fields(host)),
+        opt(
+            "Storage",
+            "configuration",
+            Want::Ignored(
+                "where the runtime keeps the root's layers; the root is read-only (compared)",
+            ),
+        ),
+        opt(
+            "GraphDriver",
+            "configuration",
+            Want::Ignored(
+                "where the runtime keeps the root's layers; the root is read-only (compared)",
+            ),
+        ),
+        f(
+            "Mounts",
+            "mount",
+            is(
+                json!([{"Type": "bind", "Source": source, "Destination": MOUNT_TARGET,
+                       "Mode": "", "RW": false, "Propagation": "rprivate"}]),
+            ),
+        ),
+        f("Config", "configuration", Want::Fields(config)),
+        f("NetworkSettings", "network", Want::Fields(network)),
+        opt(
+            "ImageManifestDescriptor",
+            "configuration",
+            Want::Ignored("the image's manifest; the image itself is compared by its id"),
+        ),
+    ])
+}
+
+/// The image's own environment, all text; none when it reports none.
+pub fn image_env(image: &Value) -> Option<Vec<String>> {
+    image
+        .get("Config")
+        .and_then(|c| c.get("Env"))
+        .and_then(Value::as_array)?
+        .iter()
+        .map(|e| e.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A key the runtime reported, as a refusal can name it: the key when it is
+/// short and plain, else a fixed word (the runtime's text is never copied
+/// whole).
+fn key_name(key: &str) -> &str {
+    if !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+    {
+        key
+    } else {
+        "unprintable"
+    }
+}
+
+fn unknown(path: &str, key: &str) -> Cow<'static, str> {
+    let name = key_name(key);
+    Cow::Owned(if path.is_empty() {
+        format!("unknown:{name}")
+    } else {
+        format!("unknown:{path}.{name}")
+    })
+}
+
+fn join(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key_name(key).to_owned()
+    } else {
+        format!("{path}.{}", key_name(key))
+    }
+}
+
+/// Null, an empty list or an empty object: none, for a field the container
+/// takes from its image.
+fn nothing(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+/// `seen` is exactly `want`; objects key by key (a key not in `want` named),
+/// lists element by element.
+fn exactly(
+    path: &str,
+    property: &'static str,
+    want: &Value,
+    seen: &Value,
+) -> Result<(), Cow<'static, str>> {
+    match (want, seen) {
+        (Value::Object(w), Value::Object(s)) => {
+            for (key, w) in w {
+                let s = s.get(key).ok_or(Cow::Borrowed(property))?;
+                exactly(&join(path, key), property, w, s)?;
+            }
+            match s.keys().find(|k| !w.contains_key(*k)) {
+                Some(key) => Err(unknown(path, key)),
+                None => Ok(()),
+            }
+        }
+        (Value::Array(w), Value::Array(s)) if w.len() == s.len() => w
+            .iter()
+            .zip(s)
+            .try_for_each(|(w, s)| exactly(path, property, w, s)),
+        _ if want == seen => Ok(()),
+        _ => Err(Cow::Borrowed(property)),
+    }
+}
+
+fn holds(path: &str, field: &Field, seen: &Value) -> Result<(), Cow<'static, str>> {
+    let refused = || Cow::Borrowed(field.property);
+    match &field.want {
+        Want::Is(want) => exactly(path, field.property, want, seen),
+        Want::Nothing => matches!(seen, Value::Null)
+            .then_some(())
+            .or_else(|| seen.as_array().filter(|a| a.is_empty()).map(|_| ()))
+            .ok_or_else(refused),
+        Want::NoKeys => matches!(seen, Value::Null)
+            .then_some(())
+            .or_else(|| seen.as_object().filter(|o| o.is_empty()).map(|_| ()))
+            .ok_or_else(refused),
+        Want::AsImage(want) => (nothing(want) && nothing(seen) || want == seen)
+            .then_some(())
+            .ok_or_else(refused),
+        Want::Holds(entries) => {
+            let list: Option<Vec<&str>> = seen
+                .as_array()
+                .and_then(|a| a.iter().map(Value::as_str).collect());
+            list.filter(|l| entries.iter().all(|e| l.contains(e)))
+                .map(|_| ())
+                .ok_or_else(refused)
+        }
+        Want::OneOf(texts) => seen
+            .as_str()
+            .filter(|s| texts.contains(s))
+            .map(|_| ())
+            .ok_or_else(refused),
+        Want::Fields(fields) => compare(path, field.property, fields, seen),
+        Want::Ignored(_) => Ok(()),
+    }
+}
+
+/// `seen` is an object holding every field of `fields` as it says (an absent
+/// one only where it may be) and no other key.
+fn compare(
+    path: &str,
+    property: &'static str,
+    fields: &[Field],
+    seen: &Value,
+) -> Result<(), Cow<'static, str>> {
+    let object = seen.as_object().ok_or(Cow::Borrowed(property))?;
+    for field in fields {
+        let here = join(path, field.key);
+        match object.get(field.key) {
+            Some(v) => holds(&here, field, v)?,
+            None if field.absent => holds(&here, field, &Value::Null)?,
+            None => return Err(Cow::Borrowed(field.property)),
+        }
+    }
+    match object
+        .keys()
+        .find(|k| !fields.iter().any(|f| f.key == k.as_str()))
+    {
+        Some(key) => Err(unknown(path, key)),
+        None => Ok(()),
+    }
+}
+
+/// The first difference between the runtime's inspection of the container
+/// this run created (`container`, one object, parsed strictly) and the one
+/// expected ([`expected`]), or none: the property it is named by, or
+/// `unknown:<path>` for a field the runner does not know. `image` is the image's
+/// inspection.
+pub fn unhonoured(plan: &Plan, container: &Value, image: &Value) -> Option<Cow<'static, str>> {
+    if plan.check().is_err() {
+        return Some(Cow::Borrowed("arguments"));
+    }
+    let Some(id) = container.get("Id").and_then(Value::as_str) else {
+        return Some(Cow::Borrowed("inspect"));
+    };
+    let fields = match expected(plan, id, image) {
+        Ok(fields) => fields,
+        Err(property) => return Some(Cow::Borrowed(property)),
+    };
+    compare("", "configuration", &fields, container).err()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn plan() -> Plan {
-        Plan {
-            runtime: PathBuf::from("/usr/bin/docker"),
-            image: "local/compare:test".to_owned(),
-            program: "/opt/compare/polis-topic-compare".to_owned(),
-            dir: PathBuf::from("/work/request"),
-            name: "probe-test-1".to_owned(),
-            user: "65534:65534".to_owned(),
-            limits: Limits {
-                scratch_bytes: 1 << 20,
-                ..Limits::default()
-            },
-        }
-    }
-
-    /// What a runtime that honours every setting reports for `plan()`.
-    fn honoured() -> Value {
-        json!({
-            "Config": {
-                "User": "65534:65534",
-                "Env": ["PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"],
-                "Entrypoint": ["/opt/compare/polis-topic-compare"],
-                "Cmd": ["/request"],
-                "WorkingDir": "/request",
-                "OpenStdin": false,
-                "Tty": false
-            },
-            "HostConfig": {
-                "NetworkMode": "none",
-                "ReadonlyRootfs": true,
-                "CapDrop": ["ALL"],
-                "CapAdd": null,
-                "Privileged": false,
-                "SecurityOpt": ["no-new-privileges"],
-                "IpcMode": "none",
-                "CgroupnsMode": "private",
-                "PidMode": "",
-                "UsernsMode": "",
-                "NanoCpus": 1_000_000_000i64,
-                "Memory": 1_610_612_736i64,
-                "MemorySwap": 1_610_612_736i64,
-                "PidsLimit": 16,
-                "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=1048576"},
-                "Binds": null,
-                "VolumesFrom": null,
-                "Devices": [],
-                "DeviceRequests": null,
-                "DeviceCgroupRules": null,
-                "LogConfig": {"Type": "none", "Config": {}},
-                "PortBindings": {},
-                "PublishAllPorts": false
-            },
-            "Mounts": [{"Type": "bind", "Source": "/work/request", "Destination": "/request", "Mode": "", "RW": false}]
-        })
-    }
-
-    fn image_env() -> Vec<String> {
-        vec![
-            "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
-            "LANG=C.UTF-8".to_owned(),
-        ]
-    }
-
-    #[test]
-    fn the_create_command_asks_for_every_setting() {
-        let args = plan().create_args();
-        for wanted in [
-            "create",
-            "--pull=never",
-            "--name=probe-test-1",
-            "--network=none",
-            "--read-only",
-            "--user=65534:65534",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--ipc=none",
-            "--cgroupns=private",
-            "--cpus=1.000",
-            "--memory=1610612736",
-            "--memory-swap=1610612736",
-            "--pids-limit=16",
-            "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=1048576",
-            "--mount=type=bind,source=/work/request,target=/request,readonly",
-            "--workdir=/request",
-            "--log-driver=none",
-            "--entrypoint=/opt/compare/polis-topic-compare",
-        ] {
-            assert!(args.iter().any(|a| a == wanted), "{wanted}");
-        }
-        // The image and the program's one argument come last.
-        assert_eq!(args[args.len() - 2..], ["local/compare:test", "/request"]);
-        // No environment, no other mount, no port, no device, no privilege.
-        for absent in [
-            "-e",
-            "--env",
-            "--env-file",
-            "-v",
-            "--volume",
-            "-p",
-            "--publish",
-            "--device",
-            "--privileged",
-            "--cap-add",
-        ] {
-            assert!(
-                !args
-                    .iter()
-                    .any(|a| a == absent || a.starts_with(&format!("{absent}="))),
-                "{absent}"
-            );
-        }
-        let none = Plan {
-            limits: Limits::default(),
-            ..plan()
-        };
-        assert!(!none.create_args().iter().any(|a| a.starts_with("--tmpfs")));
-    }
-
-    #[test]
-    fn a_container_with_every_setting_is_honoured() {
-        assert_eq!(unhonoured(&plan(), &honoured(), &image_env()), None);
-    }
-
-    /// A setting's name and an edit of the inspection that undoes it.
-    type Undone = (&'static str, fn(&mut Value));
-
-    #[test]
-    fn each_setting_the_runtime_did_not_make_is_named() {
-        let cases: [Undone; 16] = [
-            ("network", |v| {
-                v["HostConfig"]["NetworkMode"] = json!("bridge")
-            }),
-            ("read-only", |v| {
-                v["HostConfig"]["ReadonlyRootfs"] = json!(false)
-            }),
-            ("user", |v| v["Config"]["User"] = json!("")),
-            ("cap-drop", |v| {
-                v["HostConfig"]["CapAdd"] = json!(["NET_RAW"])
-            }),
-            ("privileged", |v| {
-                v["HostConfig"]["Privileged"] = json!(true)
-            }),
-            ("no-new-privileges", |v| {
-                v["HostConfig"]["SecurityOpt"] = json!(null)
-            }),
-            ("ipc", |v| v["HostConfig"]["IpcMode"] = json!("private")),
-            ("cpus", |v| v["HostConfig"]["NanoCpus"] = json!(0)),
-            ("memory", |v| v["HostConfig"]["Memory"] = json!(0)),
-            ("memory-swap", |v| v["HostConfig"]["MemorySwap"] = json!(-1)),
-            ("pids-limit", |v| v["HostConfig"]["PidsLimit"] = json!(null)),
-            ("tmpfs", |v| {
-                v["HostConfig"]["Tmpfs"] = json!({"/tmp": "rw"})
-            }),
-            ("mount", |v| v["Mounts"][0]["RW"] = json!(true)),
-            ("mount", |v| {
-                v["Mounts"] = json!([
-                    {"Type": "bind", "Source": "/work/request", "Destination": "/request", "RW": false},
-                    {"Type": "volume", "Source": "", "Destination": "/data", "RW": true}
-                ])
-            }),
-            ("log-driver", |v| {
-                v["HostConfig"]["LogConfig"]["Type"] = json!("json-file")
-            }),
-            ("environment", |v| {
-                v["Config"]["Env"] = json!(["LANG=C.UTF-8", "LEAKED=x"])
-            }),
-        ];
-        for (name, edit) in cases {
-            let mut v = honoured();
-            edit(&mut v);
-            assert_eq!(unhonoured(&plan(), &v, &image_env()), Some(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn a_setting_whose_evidence_is_missing_is_named_and_never_assumed() {
-        // Each field the runtime always reports, taken out of the
-        // inspection: the setting it proves is not proven.
-        let cases: [(&str, &[&str]); 22] = [
-            ("network", &["HostConfig", "NetworkMode"]),
-            ("read-only", &["HostConfig", "ReadonlyRootfs"]),
-            ("user", &["Config", "User"]),
-            ("cap-drop", &["HostConfig", "CapAdd"]),
-            ("privileged", &["HostConfig", "Privileged"]),
-            ("no-new-privileges", &["HostConfig", "SecurityOpt"]),
-            ("ipc", &["HostConfig", "IpcMode"]),
-            ("cgroupns", &["HostConfig", "CgroupnsMode"]),
-            ("pid-namespace", &["HostConfig", "PidMode"]),
-            ("cpus", &["HostConfig", "NanoCpus"]),
-            ("memory", &["HostConfig", "Memory"]),
-            ("memory-swap", &["HostConfig", "MemorySwap"]),
-            ("pids-limit", &["HostConfig", "PidsLimit"]),
-            ("mount", &["HostConfig", "Binds"]),
-            ("mount", &["HostConfig", "VolumesFrom"]),
-            ("devices", &["HostConfig", "Devices"]),
-            ("devices", &["HostConfig", "DeviceRequests"]),
-            ("devices", &["HostConfig", "DeviceCgroupRules"]),
-            ("log-driver", &["HostConfig", "LogConfig"]),
-            ("stdin", &["Config", "OpenStdin"]),
-            ("environment", &["Config", "Env"]),
-            ("ports", &["HostConfig", "PublishAllPorts"]),
-        ];
-        for (name, path) in cases {
-            let mut v = honoured();
-            let (last, parents) = match path.split_last() {
-                Some(split) => split,
-                None => panic!("empty path"),
-            };
-            let mut at = &mut v;
-            for key in parents {
-                at = &mut at[*key];
-            }
-            if let Some(object) = at.as_object_mut() {
-                object.remove(*last);
-            }
-            assert_eq!(
-                unhonoured(&plan(), &v, &image_env()),
-                Some(name),
-                "{path:?}"
-            );
-        }
-        // A PID namespace shared with the host is named too.
-        let mut v = honoured();
-        v["HostConfig"]["PidMode"] = json!("host");
-        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("pid-namespace"));
-        // The user namespace is not promised: whatever the inspection says
-        // of it, nothing is refused for it, and it is not in the fixed set.
-        let mut v = honoured();
-        v["HostConfig"]["UsernsMode"] = json!("host");
-        assert_eq!(unhonoured(&plan(), &v, &image_env()), None);
-        assert!(!PROVEN.iter().any(|p| p.contains("user") && *p != "user"));
-        // Tmpfs may be absent when no scratch was asked for, and only then.
-        let none = Plan {
-            limits: Limits::default(),
-            ..plan()
-        };
-        let mut v = honoured();
-        if let Some(h) = v["HostConfig"].as_object_mut() {
-            h.remove("Tmpfs");
-        }
-        assert_eq!(unhonoured(&none, &v, &image_env()), None);
-        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("tmpfs"));
-    }
-
-    #[test]
-    fn the_environment_must_be_the_image_s_own_exactly() {
-        let refused = |edit: fn(&mut Value)| {
-            let mut v = honoured();
-            edit(&mut v);
-            unhonoured(&plan(), &v, &image_env())
-        };
-        // PATH changed, an entry changed, one added, one taken away, the
-        // order changed, an entry that is not text: each is named.
-        for edit in [
-            (|v: &mut Value| v["Config"]["Env"][0] = json!("PATH=/unexpected:/usr/bin:/bin"))
-                as fn(&mut Value),
-            |v| v["Config"]["Env"][1] = json!("LANG=unexpected"),
-            |v| {
-                v["Config"]["Env"] = json!([
-                    "PATH=/usr/local/bin:/usr/bin:/bin",
-                    "LANG=C.UTF-8",
-                    "LANG=C.UTF-8"
-                ])
-            },
-            |v| v["Config"]["Env"] = json!(["LANG=C.UTF-8"]),
-            |v| v["Config"]["Env"] = json!(["LANG=C.UTF-8", "PATH=/usr/local/bin:/usr/bin:/bin"]),
-            |v| v["Config"]["Env"][1] = json!(7),
-        ] {
-            assert_eq!(refused(edit), Some("environment"));
-        }
-        // An image with no environment of its own leaves the container none.
-        let mut v = honoured();
-        v["Config"]["Env"] = json!([]);
-        assert_eq!(unhonoured(&plan(), &v, &[]), None);
-        assert_eq!(unhonoured(&plan(), &honoured(), &[]), Some("environment"));
-    }
-
-    #[test]
-    fn a_device_request_or_a_device_rule_is_named() {
-        let mut v = honoured();
-        v["HostConfig"]["DeviceRequests"] =
-            json!([{"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}]);
-        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("devices"));
-        let mut v = honoured();
-        v["HostConfig"]["DeviceCgroupRules"] = json!(["c 1:3 r"]);
-        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("devices"));
-        let mut v = honoured();
-        v["HostConfig"]["Devices"] = json!([{"PathOnHost": "/dev/null"}]);
-        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("devices"));
-        // Reported as an empty list: none.
-        let mut v = honoured();
-        v["HostConfig"]["DeviceRequests"] = json!([]);
-        v["HostConfig"]["DeviceCgroupRules"] = json!([]);
-        assert_eq!(unhonoured(&plan(), &v, &image_env()), None);
-    }
-
-    #[test]
-    fn a_limit_is_held_only_when_both_are_there_and_equal() {
-        let oversized = 1u64 << 63;
-        for (name, key, limits) in [
-            (
-                "pids-limit",
-                "PidsLimit",
-                Limits {
-                    pids: oversized,
-                    ..plan().limits
-                },
-            ),
-            (
-                "memory",
-                "Memory",
-                Limits {
-                    memory_bytes: oversized,
-                    ..plan().limits
-                },
-            ),
-            (
-                "cpus",
-                "NanoCpus",
-                Limits {
-                    cpus_milli: 10_000_000_000_000,
-                    ..plan().limits
-                },
-            ),
-        ] {
-            let too_big = Plan { limits, ..plan() };
-            // The field missing and the runner's own figure not expressible:
-            // never taken as the same.
-            let mut v = honoured();
-            if let Some(h) = v["HostConfig"].as_object_mut() {
-                h.remove(key);
-                if key == "Memory" {
-                    h.remove("MemorySwap");
-                }
-            }
-            assert_eq!(unhonoured(&too_big, &v, &image_env()), Some(name), "{key}");
-            // Nor with the field there.
-            assert_eq!(
-                unhonoured(&too_big, &honoured(), &image_env()),
-                Some(name),
-                "{key}"
-            );
-            // A figure that is not a whole number, or not the one asked for.
-            for seen in [json!(null), json!("16"), json!(1.5), json!(-1), json!(17)] {
-                let mut v = honoured();
-                v["HostConfig"][key] = seen.clone();
-                if key == "Memory" {
-                    v["HostConfig"]["MemorySwap"] = seen.clone();
-                }
-                assert_eq!(
-                    unhonoured(&plan(), &v, &image_env()),
-                    Some(name),
-                    "{key} {seen}"
-                );
-            }
-        }
-        // Memory with swap must be the memory asked for, there and numeric.
-        let mut v = honoured();
-        v["HostConfig"]["MemorySwap"] = json!(1_610_612_737i64);
-        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("memory-swap"));
-    }
-
-    #[test]
-    fn only_the_created_container_s_own_id_is_acted_on() {
-        let id = "a".repeat(64);
-        assert_eq!(created_id(format!("{id}\n").as_bytes()), Some(id.clone()));
-        assert_eq!(created_id(b"probe-test-1\n"), None);
-        assert_eq!(created_id(format!("WARNING: x\n{id}\n").as_bytes()), None);
-        assert_eq!(created_id(b""), None);
-        let made = json!({"Id": id, "Name": "/probe-test-1"});
-        assert!(is_the_created(&made, &id, "probe-test-1"));
-        assert!(!is_the_created(&made, &"b".repeat(64), "probe-test-1"));
-        assert!(!is_the_created(&json!({"Id": id}), &id, "probe-test-1"));
-        assert!(name_in_use(
-            "Error response from daemon: Conflict. The container name \"/probe-test-1\" is already in use by container \"abc\"."
-        ));
-        assert!(!name_in_use("unknown flag: --pids-limit"));
-        assert!(no_such_container("Error: No such container: abc"));
-        assert!(!no_such_container("Cannot connect to the Docker daemon"));
-    }
-
-    #[test]
-    fn a_refusal_or_a_warning_names_its_setting() {
-        assert_eq!(
-            refused_setting("unknown flag: --pids-limit"),
-            Some("pids-limit")
-        );
-        assert_eq!(
-            refused_setting("invalid argument \"x\" for \"--memory-swap\" flag"),
-            Some("memory-swap")
-        );
-        assert_eq!(
-            refused_setting("invalid value for --memory"),
-            Some("memory")
-        );
-        assert_eq!(refused_setting("Cannot connect to the daemon"), None);
-        assert!(image_missing(
-            "Error response from daemon: No such image: local/x:y"
-        ));
-        assert_eq!(
-            warned_setting(
-                "WARNING: Your kernel does not support pids limit capabilities or the cgroup is not mounted. PIDs limit discarded."
-            ),
-            Some("pids-limit")
-        );
-        assert_eq!(
-            warned_setting(
-                "WARNING: Your kernel does not support swap limit capabilities or the cgroup is not mounted. Memory limited without swap."
-            ),
-            Some("memory-swap")
-        );
-        assert_eq!(
-            warned_setting("WARNING: something new"),
-            Some("runtime_warning")
-        );
-        assert_eq!(warned_setting("0123abcd\n"), None);
-    }
-}
+mod tests;

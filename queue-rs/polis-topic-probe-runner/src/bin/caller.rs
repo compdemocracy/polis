@@ -171,10 +171,15 @@ struct Work {
 }
 
 impl Work {
-    /// Removes it whole; true when it is gone.
+    /// Removes it whole; true when it is gone: only the system's own "no
+    /// such file" proves that (a failure to look, such as a parent that
+    /// can no longer be searched, is not absence).
     fn clear(&mut self) -> bool {
         let _ = fs::remove_dir_all(&self.path);
-        self.cleared = fs::symlink_metadata(&self.path).is_err();
+        self.cleared = matches!(
+            fs::symlink_metadata(&self.path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
         self.cleared
     }
 }

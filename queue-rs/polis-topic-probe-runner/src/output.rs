@@ -5,6 +5,7 @@
 
 use crate::line::Identity;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 
 /// The schema of the runner's line.
 pub const SCHEMA: &str = "polis-topic-probe-runner.line/2";
@@ -51,8 +52,10 @@ pub struct Report {
     pub verdict: String,
     /// One of [`REASONS`] when the line is not relayed.
     pub reason: Option<&'static str>,
-    /// A fixed word: the setting, the stream or the check.
-    pub detail: Option<&'static str>,
+    /// A fixed word: the setting, the stream or the check; for a field of
+    /// the runtime's inspection the runner does not know, `unknown:` and
+    /// the field's path.
+    pub detail: Option<Cow<'static, str>>,
     pub exit_code: Option<i64>,
     pub oom_killed: Option<bool>,
     /// What the program wrote, in bytes (counted past the bound, never kept).
@@ -86,7 +89,7 @@ impl Report {
             container: container.to_owned(),
             verdict: "not_compared".to_owned(),
             reason: Some(reason),
-            detail,
+            detail: detail.map(Cow::Borrowed),
             exit_code: None,
             oom_killed: None,
             stdout_bytes: 0,

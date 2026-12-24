@@ -10,73 +10,27 @@
 //! removed after the run whatever happened, and the scratch with it once it
 //! holds nothing else ([`scratch::clear_request`]).
 
-use polis_topic_probe_runner::isolation::{Limits, Plan};
+use polis_topic_probe_runner::isolation::{self, Limits, Plan};
 use polis_topic_probe_runner::{interrupt, request, run, scratch};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: polis-topic-probe-runner --runtime <path> --image <image> --program <path in the image> --request-dir <dir> [--container-name <name>] [--user <uid:gid>] [--cpus <n>] [--memory-bytes <n>] [--pids <n>] [--scratch-bytes <n>] [--time-limit-ms <n>] [--stderr-bytes <n>]";
+const USAGE: &str = "usage: polis-topic-probe-runner --runtime <path> --image <image> --program <path in the image> --request-dir <dir> [--container-name <name>] [--cpus <n>] [--memory-bytes <n>] [--pids <n>] [--scratch-bytes <n>] [--time-limit-ms <n>] [--stderr-bytes <n>]";
 
 fn misuse(what: &str) -> ! {
     eprintln!("polis-topic-probe-runner: {what}\n{USAGE}");
     std::process::exit(2)
 }
 
-fn whole(name: &str, text: &str, least: u64) -> u64 {
-    match text.parse::<u64>() {
-        Ok(n) if n >= least => n,
-        _ => misuse(&format!("{name} takes a whole number of at least {least}")),
+/// A limit: decimal digits only, within its range ([`isolation::LIMIT_RANGES`]).
+fn limit(flag: &str, text: &str, at: usize) -> u64 {
+    let (_, least, most) = isolation::LIMIT_RANGES[at];
+    match isolation::whole(text, least, most) {
+        Some(n) => n,
+        None => misuse(&format!(
+            "{flag} takes a whole number in decimal digits, from {least} to {most}"
+        )),
     }
-}
-
-/// CPUs as a decimal with at most three places, in thousandths.
-fn cpus_milli(text: &str) -> u64 {
-    let (whole_part, fraction) = text.split_once('.').unwrap_or((text, ""));
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(whole_part) || (!fraction.is_empty() && !digits(fraction)) || fraction.len() > 3 {
-        misuse("--cpus takes a decimal such as 1 or 0.5");
-    }
-    let padded = format!("{fraction:0<3}");
-    let milli = whole_part
-        .parse::<u64>()
-        .ok()
-        .and_then(|w| w.checked_mul(1000))
-        .and_then(|w| padded.parse::<u64>().ok().map(|f| w + f));
-    match milli {
-        Some(m) if m >= 10 => m,
-        _ => misuse("--cpus takes at least 0.01"),
-    }
-}
-
-/// A container name the runtime cannot read as an id (it holds a `-`) and
-/// that its command line takes as one word.
-fn container_name(text: &str) -> String {
-    let fits = !text.is_empty()
-        && text.len() <= 63
-        && text.contains('-')
-        && text.as_bytes()[0].is_ascii_alphanumeric()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
-    if !fits {
-        misuse(
-            "--container-name takes letters, digits, '-', '_' and '.', at most 63, with at least one '-'",
-        );
-    }
-    text.to_owned()
-}
-
-/// `uid:gid`, both numbers, neither 0.
-fn user(text: &str) -> String {
-    let fits = text.split_once(':').is_some_and(|(u, g)| {
-        [u, g]
-            .iter()
-            .all(|n| n.parse::<u32>().is_ok_and(|n| n > 0) && n.bytes().all(|b| b.is_ascii_digit()))
-    });
-    if !fits {
-        misuse("--user takes uid:gid, both numbers and neither 0 (never root)");
-    }
-    text.to_owned()
 }
 
 fn request_dir(text: &str) -> PathBuf {
@@ -84,21 +38,23 @@ fn request_dir(text: &str) -> PathBuf {
         Ok(dir) if dir.is_dir() => dir,
         _ => misuse("--request-dir is not a directory"),
     };
-    match dir.to_str() {
-        Some(s) if !s.contains(',') && !s.contains('"') && !s.contains('\n') => dir,
-        _ => misuse(
-            "--request-dir must be a UTF-8 path with no comma, quote or newline (the mount's syntax)",
-        ),
+    if !dir.to_str().is_some_and(isolation::source_fits) {
+        misuse(
+            "--request-dir must be an absolute path of letters, digits and . _ - / + only (the mount's syntax has separators)",
+        );
     }
+    dir
 }
 
+/// The plan from the command line. Only values go into the runtime's
+/// command: each checked here (and again by [`Plan::check`]); no option of the
+/// runtime's is taken from an argument.
 fn plan(arguments: &[String]) -> Plan {
     let mut runtime = None;
     let mut image = None;
     let mut program = None;
     let mut dir = None;
     let mut name = None;
-    let mut uid = "65534:65534".to_owned();
     let mut limits = Limits::default();
     let mut rest = arguments.iter();
     while let Some(flag) = rest.next() {
@@ -110,14 +66,16 @@ fn plan(arguments: &[String]) -> Plan {
             "--image" => image = Some(value.clone()),
             "--program" => program = Some(value.clone()),
             "--request-dir" => dir = Some(request_dir(value)),
-            "--container-name" => name = Some(container_name(value)),
-            "--user" => uid = user(value),
-            "--cpus" => limits.cpus_milli = cpus_milli(value),
-            "--memory-bytes" => limits.memory_bytes = whole(flag, value, 6 << 20),
-            "--pids" => limits.pids = whole(flag, value, 1),
-            "--scratch-bytes" => limits.scratch_bytes = whole(flag, value, 0),
-            "--time-limit-ms" => limits.time_limit_ms = whole(flag, value, 100),
-            "--stderr-bytes" => limits.stderr_bytes = whole(flag, value, 0),
+            "--container-name" => name = Some(value.clone()),
+            "--cpus" => {
+                limits.cpus_milli = isolation::cpus_milli(value)
+                    .unwrap_or_else(|| misuse("--cpus takes a decimal such as 1 or 0.5, from 0.01 to 1024, at most three places"))
+            }
+            "--memory-bytes" => limits.memory_bytes = limit(flag, value, 1),
+            "--pids" => limits.pids = limit(flag, value, 2),
+            "--scratch-bytes" => limits.scratch_bytes = limit(flag, value, 3),
+            "--time-limit-ms" => limits.time_limit_ms = limit(flag, value, 4),
+            "--stderr-bytes" => limits.stderr_bytes = limit(flag, value, 5),
             _ => misuse(&format!("{flag} is not an argument")),
         }
     }
@@ -126,33 +84,44 @@ fn plan(arguments: &[String]) -> Plan {
         _ => misuse("--runtime takes the absolute path of the container runtime's command"),
     };
     let image = match image {
-        Some(i) if !i.is_empty() && !i.starts_with('-') && !i.contains(char::is_whitespace) => i,
+        Some(i) if isolation::image_fits(&i) => i,
         _ => misuse(
-            "--image takes an image already on this host (there is no default; nothing is pulled)",
+            "--image takes an image already on this host, named with letters, digits and . _ - / : @, starting with a letter or digit (there is no default; nothing is pulled)",
         ),
     };
     let program = match program {
-        Some(p) if p.starts_with('/') && !p.contains(char::is_whitespace) => p,
-        _ => misuse("--program takes the program's absolute path inside the image"),
+        Some(p) if isolation::program_fits(&p) => p,
+        _ => misuse(
+            "--program takes the program's absolute path inside the image, of letters, digits and . _ - / + only",
+        ),
     };
     let Some(dir) = dir else {
         misuse("--request-dir is required")
     };
-    let name = name.unwrap_or_else(|| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        format!("polis-topic-probe-{}-{nanos}", std::process::id())
-    });
-    Plan {
+    let name = match name {
+        Some(n) if isolation::name_fits(&n) => n,
+        Some(_) => misuse(
+            "--container-name takes letters, digits, '-', '_' and '.', at most 63, starting with a letter or digit, with at least one '-'",
+        ),
+        None => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+            format!("polis-topic-probe-{}-{nanos}", std::process::id())
+        }
+    };
+    let plan = Plan {
         runtime,
         image,
         program,
         dir,
         name,
-        user: uid,
         limits,
+    };
+    if let Err(what) = plan.check() {
+        misuse(&format!("the value for {what} does not fit"));
     }
+    plan
 }
 
 fn main() {

@@ -18,6 +18,15 @@ const LINE: &[u8] = include_bytes!("fixtures/contract/line.json");
 const REQUEST: &[u8] = include_bytes!("fixtures/contract/request.json");
 const PROGRAM: &str = "/opt/compare/polis-topic-compare";
 const CALLER_SOURCE: &str = include_str!("../src/bin/caller.rs");
+/// A runtime's inspections, generated from real ones (see the fixture's
+/// README).
+const CONTAINER: &str = include_str!("fixtures/inspection/container.json");
+const IMAGE_INSPECTION: &str = include_str!("fixtures/inspection/image.json");
+const IMAGE: &str = "generated-local/compare:test";
+
+fn image_id() -> String {
+    format!("sha256:{}", "ab".repeat(32))
+}
 /// Set in the caller's environment: only the reader may see it.
 const DATABASE_MARKER: (&str, &str) = (
     "TOPIC_PROBE_QUEUE_DATABASE_URL",
@@ -73,6 +82,7 @@ case "$scenario" in
   declined) decline generated-b; rm -rf "$out"; summary 1 0;;
   fails) request generated-a; exit 4;;
   fails-leaving) request generated-a; exit 4;;
+  locks-parent) request generated-a; chmod 600 "$here"; exit 4;;
   hold)
     trap 'rm -rf "$out"; exit 5' TERM
     touch "$here/reader-started"
@@ -100,7 +110,7 @@ scenario=$(cat "$here/runtime-scenario")
 echo "$1" >> "$here/runtime.trace"
 env > "$here/runtime.env"
 case "$1" in
-image) echo '[{"Config":{"Env":["PATH=/usr/local/bin:/usr/bin:/bin","LANG=C.UTF-8"]}}]';;
+image) cat "$here/image.json";;
 create)
   rm -f "$here/gone"
   for a in "$@"; do
@@ -112,7 +122,7 @@ create)
   cat "$here/id";;
 container)
   if [ -f "$here/gone" ]; then echo "Error: No such container: $3" >&2; exit 1; fi
-  sed -e "s|@SOURCE@|$(cat "$here/source")|" -e "s|@NAME@|$(cat "$here/name")|" "$here/made.json";;
+  sed -e "s|@SOURCE@|$(cat "$here/source")|g" -e "s|@NAME@|$(cat "$here/name")|g" "$here/made.json";;
 start)
   case "$scenario" in
     hold) touch "$here/started"; while [ ! -f "$here/gone" ]; do sleep 0.05; done;;
@@ -165,31 +175,25 @@ impl Case {
         std::fs::write(base.join("request.json"), REQUEST).unwrap();
         std::fs::write(base.join("line.json"), LINE).unwrap();
         std::fs::write(base.join("id"), format!("{}\n", id())).unwrap();
-        let made = json!([{
-            "Id": id(),
-            "Name": "/@NAME@",
-            "Config": {
-                "User": "65534:65534",
-                "Env": ["PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"],
-                "Entrypoint": [PROGRAM],
-                "Cmd": ["/request"],
-                "WorkingDir": "/request",
-                "OpenStdin": false,
-                "Tty": false
-            },
-            "HostConfig": {
-                "NetworkMode": "none", "ReadonlyRootfs": true, "CapDrop": ["ALL"],
-                "CapAdd": null, "Privileged": false, "SecurityOpt": ["no-new-privileges"],
-                "IpcMode": "none", "CgroupnsMode": "private", "PidMode": "",
-                "NanoCpus": 1_000_000_000i64, "Memory": 1_610_612_736i64,
-                "MemorySwap": 1_610_612_736i64, "PidsLimit": 16, "Binds": null,
-                "VolumesFrom": null, "Devices": [], "DeviceRequests": null,
-                "DeviceCgroupRules": null, "LogConfig": {"Type": "none", "Config": {}},
-                "PortBindings": {}, "PublishAllPorts": false
-            },
-            "Mounts": [{"Type": "bind", "Source": "@SOURCE@", "Destination": "/request", "Mode": "", "RW": false}],
-            "State": {"ExitCode": 0, "OOMKilled": false, "Running": false, "Error": ""}
-        }]);
+        // The generated inspection; the stand-in fills in the request
+        // directory and the name the runner's create gives it.
+        let made: Value = serde_json::from_str(
+            &CONTAINER
+                .replace("@ID@", &id())
+                .replace("@HOSTNAME@", &id()[..12])
+                .replace("@PROGRAM@", PROGRAM)
+                .replace("@IMAGE_ID@", &image_id())
+                .replace("@IMAGE@", IMAGE),
+        )
+        .unwrap();
+        let made = json!([made]);
+        let image: Value = serde_json::from_str(
+            &IMAGE_INSPECTION
+                .replace("@IMAGE_ID@", &image_id())
+                .replace("@IMAGE@", IMAGE),
+        )
+        .unwrap();
+        std::fs::write(base.join("image.json"), json!([image]).to_string()).unwrap();
         std::fs::write(base.join("made.json"), made.to_string()).unwrap();
         let work = base.join("work");
         Case { base, work }
@@ -225,12 +229,7 @@ impl Case {
             .args(reader_extra)
             .args(["--", "--runtime"])
             .arg(self.base.join("runtime.sh"))
-            .args([
-                "--image",
-                "generated-local/compare:test",
-                "--program",
-                PROGRAM,
-            ])
+            .args(["--image", IMAGE, "--program", PROGRAM])
             .args(runner_extra)
             .env(DATABASE_MARKER.0, DATABASE_MARKER.1)
             .env(RUNTIME_MARKER.0, RUNTIME_MARKER.1)
@@ -355,6 +354,32 @@ fn a_reader_that_failed_prints_nothing_starts_nothing_and_work_is_gone() {
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("left what it should have removed"));
+}
+
+#[test]
+fn work_that_cannot_be_looked_at_is_not_taken_for_gone() {
+    // The reader takes the search permission off --work's parent, then
+    // fails: the caller cannot remove --work, nor see whether it is there.
+    // Only "no such file" proves it gone, so the caller says so and ends 6.
+    let case = Case::new("locks-parent", "locks-parent", "line");
+    let out = start(&mut case.command(false, &[]))
+        .wait_with_output()
+        .unwrap();
+    let blind = std::fs::symlink_metadata(&case.work).is_err();
+    std::fs::set_permissions(&case.base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !blind {
+        // A user whom modes do not stop (root): nothing to show here.
+        eprintln!("skipped: file modes do not apply to this user");
+        return;
+    }
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not be removed"),
+        "{out:?}"
+    );
+    // With access back, it is there: the caller was right not to say gone.
+    assert!(case.work.join("scratch").is_dir());
 }
 
 #[test]

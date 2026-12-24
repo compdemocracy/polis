@@ -16,13 +16,17 @@ use std::time::{Duration, Instant};
 
 const LINE: &[u8] = include_bytes!("fixtures/contract/line.json");
 const REQUEST: &[u8] = include_bytes!("fixtures/contract/request.json");
+/// A runtime's inspections of a container made with the runner's defaults
+/// and of its image, generated from real ones (see the fixture's README).
+const CONTAINER: &str = include_str!("fixtures/inspection/container.json");
+const IMAGE_INSPECTION: &str = include_str!("fixtures/inspection/image.json");
 const PROGRAM: &str = "/opt/compare/polis-topic-compare";
 /// The mark of the reader's scratch, and its bytes.
 const MARK: &str = ".polis-topic-probe-scratch";
 const MARK_TEXT: &str = "polis-topic-probe.scratch/1\n";
 /// The isolation properties the runner promises and proves, by name: the
 /// fixed set on its line. No private user namespace among them.
-const PROVEN: [&str; 21] = [
+const PROVEN: [&str; 23] = [
     "network",
     "read-only",
     "user",
@@ -44,6 +48,8 @@ const PROVEN: [&str; 21] = [
     "stdin",
     "environment",
     "ports",
+    "image",
+    "configuration",
 ];
 
 /// Held while the stand-in runtime is written and while any process is
@@ -64,6 +70,10 @@ fn make_dir(path: &Path, mode: u32) {
 }
 const IMAGE: &str = "generated-local/compare:test";
 
+fn image_id() -> String {
+    format!("sha256:{}", "ab".repeat(32))
+}
+
 /// The id the stand-in's `create` prints.
 fn id() -> String {
     "c0ffee".repeat(11)[..64].to_owned()
@@ -77,8 +87,7 @@ echo "$*" >> "$here/trace"
 case "$1" in
 image)
   [ "$scenario" = no-image ] && { echo "Error: No such image" >&2; exit 1; }
-  [ "$scenario" = image-no-env ] && { echo '[{"Config":{"Env":null}}]'; exit 0; }
-  echo '[{"Config":{"Env":["PATH=/usr/local/bin:/usr/bin:/bin","LANG=C.UTF-8"]}}]';;
+  cat "$here/image.json";;
 create)
   case "$scenario" in
     busy) echo 'Error response from daemon: Conflict. The container name "/x" is already in use by container "abc". You have to remove (or rename) that container to be able to reuse that name.' >&2; exit 125;;
@@ -90,8 +99,12 @@ container)
     [ "$scenario" = inspect-fails ] && { echo "Cannot connect to the runtime" >&2; exit 1; }
     echo "Error: No such container: $3" >&2; exit 1
   fi
+  # After the program, a second reading of the state may differ.
+  if [ -f "$here/state-read" ] && [ -f "$here/made-late.json" ]; then cat "$here/made-late.json"; exit 0; fi
+  [ -f "$here/after-start" ] && touch "$here/state-read"
   cat "$here/made.json";;
 start)
+  touch "$here/after-start"
   case "$scenario" in
     hold) touch "$here/started"; while [ ! -f "$here/gone" ]; do sleep 0.05; done;;
     *) cat "$here/stdout";;
@@ -138,6 +151,16 @@ impl Sim {
         std::fs::write(base.join("id"), format!("{}\n", id())).unwrap();
         std::fs::write(base.join("stdout"), stdout).unwrap();
         std::fs::write(base.join("trace"), "").unwrap();
+        let mut image: Value = serde_json::from_str(
+            &IMAGE_INSPECTION
+                .replace("@IMAGE_ID@", &image_id())
+                .replace("@IMAGE@", IMAGE),
+        )
+        .unwrap();
+        if scenario == "image-no-env" {
+            image["Config"]["Env"] = Value::Null;
+        }
+        std::fs::write(base.join("image.json"), json!([image]).to_string()).unwrap();
         let sim = Sim {
             base,
             scratch,
@@ -149,50 +172,39 @@ impl Sim {
     }
 
     /// The inspection the stand-in gives, as a runtime that honours every
-    /// setting gives it, edited.
+    /// setting gives it (the generated fixture), edited.
     fn made(&self, edit: impl Fn(&mut Value)) {
+        self.write_made("made.json", edit);
+    }
+
+    /// The inspection a second reading after the program gives.
+    fn made_late(&self, edit: impl Fn(&mut Value)) {
+        self.write_made("made-late.json", edit);
+    }
+
+    fn write_made(&self, file: &str, edit: impl Fn(&mut Value)) {
         let source = self.request.canonicalize().unwrap();
-        let mut made = json!({
-            "Id": id(),
-            "Name": format!("/{}", self.name),
-            "Config": {
-                "User": "65534:65534",
-                "Env": ["PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"],
-                "Entrypoint": [PROGRAM],
-                "Cmd": ["/request"],
-                "WorkingDir": "/request",
-                "OpenStdin": false,
-                "Tty": false
-            },
-            "HostConfig": {
-                "NetworkMode": "none",
-                "ReadonlyRootfs": true,
-                "CapDrop": ["ALL"],
-                "CapAdd": null,
-                "Privileged": false,
-                "SecurityOpt": ["no-new-privileges"],
-                "IpcMode": "none",
-                "CgroupnsMode": "private",
-                "PidMode": "",
-                "UsernsMode": "",
-                "NanoCpus": 1_000_000_000i64,
-                "Memory": 1_610_612_736i64,
-                "MemorySwap": 1_610_612_736i64,
-                "PidsLimit": 16,
-                "Binds": null,
-                "VolumesFrom": null,
-                "Devices": [],
-                "DeviceRequests": null,
-                "DeviceCgroupRules": null,
-                "LogConfig": {"Type": "none", "Config": {}},
-                "PortBindings": {},
-                "PublishAllPorts": false
-            },
-            "Mounts": [{"Type": "bind", "Source": source.to_str().unwrap(), "Destination": "/request", "Mode": "", "RW": false}],
-            "State": {"ExitCode": 0, "OOMKilled": false, "Running": false, "Error": ""}
-        });
+        let text = CONTAINER
+            .replace("@ID@", &id())
+            .replace("@HOSTNAME@", &id()[..12])
+            .replace("@NAME@", &self.name)
+            .replace("@SOURCE@", source.to_str().unwrap())
+            .replace("@PROGRAM@", PROGRAM)
+            .replace("@IMAGE_ID@", &image_id())
+            .replace("@IMAGE@", IMAGE);
+        let mut made: Value = serde_json::from_str(&text).unwrap();
         edit(&mut made);
-        std::fs::write(self.base.join("made.json"), json!([made]).to_string()).unwrap();
+        std::fs::write(self.base.join(file), json!([made]).to_string()).unwrap();
+    }
+
+    /// The stand-in's inspection, its text edited (for what a JSON value
+    /// cannot hold, such as a key twice).
+    fn made_text(&self, edit: impl Fn(&str) -> String) {
+        let path = self.base.join("made.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = edit(&text);
+        assert_ne!(text, edited, "the edit changed nothing");
+        std::fs::write(path, edited).unwrap();
     }
 
     fn command(&self, request: &Path) -> Command {
@@ -422,7 +434,7 @@ fn a_changed_or_added_environment_entry_never_starts_the_program() {
 
 #[test]
 fn a_device_request_or_a_device_rule_never_starts_the_program() {
-    let edits: [Edit; 4] = [
+    let edits: [Edit; 2] = [
         (
             "gpu",
             |v| {
@@ -433,18 +445,6 @@ fn a_device_request_or_a_device_rule_never_starts_the_program() {
         ("rule", |v| {
             v["HostConfig"]["DeviceCgroupRules"] = json!(["c 1:3 r"])
         }),
-        ("requests-unreported", |v| {
-            v["HostConfig"]
-                .as_object_mut()
-                .unwrap()
-                .remove("DeviceRequests");
-        }),
-        ("rules-unreported", |v| {
-            v["HostConfig"]
-                .as_object_mut()
-                .unwrap()
-                .remove("DeviceCgroupRules");
-        }),
     ];
     for (test, edit) in edits {
         let sim = Sim::new(&format!("dev-{test}"), "line", LINE);
@@ -452,44 +452,203 @@ fn a_device_request_or_a_device_rule_never_starts_the_program() {
         let line = sim.run();
         never_started(&sim, &line, "devices");
     }
+    // Neither list reported: none, as an empty list is.
+    let sim = Sim::new("dev-unreported", "line", LINE);
+    sim.made(|v| {
+        let host = v["HostConfig"].as_object_mut().unwrap();
+        host.remove("DeviceRequests");
+        host.remove("DeviceCgroupRules");
+    });
+    let line = sim.run();
+    assert_eq!(line["verdict"], "measured", "{line}");
+}
+
+/// The runner refused its arguments as misuse: exit 2, nothing on standard
+/// output, nothing asked of the runtime, the request directory as it was.
+fn misused(sim: &Sim, out: Output) {
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(sim.trace().is_empty(), "{:?}", sim.trace());
+    assert!(sim.request.join("topic-compare-request.json").exists());
 }
 
 #[test]
-fn a_limit_not_reported_never_starts_the_program_whatever_was_asked() {
+fn a_limit_not_reported_never_starts_the_program_and_an_oversized_one_is_never_asked_for() {
     let oversized = "9223372036854775808";
     for (field, setting, flag, value) in [
         ("PidsLimit", "pids-limit", "--pids", oversized),
         ("Memory", "memory", "--memory-bytes", oversized),
         ("NanoCpus", "cpus", "--cpus", "10000000000"),
     ] {
-        for asked_oversized in [false, true] {
-            let sim = Sim::new(&format!("limit-{setting}-{asked_oversized}"), "line", LINE);
-            sim.made(|v| {
-                let host = v["HostConfig"].as_object_mut().unwrap();
-                host.remove(field);
-                if field == "Memory" {
-                    host.remove("MemorySwap");
-                }
-            });
-            let mut command = sim.command(&sim.request);
-            if asked_oversized {
-                command.args([flag, value]);
+        // Not reported: the program never starts.
+        let sim = Sim::new(&format!("limit-{setting}"), "line", LINE);
+        sim.made(|v| {
+            let host = v["HostConfig"].as_object_mut().unwrap();
+            host.remove(field);
+            if field == "Memory" {
+                host.remove("MemorySwap");
             }
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let line = sim.line_of(start(&mut command).wait_with_output().unwrap());
-            never_started(&sim, &line, setting);
+        });
+        let line = sim.run();
+        never_started(&sim, &line, setting);
+        // Oversized, reported or not: refused before anything is asked of
+        // the runtime.
+        for reported in [false, true] {
+            let sim = Sim::new(&format!("limit-{setting}-{reported}"), "line", LINE);
+            if !reported {
+                sim.made(|v| {
+                    v["HostConfig"].as_object_mut().unwrap().remove(field);
+                });
+            }
+            let mut command = sim.command(&sim.request);
+            command
+                .args([flag, value])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            misused(&sim, start(&mut command).wait_with_output().unwrap());
         }
-        // Asked for beyond the runtime's range, with the field reported as
-        // the default: still not the limit asked for.
-        let sim = Sim::new(&format!("limit-{setting}-reported"), "line", LINE);
+    }
+}
+
+#[test]
+fn conflicting_security_options_a_null_argument_or_a_key_twice_never_start_the_program() {
+    // Both options: the runtime applies the last, and privilege gain is
+    // allowed (the kernel's NoNewPrivs reads 0).
+    let sim = Sim::new("conflict", "line", LINE);
+    sim.made(|v| {
+        v["HostConfig"]["SecurityOpt"] = json!(["no-new-privileges", "no-new-privileges=false"])
+    });
+    let line = sim.run();
+    never_started(&sim, &line, "no-new-privileges");
+    // A command with a null after the program's argument.
+    let sim = Sim::new("null-arg", "line", LINE);
+    sim.made(|v| v["Config"]["Cmd"] = json!(["/request", null]));
+    let line = sim.run();
+    never_started(&sim, &line, "entrypoint");
+    // A key twice: the device request, then null (a reader that keeps the
+    // last would see none).
+    let sim = Sim::new("dup-devices", "line", LINE);
+    sim.made_text(|t| {
+        t.replace(
+            r#""DeviceRequests":null"#,
+            r#""DeviceRequests":[{"Count":1,"Capabilities":[["gpu"]]}],"DeviceRequests":null"#,
+        )
+    });
+    let line = sim.run();
+    never_started(&sim, &line, "duplicate_key");
+}
+
+#[test]
+fn a_cpu_figure_that_would_overflow_is_never_asked_for() {
+    // Once wrapped to --cpus=0.250 in a release build; the stand-in here
+    // reports exactly that limit, so only the argument's own check stops it.
+    let sim = Sim::new("cpu-overflow", "line", LINE);
+    sim.made(|v| v["HostConfig"]["NanoCpus"] = json!(250_000_000));
+    let mut command = sim.command(&sim.request);
+    command
+        .args(["--cpus", "18446744073709551.866"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    misused(&sim, start(&mut command).wait_with_output().unwrap());
+}
+
+#[test]
+fn a_value_that_could_carry_an_option_is_never_put_in_the_runtime_s_command() {
+    for (flag, value) in [
+        ("--image", "--privileged"),
+        ("--image", "a,b"),
+        ("--program", "/bin/sh -c"),
+        ("--program", "relative"),
+        ("--container-name", "-x-"),
+        ("--pids", "+16"),
+        ("--memory-bytes", "1e9"),
+        ("--user", "0:0"),
+    ] {
+        let sim = Sim::new("arg", "line", LINE);
         let mut command = sim.command(&sim.request);
         command
             .args([flag, value])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let line = sim.line_of(start(&mut command).wait_with_output().unwrap());
-        never_started(&sim, &line, setting);
+        misused(&sim, start(&mut command).wait_with_output().unwrap());
     }
+}
+
+#[test]
+fn an_unknown_field_in_a_compared_part_never_starts_the_program() {
+    let edits: [Edit; 5] = [
+        ("unknown:Generated", |v| v["Generated"] = json!(true)),
+        ("unknown:HostConfig.Annotations", |v| {
+            v["HostConfig"]["Annotations"] = json!({"generated": "x"})
+        }),
+        ("unknown:Config.Generated", |v| {
+            v["Config"]["Generated"] = json!(null)
+        }),
+        ("unknown:Mounts.Generated", |v| {
+            v["Mounts"][0]["Generated"] = json!(0)
+        }),
+        ("unknown:NetworkSettings.Networks.bridge", |v| {
+            v["NetworkSettings"]["Networks"]["bridge"] = json!({})
+        }),
+    ];
+    for (detail, edit) in edits {
+        let sim = Sim::new("unknown", "line", LINE);
+        sim.made(edit);
+        let line = sim.run();
+        never_started(&sim, &line, detail);
+        assert_eq!(line["removed"], true);
+    }
+}
+
+#[test]
+fn a_kill_without_the_memory_flag_is_read_again_before_it_is_reported() {
+    let killed = |flag: bool| {
+        move |v: &mut Value| {
+            v["State"]["ExitCode"] = json!(137);
+            v["State"]["OOMKilled"] = json!(flag);
+        }
+    };
+    // The flag set at the second reading: the memory limit.
+    let sim = Sim::new("oom-late", "line", LINE);
+    sim.made(killed(false));
+    sim.made_late(killed(true));
+    let line = sim.run();
+    assert_eq!(line["verdict"], "not_compared");
+    assert_eq!(line["reason"], "memory_limit", "{line}");
+    assert_eq!(line["oom_killed"], true);
+    assert_eq!(line["observation"], Value::Null);
+    let after_start = |sim: &Sim| {
+        let verbs = sim.verbs();
+        let at = verbs.iter().position(|v| v == "start").unwrap();
+        verbs[at + 1..]
+            .iter()
+            .take_while(|v| *v != "rm")
+            .filter(|v| *v == "container")
+            .count()
+    };
+    assert_eq!(after_start(&sim), 2, "{:?}", sim.trace());
+    // Still false: the program failed, and the line says the flag was not
+    // confirmed.
+    let sim = Sim::new("oom-never", "line", LINE);
+    sim.made(killed(false));
+    let line = sim.run();
+    assert_eq!(line["verdict"], "not_compared");
+    assert_eq!(line["reason"], "program_failed", "{line}");
+    assert_eq!(line["detail"], "oom_unconfirmed");
+    assert_eq!(line["oom_killed"], false);
+    assert_eq!(after_start(&sim), 2, "{:?}", sim.trace());
+    // The flag set at the first reading, or another failure: read once.
+    let sim = Sim::new("oom-first", "line", LINE);
+    sim.made(killed(true));
+    let line = sim.run();
+    assert_eq!(line["reason"], "memory_limit", "{line}");
+    assert_eq!(after_start(&sim), 1, "{:?}", sim.trace());
+    let sim = Sim::new("exit-3", "line", LINE);
+    sim.made(|v| v["State"]["ExitCode"] = json!(3));
+    let line = sim.run();
+    assert_eq!(line["reason"], "program_failed", "{line}");
+    assert_eq!(line["detail"], Value::Null);
+    assert_eq!(after_start(&sim), 1, "{:?}", sim.trace());
 }
 
 #[test]
