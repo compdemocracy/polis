@@ -36,8 +36,9 @@
 //! and the capture's record and returns a proven pair or a refusal with a
 //! fixed reason, and only what it returns is judged (its notes list every
 //! relation it requires: the identities, the conversation, label and chain,
-//! the links both ways, the predecessors, and every tick and cutoff equal to
-//! the capture's). Python's row is the one the update was admitted from only
+//! the links both ways, the predecessors, every tick and cutoff equal to
+//! the capture's, and one kind, output, chain root and tick for each job
+//! id, every id parsed to its one form before it is compared). Python's row is the one the update was admitted from only
 //! when its capture now, read in the same snapshot, has the digest the
 //! manifest names (the conversation, the label, the column tick, T,
 //! `caching_tick`, `modified` and the nine fields the capture copies) and

@@ -1182,6 +1182,84 @@ fn a_run_naming_itself_or_a_cutoff_not_the_captures_is_no_pair() {
     judged_again(&r);
 }
 
+/// The confirming read's cases: each was judged `within_bounds` with no
+/// failure. The PCA run and its manifest name the PCA job itself written
+/// without its dashes; the PCA run and its manifest name the update's
+/// k-means job as the PCA's predecessor; the representativeness manifest
+/// names the update's k-means job both as its upstream (at the update's
+/// tick, under the k-means chain's root) and as its predecessor (at the
+/// tick before, under its own chain's root). Every job id is parsed to one
+/// form, and one job has one kind, output, chain root and tick across the
+/// proof: each is no pair, and the pair is judged again once linked back.
+#[test]
+fn one_job_named_as_two_is_no_pair() {
+    let recording = Recording::read("vw-straight", &VW);
+    let mut r = Replay::new(&recording, &VW);
+    for n in 0..4 {
+        r.update(n);
+    }
+    let base = sample(&r);
+    assert_eq!(base["math_tick"], 3);
+    compared(&base);
+    let judged_again = |r: &Replay| assert_eq!(sample(r)["verdict"], base["verdict"]);
+    let (kmeans, _) = result_of(&mut r, "math_kmeans", 3);
+    let kmeans_output: String =
+        r.db.su
+            .query_one(
+                "SELECT output_sha256 FROM math_job_results WHERE job_id=$1",
+                &[&kmeans],
+            )
+            .unwrap()
+            .get(0);
+
+    // The PCA job as its own predecessor, written without its dashes.
+    let (job, back) = relink(&mut r, "math_pca", 3, |job, output, run, manifest| {
+        let previous = manifest.previous.as_mut().unwrap();
+        assert_eq!(previous.math_tick, 2);
+        previous.job_id = job.simple().to_string();
+        previous.output_sha256 = output.to_owned();
+        run.previous = Some(ResultRef {
+            job_id: job.simple().to_string(),
+            output_sha256: output.to_owned(),
+        });
+    });
+    never_judged(&sample(&r), "not_the_update", Some("pca_manifest"));
+    link(&mut r, job, back.as_deref());
+    judged_again(&r);
+
+    // The update's k-means job as the PCA's predecessor.
+    let (job, back) = relink(&mut r, "math_pca", 3, |_, _, run, manifest| {
+        let previous = manifest.previous.as_mut().unwrap();
+        previous.job_id = kmeans.to_string();
+        previous.output_sha256 = kmeans_output.clone();
+        run.previous = Some(ResultRef {
+            job_id: kmeans.to_string(),
+            output_sha256: kmeans_output.clone(),
+        });
+    });
+    never_judged(&sample(&r), "not_the_update", Some("job_ids"));
+    link(&mut r, job, back.as_deref());
+    judged_again(&r);
+
+    // The update's k-means job as the representativeness run's upstream at
+    // tick 3 and its predecessor at tick 2.
+    let (job, back) = relink(&mut r, "math_repness", 3, |_, _, _, manifest| {
+        let upstream = manifest.upstream.clone().unwrap();
+        assert_eq!(
+            (upstream.job_id.as_str(), upstream.math_tick),
+            (kmeans.to_string().as_str(), 3)
+        );
+        let previous = manifest.previous.as_mut().unwrap();
+        assert_eq!(previous.math_tick, 2);
+        previous.job_id = kmeans.to_string();
+        previous.output_sha256 = kmeans_output.clone();
+        assert_ne!(previous.root_job_id, upstream.root_job_id);
+    });
+    never_judged(&sample(&r), "not_the_update", Some("job_ids"));
+    link(&mut r, job, back.as_deref());
+    judged_again(&r);
+}
+
 /// The line of one sample with one integer of Python's stored document at
 /// `pointer` stored as the float of its own value (and read back so), the
 /// document restored and judged as before.

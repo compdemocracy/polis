@@ -25,13 +25,26 @@
 //! - **the ticks and cutoffs**: every result is of the update's tick; every
 //!   manifest names the same capture, and the capture now is of that tick,
 //!   that digest and that T; every run's votes were read up to that T under
-//!   that sign, and all three runs read the same votes.
+//!   that sign, and all three runs read the same votes;
+//! - **one job per id**: every job id the proof reads (a result's, and each
+//!   job and chain root a manifest or a run record names, the PCA's start
+//!   included) is parsed to its one canonical form before anything is
+//!   compared, so a job written without its dashes is the same job; an id
+//!   that is no UUID refuses the pair. Across the whole proof one job has
+//!   one kind, one output digest, and, wherever it is named with them, one
+//!   chain root and one tick: a job named twice with two of any of these
+//!   (a k-means job named both as the representativeness run's upstream and
+//!   as its predecessor, or as the PCA's predecessor) refuses the pair
+//!   ([`JOB_IDS`]), and so does a job named as its own predecessor in any
+//!   written form.
 use crate::{Reason, Refusal};
 use polis_queue_adapter::jobs::math::MathKind;
 use polis_queue_adapter::jobs::math::admission::{JobRef, Manifest};
 use polis_queue_adapter::jobs::math::steps::{ResultRef, RunRecord, VotesRef};
 use polis_queue_adapter::jobs::math::store::{ChainKey, ResultRow};
 use polis_queue_adapter::jobs::sha256_hex;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use uuid::Uuid;
 
 /// An active chain: its root job and its key.
@@ -164,6 +177,131 @@ struct Checked {
     votes: VotesRef,
 }
 
+/// The field of the refusal of a job id that does not parse, or of one job
+/// named with two kinds, outputs, chain roots or ticks.
+pub const JOB_IDS: &str = "job_ids";
+
+fn job_ids() -> Refusal {
+    Refusal::at(Reason::NotTheUpdate, JOB_IDS)
+}
+
+/// A job id as written, in its one canonical form; none for a string that
+/// is no UUID (every id is parsed by [`mentions`] before any comparison,
+/// so a comparison never meets one).
+fn id(written: &str) -> Option<Uuid> {
+    Uuid::parse_str(written).ok()
+}
+
+/// One mention of a job in what the proof reads: a stored result, or a
+/// reference a manifest or a run record writes. Its kind and output digest
+/// are always known; its chain root and tick only where the mention names
+/// them (a run record's reference names neither).
+#[derive(Clone, Copy, Debug)]
+struct Mention<'a> {
+    job: Uuid,
+    kind: MathKind,
+    digest: &'a str,
+    root: Option<Uuid>,
+    tick: Option<i64>,
+}
+
+/// The kind of the job a run of `kind` names as its upstream.
+fn upstream_of(kind: MathKind) -> MathKind {
+    match kind {
+        MathKind::Repness => MathKind::Kmeans,
+        _ => MathKind::Pca,
+    }
+}
+
+/// Every job the proof reads, each id parsed: the three results, and each
+/// read run record's and manifest's references. A job id or chain root
+/// that is no UUID refuses the pair ([`JOB_IDS`]).
+fn mentions(r: &Records) -> Result<Vec<Mention<'_>>, Refusal> {
+    let parse = |written: &str| id(written).ok_or_else(job_ids);
+    let mut out = Vec::new();
+    let runs = [
+        Some((&r.repness, MathKind::Repness)),
+        r.kmeans.as_ref().ok().map(|run| (run, MathKind::Kmeans)),
+        r.pca.as_ref().ok().map(|run| (run, MathKind::Pca)),
+    ];
+    for (run, kind) in runs.into_iter().flatten() {
+        out.push(Mention {
+            job: run.result.job_id,
+            kind,
+            digest: &run.result.output_sha256,
+            root: Some(run.result.root_job_id),
+            tick: Some(run.result.order_key),
+        });
+        if let Ok(m) = &run.manifest {
+            let named = [
+                (m.previous.as_ref(), kind),
+                (m.upstream.as_ref(), upstream_of(kind)),
+                (m.pca_start.as_ref(), MathKind::Pca),
+            ];
+            for (job, kind) in named {
+                if let Some(j) = job {
+                    out.push(Mention {
+                        job: parse(&j.job_id)?,
+                        kind,
+                        digest: &j.output_sha256,
+                        root: Some(parse(&j.root_job_id)?),
+                        tick: Some(j.math_tick),
+                    });
+                }
+            }
+        }
+        if let Ok(record) = &run.record {
+            let named = [
+                (record.previous.as_ref(), kind),
+                (record.upstream.as_ref(), upstream_of(kind)),
+                (record.folded_in.as_ref(), MathKind::Pca),
+            ];
+            for (job, kind) in named {
+                if let Some(j) = job {
+                    out.push(Mention {
+                        job: parse(&j.job_id)?,
+                        kind,
+                        digest: &j.output_sha256,
+                        root: None,
+                        tick: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One table of job to what it is, over every mention: a job mentioned
+/// with another kind, another output digest, or another chain root or tick
+/// where both mentions name one, refuses the pair ([`JOB_IDS`]).
+fn one_job_per_id(mentions: &[Mention<'_>]) -> Result<(), Refusal> {
+    fn apart<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+        matches!((a, b), (Some(a), Some(b)) if a != b)
+    }
+    let mut table: BTreeMap<Uuid, Mention<'_>> = BTreeMap::new();
+    for m in mentions {
+        match table.entry(m.job) {
+            Entry::Vacant(e) => {
+                e.insert(*m);
+            }
+            Entry::Occupied(mut e) => {
+                let held = e.get_mut();
+                if held.kind != m.kind
+                    || held.digest != m.digest
+                    || apart(held.root, m.root)
+                    || apart(held.tick, m.tick)
+                {
+                    return Err(job_ids());
+                }
+                held.root = held.root.or(m.root);
+                held.tick = held.tick.or(m.tick);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn digest(field: &'static str) -> Refusal {
     Refusal::at(Reason::DigestMismatch, field)
 }
@@ -223,7 +361,7 @@ fn result_is(
 
 /// A result named by a reference: the job and the output named.
 fn named_is(row: &ResultRow, job_id: &str, output_sha256: &str, n: &Names) -> Result<(), Refusal> {
-    if row.job_id.to_string() != job_id || row.output_sha256 != output_sha256 {
+    if id(job_id) != Some(row.job_id) || row.output_sha256 != output_sha256 {
         return Err(digest(n.result));
     }
     Ok(())
@@ -270,14 +408,14 @@ fn manifest_is<'a>(
 /// Whether a manifest's reference names this result: its job, its output,
 /// its chain's root and its tick.
 fn same_job(a: &JobRef, job: &ResultRow) -> bool {
-    a.job_id == job.job_id.to_string()
+    id(&a.job_id) == Some(job.job_id)
         && a.output_sha256 == job.output_sha256
-        && a.root_job_id == job.root_job_id.to_string()
+        && id(&a.root_job_id) == Some(job.root_job_id)
         && a.math_tick == job.order_key
 }
 
 fn same_ref(a: Option<&ResultRef>, job: &ResultRow) -> bool {
-    a.is_some_and(|r| r.job_id == job.job_id.to_string() && r.output_sha256 == job.output_sha256)
+    a.is_some_and(|r| id(&r.job_id) == Some(job.job_id) && r.output_sha256 == job.output_sha256)
 }
 
 /// A run's predecessor: the manifest's previous job is of the run's own
@@ -290,15 +428,17 @@ fn predecessor_is(
     manifest: &Manifest,
     n: &Names,
 ) -> Result<(), Refusal> {
-    let job = run.result.job_id.to_string();
-    let root = run.result.root_job_id.to_string();
+    let job = Some(run.result.job_id);
+    let root = Some(run.result.root_job_id);
     if let Some(p) = &manifest.previous
-        && (p.job_id == job || p.root_job_id != root || p.math_tick >= run.result.order_key)
+        && (id(&p.job_id) == job
+            || id(&p.root_job_id) != root
+            || p.math_tick >= run.result.order_key)
     {
         return Err(not_the_update(n.manifest));
     }
     if let Some(s) = &manifest.pca_start
-        && (s.job_id == job || s.root_job_id == root)
+        && (id(&s.job_id) == job || id(&s.root_job_id) == root)
     {
         return Err(not_the_update(n.manifest));
     }
@@ -307,10 +447,9 @@ fn predecessor_is(
         _ => match (&manifest.previous, &manifest.seed) {
             (Some(p), None) => {
                 record.seed_sha256.is_none()
-                    && record
-                        .previous
-                        .as_ref()
-                        .is_some_and(|r| r.job_id == p.job_id && r.output_sha256 == p.output_sha256)
+                    && record.previous.as_ref().is_some_and(|r| {
+                        id(&r.job_id) == id(&p.job_id) && r.output_sha256 == p.output_sha256
+                    })
             }
             (None, Some(s)) => {
                 record.previous.is_none()
@@ -336,6 +475,8 @@ fn cutoff_is(record: &RunRecord, manifest: &Manifest, n: &Names) -> Result<(), R
 
 fn check(r: &Records) -> Result<Checked, Refusal> {
     let (zid, label) = (r.zid, r.math_env.as_str());
+    // Every job id parsed before anything is compared.
+    let mentions = mentions(r)?;
 
     // The representativeness run: its result fixes the update's tick.
     let tick = r.repness.result.order_key;
@@ -415,6 +556,9 @@ fn check(r: &Records) -> Result<Checked, Refusal> {
     if now.t != rm.capture.t || now.zid != zid || now.math_env != label {
         return Err(not_the_update(REPNESS.manifest));
     }
+
+    // One job, one kind, output, chain root and tick, across the proof.
+    one_job_per_id(&mentions)?;
     Ok(Checked {
         tick,
         t: now.t,
@@ -1053,6 +1197,115 @@ mod tests {
                 D,
                 "math_kmeans",
             ),
+            // The confirming read's cases: one job named as two.
+            (
+                "pca manifest and run name the job itself without its dashes",
+                true,
+                Box::new(move |r| {
+                    let run = pca_of(r);
+                    let mut me = self_ref(run);
+                    me.job_id = run.result.job_id.simple().to_string();
+                    let p = run.manifest.as_mut().unwrap().previous.as_mut().unwrap();
+                    p.job_id = me.job_id.clone();
+                    p.output_sha256 = me.output_sha256.clone();
+                    run.record.as_mut().unwrap().previous = Some(me);
+                }),
+                N,
+                "pca_manifest",
+            ),
+            (
+                "the update's k-means job as the PCA's predecessor",
+                true,
+                Box::new(|r| {
+                    let k = kmeans_of(r).result.clone();
+                    let run = pca_of(r);
+                    let p = run.manifest.as_mut().unwrap().previous.as_mut().unwrap();
+                    p.job_id = k.job_id.to_string();
+                    p.output_sha256 = k.output_sha256.clone();
+                    run.record.as_mut().unwrap().previous = Some(result_ref(&k));
+                }),
+                N,
+                JOB_IDS,
+            ),
+            (
+                "the k-means job as the representativeness run's upstream and predecessor",
+                true,
+                Box::new(|r| {
+                    let k = kmeans_of(r).result.clone();
+                    let p = r
+                        .repness
+                        .manifest
+                        .as_mut()
+                        .unwrap()
+                        .previous
+                        .as_mut()
+                        .unwrap();
+                    p.job_id = k.job_id.to_string();
+                    p.output_sha256 = k.output_sha256.clone();
+                }),
+                N,
+                JOB_IDS,
+            ),
+            (
+                "the PCA's predecessor also its start, under another root",
+                true,
+                Box::new(|r| {
+                    let m = pca_of(r).manifest.as_mut().unwrap();
+                    let mut start = m.previous.clone().unwrap();
+                    start.root_job_id = id(40).to_string();
+                    m.pca_start = Some(start);
+                }),
+                N,
+                JOB_IDS,
+            ),
+            (
+                "the PCA's predecessor named as the k-means run's predecessor",
+                true,
+                Box::new(|r| {
+                    let k = kmeans_of(r);
+                    let p = k.manifest.as_mut().unwrap().previous.as_mut().unwrap();
+                    p.job_id = id(12).to_string();
+                    p.root_job_id = id(20).to_string();
+                    k.record.as_mut().unwrap().previous = Some(ResultRef {
+                        job_id: id(12).to_string(),
+                        output_sha256: "earlier".into(),
+                    });
+                }),
+                N,
+                JOB_IDS,
+            ),
+            (
+                "a job id that is no UUID",
+                true,
+                Box::new(|r| {
+                    r.repness
+                        .manifest
+                        .as_mut()
+                        .unwrap()
+                        .previous
+                        .as_mut()
+                        .unwrap()
+                        .job_id = "not-a-job".into();
+                }),
+                N,
+                JOB_IDS,
+            ),
+            (
+                "a chain root that is no UUID",
+                true,
+                Box::new(|r| {
+                    kmeans_of(r)
+                        .manifest
+                        .as_mut()
+                        .unwrap()
+                        .previous
+                        .as_mut()
+                        .unwrap()
+                        .root_job_id = "not-a-root".into();
+                }),
+                N,
+                JOB_IDS,
+            ),
         ];
         for (name, sealed, change, reason, field) in cases {
             let mut r = records();
@@ -1066,6 +1319,34 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Each id is parsed to its one canonical form before it is compared: a
+    /// reference that names the right job in another written form (no
+    /// dashes, upper case) is that job.
+    #[test]
+    fn a_job_in_another_written_form_is_the_same_job() {
+        let mut r = records();
+        let up = r
+            .repness
+            .manifest
+            .as_mut()
+            .unwrap()
+            .upstream
+            .as_mut()
+            .unwrap();
+        up.job_id = id(21).simple().to_string();
+        up.root_job_id = id(20).to_string().to_uppercase();
+        let folded = kmeans_of(&mut r)
+            .record
+            .as_mut()
+            .unwrap()
+            .folded_in
+            .as_mut()
+            .unwrap();
+        folded.job_id = id(11).simple().to_string();
+        seal(&mut r);
+        assert_eq!(prove(r).unwrap().kmeans().job_id, id(21));
     }
 
     /// A part that could not be read is refused with its own reading's
