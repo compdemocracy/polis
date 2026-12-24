@@ -34,18 +34,23 @@ string: its only dependencies are `serde` and `serde_json`
    touched.
 2. Asks the runtime for the image's own environment (`image inspect`). An
    image not on the host is `image_unavailable`: nothing is pulled.
-3. Creates the container (`create`) with every setting below, then reads back
-   what the runtime made of each (`container inspect`). A setting the
-   runtime refused, warned that it dropped, or made as something else is
-   `isolation_unavailable` with the setting's name in `detail`, and the
-   program never starts.
+3. Creates the container (`create`) with every setting below. From here it
+   acts only on the container it created, by the id `create` printed, never
+   by its name: a name already taken (by a container of another run, the
+   job daemon or anyone) is `name_in_use` and nothing is touched, and a
+   `create` that printed no id is `runtime_failed` and nothing is touched.
+   It then reads back what the runtime made of each setting (`container
+   inspect` of the id). A setting the runtime refused, warned that it
+   dropped, or made as something else is `isolation_unavailable` with the
+   setting's name in `detail`, and the program never starts.
 4. Starts it attached (`start --attach`). Standard output is kept up to one
    line's bound (4,096 bytes); standard error is counted and dropped, never
    copied. Past the time limit, past the line's bound on standard output or
-   past `--stderr-bytes` on standard error, the container is removed by its
-   name.
-5. Removes the container by its name whatever happened, and asks the runtime
-   whether the name is gone (`removed`).
+   past `--stderr-bytes` on standard error, the container is removed.
+5. Removes the container by its id whatever happened. It is `removed` only
+   when the removal succeeded and the runtime then says it has no such
+   container; a removal that failed or is not confirmed is `runtime_failed`
+   (`remove`), and the program's line is not relayed.
 6. Checks the line (below) and writes its own line.
 7. Removes the request directory, whatever happened (`request_cleared`),
    and the reader's scratch with it once it holds nothing else: after the
@@ -127,11 +132,11 @@ One JSON object on one line, `observation` last:
 | `env`, `job_id`, `run_id`, `attempt_id` | the request's |
 | `container` | the container's name |
 | `verdict` | the program's line's, when it is relayed; else `not_compared` |
-| `reason` | null when the line is relayed; else one of `isolation_unavailable`, `image_unavailable`, `runtime_failed`, `time_limit`, `memory_limit`, `output_over_bound`, `program_failed`, `line_inconsistent` |
+| `reason` | null when the line is relayed; else one of `isolation_unavailable`, `name_in_use`, `image_unavailable`, `runtime_failed`, `time_limit`, `memory_limit`, `output_over_bound`, `program_failed`, `line_inconsistent`, `interrupted` |
 | `detail` | a fixed word: the setting, the stream (`stdout`, `stderr`), the check, or the runtime command that failed |
 | `exit_code`, `oom_killed` | the runtime's record of the program's end, or null |
 | `stdout_bytes`, `stderr_bytes` | what the program wrote, counted |
-| `removed` | the container is gone, by its name |
+| `removed` | the container this run created is gone: removed by its id, and the runtime then said it has no such container (false when none was made) |
 | `request_cleared` | the request directory was removed after the run |
 | `dur_ms` | from start to the line |
 | `observation` | the program's line, byte for byte without its newline, when it is relayed; else null |
@@ -147,7 +152,10 @@ script that answers the runtime's command line from files and keeps a trace
 of every command), so the runner's own decisions are tested with no
 container runtime: the request directory and the scratch gone after every
 exit path that writes a line, a signal mid-run, and a directory outside the
-reader's scratch refused and left as it was.
+reader's scratch refused and left as it was; every command after `create`
+naming the created id and never the name; a name already taken and a
+`create` with no id, after which nothing is touched; a removal that failed
+or was not confirmed, never `removed`.
 
 The checks of the line (the contract fixture's line, an all-`equal` line,
 `equal` beside a `measured` stage, another run's identity, a duplicate key at

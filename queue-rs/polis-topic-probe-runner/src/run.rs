@@ -1,12 +1,18 @@
 //! One run: create the container, check every setting, start the program,
-//! hold it to its limits, read its one line, remove the container by its
-//! name, and say what happened.
+//! hold it to its limits, read its one line, remove the container, and say
+//! what happened.
 //!
 //! The runtime is driven only through its command line, with its path given
-//! and an environment of [`PASSED_TO_RUNTIME`] alone. The runner keeps
-//! nothing: the line and the counts are held in memory, the container (and
-//! its scratch, when it has any) is removed by its name whatever happened,
-//! and the runner then asks the runtime whether the name is gone.
+//! and an environment of [`PASSED_TO_RUNTIME`] alone. The runner acts only
+//! on the container it created: after a successful `create`, every command
+//! (inspect, start, remove) names the id that `create` printed, never the
+//! name. A name already taken is `name_in_use` and nothing is touched; a
+//! `create` that printed no id is `runtime_failed` and nothing is touched.
+//! The runner keeps nothing: the line and the counts are held in memory, the
+//! container (and its scratch, when it has any) is removed by its id
+//! whatever happened, and it is `removed` only when the removal succeeded
+//! and the runtime then says it has no such container. A removal that is not
+//! confirmed is `runtime_failed` (`remove`), whatever the program said.
 
 use crate::interrupt;
 use crate::isolation::{self, Plan};
@@ -161,8 +167,8 @@ fn args(words: &[&str]) -> Vec<String> {
 }
 
 /// The runtime's inspection of one container or image: its one object.
-fn inspect(plan: &Plan, what: &str, name: &str) -> Option<Value> {
-    let done = short(plan, &args(&[what, "inspect", name]));
+fn inspect(plan: &Plan, what: &str, target: &str) -> Option<Value> {
+    let done = short(plan, &args(&[what, "inspect", target]));
     if !done.ok() {
         return None;
     }
@@ -173,28 +179,25 @@ fn inspect(plan: &Plan, what: &str, name: &str) -> Option<Value> {
     }
 }
 
-/// The container, removed by its name when it goes out of scope if it was
-/// not removed before.
+/// The container this run created, by the id `create` printed; removed by
+/// that id when it goes out of scope if it was not removed before.
 struct Container<'a> {
     plan: &'a Plan,
+    id: String,
     removed: bool,
 }
 
 impl Container<'_> {
-    /// Removes the container by its name (stopping it first if it runs),
-    /// then asks the runtime whether the name is gone.
+    /// Removes the container by its id (stopping it first if it runs). It is
+    /// `removed` only when the removal succeeded and an inspection of the id
+    /// then fails because there is no such container.
     fn remove(&mut self) -> bool {
-        let _ = short(self.plan, &args(&["rm", "--force", &self.plan.name]));
-        self.removed = !short(self.plan, &args(&["container", "inspect", &self.plan.name])).ok();
+        let removal = short(self.plan, &args(&["rm", "--force", &self.id]));
+        let after = short(self.plan, &args(&["container", "inspect", &self.id]));
+        self.removed = removal.ok()
+            && !after.ok()
+            && isolation::no_such_container(&String::from_utf8_lossy(&after.stderr));
         self.removed
-    }
-}
-
-impl Drop for Container<'_> {
-    fn drop(&mut self) {
-        if !self.removed {
-            let _ = self.remove();
-        }
     }
 }
 
@@ -241,50 +244,84 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         })
         .unwrap_or_default();
 
+    // Nothing was made by a create that failed or printed no id: nothing is
+    // touched.
     let created = short(plan, &plan.create_args());
-    let mut container = Container {
-        plan,
-        removed: false,
-    };
     let message = String::from_utf8_lossy(&created.stderr).into_owned();
     if !created.ok() {
-        let mut report = if let Some(setting) = isolation::refused_setting(&message) {
+        return if isolation::name_in_use(&message) {
+            refused("name_in_use", None)
+        } else if let Some(setting) = isolation::refused_setting(&message) {
             refused("isolation_unavailable", Some(setting))
         } else if isolation::image_missing(&message) {
             refused("image_unavailable", None)
         } else {
             refused("runtime_failed", Some("create"))
         };
-        report.removed = container.remove();
-        return report;
     }
-    let setting = isolation::warned_setting(&message).or_else(|| {
-        match inspect(plan, "container", &plan.name) {
-            Some(made) => isolation::unhonoured(plan, &made, &image_env),
-            None => Some("inspect"),
+    let Some(id) = isolation::created_id(&created.stdout) else {
+        return refused("runtime_failed", Some("create"));
+    };
+    let mut container = Container {
+        plan,
+        id,
+        removed: false,
+    };
+    let mut report = with_container(
+        plan,
+        identity,
+        started,
+        &mut container,
+        &image_env,
+        &message,
+    );
+    if !container.removed {
+        let _ = container.remove();
+    }
+    report.removed = container.removed;
+    if !report.removed && report.reason.is_none() {
+        // The program's line is not relayed from a run that may have left
+        // its container behind.
+        report.verdict = "not_compared".to_owned();
+        report.observation = None;
+        report.reason = Some("runtime_failed");
+        report.detail = Some("remove");
+    }
+    report
+}
+
+/// The run of a container this run created: everything from its inspection
+/// to its line. The caller removes the container afterwards if this did not.
+fn with_container(
+    plan: &Plan,
+    identity: &Identity,
+    started: Instant,
+    container: &mut Container<'_>,
+    image_env: &[String],
+    create_message: &str,
+) -> Report {
+    let refused = |reason, detail| Report::not_compared(identity, &plan.name, reason, detail);
+    let made = inspect(plan, "container", &container.id);
+    let setting = isolation::warned_setting(create_message).or_else(|| match &made {
+        Some(made) if isolation::is_the_created(made, &container.id, &plan.name) => {
+            isolation::unhonoured(plan, made, image_env)
         }
+        _ => Some("inspect"),
     });
     if let Some(setting) = setting {
-        let mut report = refused("isolation_unavailable", Some(setting));
-        report.removed = container.remove();
-        return report;
+        return refused("isolation_unavailable", Some(setting));
     }
-
     if interrupt::raised() {
-        let mut report = refused("interrupted", None);
-        report.removed = container.remove();
-        return report;
+        return refused("interrupted", None);
     }
 
-    // Every setting is there: start the program, attached.
-    let spawned = runtime(plan, &args(&["start", "--attach", &plan.name]))
+    // Every setting is proven: start the program, attached.
+    let spawned = runtime(plan, &args(&["start", "--attach", &container.id]))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
     let Ok(mut client) = spawned else {
-        let mut report = refused("runtime_failed", Some("start"));
-        report.removed = container.remove();
-        return report;
+        return refused("runtime_failed", Some("start"));
     };
     let stdout_bytes = Arc::new(AtomicU64::new(0));
     let stderr_bytes = Arc::new(AtomicU64::new(0));
@@ -332,24 +369,21 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         thread::sleep(POLL);
     }
     if ended.is_some() {
-        // The container is removed by its name; its attached client then ends.
+        // The container is removed by its id; its attached client then ends.
         let _ = container.remove();
     }
     let _ = wait_until(&mut client, Instant::now() + CLIENT_GRACE);
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let printed = join(out);
     let _ = join(err);
-
     let state = if container.removed {
         None
     } else {
-        inspect(plan, "container", &plan.name).and_then(|c| c.get("State").cloned())
+        inspect(plan, "container", &container.id).and_then(|c| c.get("State").cloned())
     };
-    let removed = container.removed || container.remove();
     let mut report = refused("runtime_failed", Some("state"));
     report.stdout_bytes = stdout_bytes.load(Ordering::SeqCst);
     report.stderr_bytes = stderr_bytes.load(Ordering::SeqCst);
-    report.removed = removed;
     report.exit_code = state
         .as_ref()
         .and_then(|s| s.get("ExitCode"))

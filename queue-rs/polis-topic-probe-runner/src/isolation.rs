@@ -221,6 +221,39 @@ fn empty(v: &Value, path: &[&str]) -> bool {
     }
 }
 
+/// Whether a refused `create` is a name already taken: a container this run
+/// did not make, which it never touches.
+pub fn name_in_use(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("is already in use")
+}
+
+/// The container id a successful `create` printed: 64 lowercase hex
+/// digits on one line, or none.
+pub fn created_id(stdout: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let id = text.strip_suffix('\n').unwrap_or(text);
+    (id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| id.to_owned())
+}
+
+/// Whether the runtime's inspection is of the container this run created:
+/// its id and its name.
+pub fn is_the_created(container: &Value, id: &str, name: &str) -> bool {
+    container.get("Id").and_then(Value::as_str) == Some(id)
+        && container
+            .get("Name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.strip_prefix('/').unwrap_or(n) == name)
+}
+
+/// Whether the runtime's refusal of an inspection says the container does
+/// not exist (any other failure proves nothing).
+pub fn no_such_container(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("no such container") || m.contains("no such object")
+}
+
 /// The first setting the created container does not have as asked, or none.
 /// `container` is the runtime's inspection of it (one object);
 /// `image_env` the image's own environment, which is all the container may
@@ -515,6 +548,25 @@ mod tests {
             edit(&mut v);
             assert_eq!(unhonoured(&plan(), &v, &image_env()), Some(name), "{name}");
         }
+    }
+
+    #[test]
+    fn only_the_created_container_s_own_id_is_acted_on() {
+        let id = "a".repeat(64);
+        assert_eq!(created_id(format!("{id}\n").as_bytes()), Some(id.clone()));
+        assert_eq!(created_id(b"probe-test-1\n"), None);
+        assert_eq!(created_id(format!("WARNING: x\n{id}\n").as_bytes()), None);
+        assert_eq!(created_id(b""), None);
+        let made = json!({"Id": id, "Name": "/probe-test-1"});
+        assert!(is_the_created(&made, &id, "probe-test-1"));
+        assert!(!is_the_created(&made, &"b".repeat(64), "probe-test-1"));
+        assert!(!is_the_created(&json!({"Id": id}), &id, "probe-test-1"));
+        assert!(name_in_use(
+            "Error response from daemon: Conflict. The container name \"/probe-test-1\" is already in use by container \"abc\"."
+        ));
+        assert!(!name_in_use("unknown flag: --pids-limit"));
+        assert!(no_such_container("Error: No such container: abc"));
+        assert!(!no_such_container("Cannot connect to the Docker daemon"));
     }
 
     #[test]

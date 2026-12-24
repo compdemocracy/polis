@@ -218,12 +218,45 @@ impl Sim {
             .map(|l| l.split(' ').next().unwrap_or("").to_owned())
             .collect()
     }
+
+    /// Every command after create names the created id and never the name.
+    fn only_the_id_after_create(&self) {
+        for command in self.trace() {
+            if command.starts_with("create ") {
+                assert!(
+                    command.contains(&format!("--name={}", self.name)),
+                    "{command}"
+                );
+                continue;
+            }
+            assert!(
+                !command
+                    .split(' ')
+                    .any(|w| w == self.name || w == format!("/{}", self.name)),
+                "a command named the container by its name: {command}"
+            );
+            if command.starts_with("container ")
+                || command.starts_with("start ")
+                || command.starts_with("rm ")
+            {
+                assert!(command.ends_with(&id()), "{command}");
+            }
+        }
+    }
 }
 
 impl Drop for Sim {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.base);
     }
+}
+
+fn line_with(edit: impl Fn(&mut Value)) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(LINE).unwrap();
+    edit(&mut v);
+    let mut out = v.to_string().into_bytes();
+    out.push(b'\n');
+    out
 }
 
 #[test]
@@ -245,6 +278,47 @@ fn a_run_acts_on_the_created_id_and_proves_its_isolation_before_it_starts() {
             "container"
         ]
     );
+    sim.only_the_id_after_create();
+}
+
+#[test]
+fn a_name_already_taken_is_not_compared_and_nothing_is_touched() {
+    let sim = Sim::new("busy", "busy", LINE);
+    let line = sim.run();
+    assert_eq!(line["verdict"], "not_compared");
+    assert_eq!(line["reason"], "name_in_use", "{line}");
+    assert_eq!(line["removed"], false);
+    assert_eq!(sim.verbs(), ["image", "create"], "{:?}", sim.trace());
+}
+
+#[test]
+fn a_create_that_printed_no_id_touches_nothing() {
+    let sim = Sim::new("no-id", "no-id", LINE);
+    let line = sim.run();
+    assert_eq!(line["reason"], "runtime_failed", "{line}");
+    assert_eq!(line["detail"], "create");
+    assert_eq!(line["removed"], false);
+    assert_eq!(sim.verbs(), ["image", "create"], "{:?}", sim.trace());
+}
+
+#[test]
+fn a_removal_that_failed_or_was_not_confirmed_is_never_removed() {
+    for scenario in ["rm-fails", "inspect-fails"] {
+        let equal = |v: &mut Value| {
+            v["chain"] = json!({"map": "equal", "layers": "equal"});
+            v["chain_identical"] = json!({"map": true, "layers": true});
+            v["measured"] = json!(0);
+            v["verdict"] = json!("equal");
+        };
+        let sim = Sim::new(scenario, scenario, &line_with(equal));
+        let line = sim.run();
+        assert_eq!(line["removed"], false, "{scenario}: {line}");
+        assert_eq!(line["verdict"], "not_compared", "{scenario}: {line}");
+        assert_eq!(line["reason"], "runtime_failed", "{scenario}: {line}");
+        assert_eq!(line["detail"], "remove", "{scenario}: {line}");
+        assert_eq!(line["observation"], Value::Null);
+        sim.only_the_id_after_create();
+    }
 }
 
 #[test]
@@ -265,6 +339,7 @@ fn a_signal_ends_the_run_with_its_container_and_its_request_removed() {
     let line = sim.line_of(child.wait_with_output().unwrap());
     assert_eq!(line["reason"], "interrupted", "{line}");
     assert_eq!(line["removed"], true);
+    sim.only_the_id_after_create();
 }
 
 #[test]

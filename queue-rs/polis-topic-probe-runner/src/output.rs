@@ -11,15 +11,19 @@ pub const SCHEMA: &str = "polis-topic-probe-runner.line/2";
 
 /// Every reason the runner writes beside `not_compared` when the program's
 /// line is not relayed.
-pub const REASONS: [&str; 9] = [
+pub const REASONS: [&str; 10] = [
     // The runtime refused a setting, warned it dropped one, or made another:
     // the program did not run. `detail` names the setting.
     "isolation_unavailable",
+    // The container's name is taken by a container this run did not make:
+    // nothing was made, and nothing was touched.
+    "name_in_use",
     // The image is not on this host (nothing is pulled).
     "image_unavailable",
-    // The runtime's command line failed for another reason.
+    // The runtime's command line failed for another reason, or the
+    // container's removal was not confirmed (`detail` `remove`).
     "runtime_failed",
-    // The hard time limit passed: the container was removed by its name.
+    // The hard time limit passed: the container was removed.
     "time_limit",
     // The container's memory limit ended the program.
     "memory_limit",
@@ -53,8 +57,9 @@ pub struct Report {
     /// What the program wrote, in bytes (counted past the bound, never kept).
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
-    /// The container is gone: removed by its name, and the runtime no
-    /// longer knows the name.
+    /// The container this run created is gone: removed by its id, and the
+    /// runtime then said it has no such container. False when no container
+    /// was made.
     pub removed: bool,
     /// The request directory, and the scratch once it held nothing else,
     /// were removed after the run.
