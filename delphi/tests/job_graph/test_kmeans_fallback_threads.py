@@ -186,21 +186,30 @@ class KMeansFallbackThreads(unittest.TestCase):
     def setUpClass(cls):
         cls.vectors = generated_vectors()
 
-    def assert_counts(self, counts, expected, tracked, where):
-        """Every library in tracked is loaded at this point and configured at
-        expected threads."""
+    def assert_counts(self, counts, expected, where):
+        """Every library in expected (path: (pool, threads)) is loaded at this
+        point and configured at its expected threads."""
         wrong = [f'{pool} library {path} is not loaded' if path not in counts else
-                 f'{pool} library {path} is configured at {counts[path][1]} threads, not {expected}'
-                 for path, pool in sorted(tracked.items(), key=lambda item: (item[1], item[0]))
-                 if counts.get(path) != (pool, expected)]
+                 f'{pool} library {path} is configured at {counts[path][1]} threads, not {threads}'
+                 for path, (pool, threads) in sorted(expected.items(), key=lambda item: (item[1][0], item[0]))
+                 if counts.get(path) != (pool, threads)]
         if wrong:
             self.fail(f'{where}: ' + '; '.join(wrong))
 
+    @staticmethod
+    def at_threads(libraries, threads):
+        return {path: (pool, threads) for path, (pool, _) in libraries.items()}
+
     def run_recorded(self, lloyd_raises=False):
         """One fallback run with every OpenMP and BLAS library configured at
-        OUTER_THREADS around it. Returns the recorder, the libraries loaded
-        when EVōC raised (path: pool) and the layers and fit (None when the
-        Lloyd steps raised)."""
+        OUTER_THREADS around it. Returns the recorder, the counts when EVōC
+        raised (path: (pool, threads)), just before the fallback, and the
+        layers and fit (None when the Lloyd steps raised).
+
+        A library can be loaded during the run, before the fallback (another
+        OpenMP runtime, say): the fallback's limit covers every library loaded
+        when it starts, so the counts when EVōC raised are what must be one
+        inside the KMeans call and back again after it."""
         record = Recorder()
         with threadpool_limits(limits=OUTER_THREADS):
             record('caller before')
@@ -211,42 +220,43 @@ class KMeansFallbackThreads(unittest.TestCase):
             else:
                 result = run_fallback(self.vectors, record=record)
             record('caller after')
-        [before] = record.at('evoc raises')
-        tracked = {path: pool for path, (pool, _) in before.items()}
-        for pool in POOLS:
-            self.assertIn(pool, tracked.values(),
-                          f'no {pool} library loaded when EVōC raised: {before}')
         [caller_before] = record.at('caller before')
-        self.assert_counts(caller_before, OUTER_THREADS, tracked, 'before the fallback')
-        self.assert_counts(before, OUTER_THREADS, tracked, 'when EVōC raised, before the KMeans call')
-        return record, tracked, result
+        for pool in POOLS:
+            self.assertIn(pool, [p for p, _ in caller_before.values()],
+                          f'no {pool} library loaded before the fallback: {caller_before}')
+        outer = self.at_threads(caller_before, OUTER_THREADS)
+        self.assert_counts(caller_before, outer, 'before the fallback')
+        [before] = record.at('evoc raises')
+        self.assert_counts(before, outer, 'when EVōC raised, before the KMeans call')
+        return record, before, result
 
     def test_the_kmeans_call_runs_with_both_pools_at_one_thread_and_nothing_else_does(self):
-        record, tracked, (layers, fit) = self.run_recorded()
+        record, before, (layers, fit) = self.run_recorded()
+        one = self.at_threads(before, 1)
         [inside] = record.at('kmeans call')
-        self.assert_counts(inside, 1, tracked, 'inside the KMeans call')
+        self.assert_counts(inside, one, 'inside the KMeans call')
         [start] = record.at('k-means++ start')
-        self.assert_counts(start, 1, tracked, 'inside the k-means++ start')
+        self.assert_counts(start, one, 'inside the k-means++ start')
         for lloyd in record.at('lloyd'):
-            self.assert_counts(lloyd, 1, tracked, 'inside the Lloyd steps')
+            self.assert_counts(lloyd, one, 'inside the Lloyd steps')
         self.assertEqual(fit['n_threads'], 1, fit)
         wards = record.at('ward fit')
         self.assertEqual(len(wards), 2, record.points)
         for i, ward in enumerate(wards, 1):
-            self.assert_counts(ward, OUTER_THREADS, tracked, f'at Ward fit {i}')
+            self.assert_counts(ward, before, f'at Ward fit {i}')
         [after] = record.at('caller after')
-        self.assert_counts(after, OUTER_THREADS, tracked, 'after the fallback')
+        self.assert_counts(after, before, 'after the fallback')
         self.assertEqual(len(layers), 3)
         np.testing.assert_array_equal(layers[0], fit['labels'])
         self.assertEqual(sorted(np.unique(fit['labels']).tolist()), [0, 1, 2, 3, 4])
 
     def test_the_counts_are_back_after_an_error_inside_the_kmeans_call(self):
-        record, tracked, _ = self.run_recorded(lloyd_raises=True)
+        record, before, _ = self.run_recorded(lloyd_raises=True)
         [lloyd] = record.at('lloyd')
-        self.assert_counts(lloyd, 1, tracked, 'inside the Lloyd steps, before the error')
+        self.assert_counts(lloyd, self.at_threads(before, 1), 'inside the Lloyd steps, before the error')
         self.assertEqual(record.at('ward fit'), [], 'the Ward fits ran after the error')
         [after] = record.at('caller after')
-        self.assert_counts(after, OUTER_THREADS, tracked, 'after the error')
+        self.assert_counts(after, before, 'after the error')
 
     def test_two_runs_in_one_process_give_identical_labels_and_centres(self):
         _, _, (first_layers, first) = self.run_recorded()
