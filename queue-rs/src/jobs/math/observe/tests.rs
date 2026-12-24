@@ -999,13 +999,19 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
     };
 
     // A pre-admitted root starts whole; representativeness carries no history.
-    let pre_root = store::carried_facts(&mk_ctx(MathKind::Pca, root, root, 1), None, json!({}));
+    let pre_root = store::carried_facts(
+        &mk_ctx(MathKind::Pca, root, root, 1),
+        None,
+        json!({}),
+        carried::PYTHON_FIRST_TICK,
+    );
     assert_eq!(pre_root.new_mark, None);
     assert!(Stored::of(&pre_root.facts).is_whole());
     let rep = store::carried_facts(
         &mk_ctx(MathKind::Repness, cont, root, 2),
         Some(&json!({})),
         json!({"ok": true}),
+        carried::PYTHON_FIRST_TICK,
     );
     assert_eq!(rep.new_mark, None);
     assert_eq!(rep.facts, json!({"ok": true}));
@@ -1017,6 +1023,7 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
         &mk_ctx(MathKind::Pca, cont, root, 2),
         Some(&json!({"comments": 10})),
         json!({"skipped_updates": 0, "in_conv": 30}),
+        carried::PYTHON_FIRST_TICK,
     );
     assert_eq!(first.new_mark, Some(Incomplete::NotCarried));
     let mut prev_facts = first.facts;
@@ -1025,6 +1032,7 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
             &mk_ctx(MathKind::Pca, cont, root, tick),
             Some(&prev_facts),
             json!({"skipped_updates": 0, "in_conv": 30}),
+            carried::PYTHON_FIRST_TICK,
         );
         assert_eq!(
             next.new_mark, None,
@@ -1092,6 +1100,7 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
         &mk_ctx(MathKind::Pca, new_root, new_root, 11),
         Some(&prev_facts),
         json!({"comments": 12, "in_conv": 30}),
+        carried::PYTHON_FIRST_TICK,
     );
     assert_eq!(reseed.new_mark, None);
     let mut c: Carried = serde_json::from_value(reseed.facts[carried::KEY].clone()).unwrap();
@@ -1106,6 +1115,7 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
             ),
             Some(&json!({carried::KEY: serde_json::to_value(&c).unwrap()})),
             json!({"skipped_updates": 0, "in_conv": 30}),
+            carried::PYTHON_FIRST_TICK,
         );
         assert_eq!(next.new_mark, None);
         c = Stored::of(&next.facts).present().unwrap();

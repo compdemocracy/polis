@@ -201,6 +201,11 @@ struct Db {
     su: Client,
     /// Where the worker connects instead of the server itself.
     through: Option<String>,
+    /// The `math_tick` these updates give Python's first update, which each
+    /// math job daemon made here is told (`math::Worker::python_first_tick`): the vw
+    /// recordings are numbered from 1 (`Replay::python_writes`), the stepped
+    /// recording from 0, the engine's own counter (`Replay::stepped`).
+    first_tick: i64,
 }
 
 impl Db {
@@ -224,6 +229,7 @@ impl Db {
             name,
             su,
             through: None,
+            first_tick: 1,
         }
     }
 
@@ -255,7 +261,9 @@ impl Db {
             Load::Ready(c) => *c,
             Load::Disabled => panic!("disabled"),
         };
-        math::start(&cfg, steps).unwrap_or_else(|e| panic!("{e:?}"))
+        let mut w = math::start(&cfg, steps).unwrap_or_else(|e| panic!("{e:?}"));
+        w.python_first_tick(self.first_tick);
+        w
     }
 
     /// Every vote, stored through the convention, one statement each (the
@@ -428,6 +436,7 @@ impl Replay {
             .map(|t| t["document"].clone())
             .collect();
         let mut db = Db::new();
+        db.first_tick = if own_cuts { 0 } else { 1 };
         let votes = export_votes(votes_csv);
         db.store_votes(&votes);
         let cuts = if own_cuts {
@@ -808,7 +817,10 @@ fn five_updates_in_productions_order_with_moderation_and_none_differs() {
 
 /// Python's restart before update `at`: that update's line carries the
 /// re-seed as rebuilt, every later one within the window too, and no line
-/// differs.
+/// differs. The chain seeded again as rebuilt starts from Python's document
+/// of the update its restart computed, not cold with Python at the
+/// conversation's first update, so every line of it names
+/// `alternatives_unseeded` and past the window agrees only in part.
 fn restart(recording: &str, at: usize) {
     let mut r = Replay::new(recording);
     let updates = r.documents.len();
@@ -829,8 +841,19 @@ fn restart(recording: &str, at: usize) {
         // restart explains no difference in the in-conversation set.
         assert!(!reasons.contains(&"restart_small_conversation".to_owned()));
         assert_eq!(line["in_conv_equal"], true);
+        assert_eq!(
+            reasons.contains(&"alternatives_unseeded".to_owned()),
+            tick >= at,
+            "update {tick}: {reasons:?}"
+        );
         if since > WINDOW {
-            assert_eq!(line["verdict"], "agrees", "update {tick}: {line}");
+            let agrees = if tick >= at {
+                "agrees_in_part"
+            } else {
+                "agrees"
+            };
+            assert_eq!(line["verdict"], agrees, "update {tick}: {line}");
+            assert_eq!(line["judged"], 1, "update {tick}: {line}");
         }
     }
     assert_ne!(lines[at - 2]["chain"], lines[at - 1]["chain"]);
@@ -3104,8 +3127,10 @@ fn a_kmeans_chain_started_late_whose_pca_roots_gap_is_past_the_reads_bound_leave
             let line = r.update(tick, |_| {});
             let reasons = names(&line, "window_reasons");
             assert!(reasons.contains(&"gap_not_found".to_owned()), "{line}");
+            // Begun after its PCA chain's first update, so from Python's
+            // document of a warm state: `alternatives_unseeded` too.
             assert!(
-                !reasons.contains(&"alternatives_unseeded".to_owned()),
+                reasons.contains(&"alternatives_unseeded".to_owned()),
                 "{line}"
             );
             assert_ne!(line["verdict"], "agrees", "{line}");
@@ -3577,7 +3602,8 @@ fn keep_one_retention_over_70_updates_with_new_seeds_holds_one_result_per_kind()
 /// chain's components), counts no update passed over, and its k-means chain
 /// carries no `alternatives_unseeded` fact; it carries `reseeded_warm`
 /// from 38 on (Python's document of a warm state), so its lines name the
-/// reason `alternatives_unseeded` all the same.
+/// reason `alternatives_unseeded` all the same. So does the first chain,
+/// at 36 and 37: it began after Python's first update (0).
 #[test]
 fn a_seed_where_the_row_orders_part_with_no_update_passed_over_runs_its_update() {
     let mut r = Replay::stepped();
@@ -3599,11 +3625,7 @@ fn a_seed_where_the_row_orders_part_with_no_update_passed_over_runs_its_update()
             None,
             "update {u}"
         );
-        assert_eq!(
-            facts.get(observe::RESEEDED_WARM).is_some(),
-            u >= 38,
-            "update {u}"
-        );
+        assert_eq!(facts[observe::RESEEDED_WARM], true, "update {u}");
     }
 }
 
@@ -4034,6 +4056,157 @@ fn a_chain_from_a_cold_start_at_the_first_update_still_judges_k() {
         assert_eq!(line["judged"], 1, "{line}");
         assert_eq!(line["k_rust"], line["k_python"], "{line}");
     }
+}
+
+/// Every k-means result at and after update `from` carries `reseeded_warm`,
+/// and every line from `from` names `alternatives_unseeded`; past the
+/// window none says `agrees` or `differs` and none leaves k unexplained. The
+/// lines past the window.
+fn k_unjudged_from(r: &mut Replay, lines: &[Value], from: i64) -> Vec<Value> {
+    let mut past = vec![];
+    for line in lines {
+        let tick = line["math_tick"].as_i64().unwrap();
+        if tick < from {
+            continue;
+        }
+        let facts = r.db.result(MathKind::Kmeans, tick).facts;
+        assert_eq!(facts[observe::RESEEDED_WARM], true, "{line}");
+        assert_eq!(facts.get(observe::ALTERNATIVES_UNSEEDED), None, "{line}");
+        let pca = r.db.result(MathKind::Pca, tick).facts;
+        assert_eq!(pca.get(observe::RESEEDED_WARM), None, "{line}");
+        assert!(
+            names(line, "window_reasons").contains(&"alternatives_unseeded".to_owned()),
+            "{line}"
+        );
+        assert!(
+            !names(line, "unexplained").contains(&"k".to_owned()),
+            "{line}"
+        );
+        if line["updates_since_seed"].as_i64().unwrap() > WINDOW as i64 {
+            assert_eq!(
+                names(line, "window_reasons"),
+                ["alternatives_unseeded"],
+                "{line}"
+            );
+            assert_ne!(line["verdict"], "agrees", "{line}");
+            assert_ne!(line["verdict"], "differs", "{line}");
+            past.push(line.clone());
+        }
+    }
+    past
+}
+
+/// (a) A first chain begun after Python's first update: Python wrote updates
+/// 1 and 2 before the worker followed the conversation, so the chains' first
+/// jobs are at update 3, from Python's document of a running state. Nothing
+/// was reseeded and nothing passed over, but k is judged on no line: past the
+/// window every line agrees only in part. The build before this judged k
+/// there (`agrees`, judged, no reason).
+#[test]
+fn a_first_chain_begun_after_pythons_first_update_leaves_k_unjudged() {
+    let mut r = Replay::new(KSWITCH);
+    r.python_writes(1, |_| {});
+    r.python_writes(2, |_| {});
+    let lines = r.run(3, r.documents.len());
+    assert_eq!(
+        names(&lines[0], "window_reasons")[0],
+        "seeded",
+        "{}",
+        lines[0]
+    );
+    let (m, _) = r.db.bound(MathKind::Kmeans, 3);
+    assert_eq!(
+        (m.reseed, m.skipped_updates, m.capture.math_tick),
+        (None, 0, 3)
+    );
+    assert_eq!(
+        observe::carried::KmeansStart::of(&m, 1),
+        observe::carried::KmeansStart::AfterPythonsFirstUpdate
+    );
+    for line in &lines {
+        assert_eq!(line["chain"], lines[0]["chain"], "{line}");
+    }
+    let past = k_unjudged_from(&mut r, &lines, 3);
+    assert!(!past.is_empty());
+    for line in &past {
+        assert_eq!(line["verdict"], "agrees_in_part", "{line}");
+        assert_eq!(line["judged"], 1, "{line}");
+    }
+}
+
+/// (b) A chain seeded again because its history was not whole: the results of
+/// update 3 lose their carried histories, so the due rule seeds every chain
+/// again at update 4, with no class (the path a tick that went down takes).
+/// The new k-means chain starts from Python's document of update 4, a running
+/// state, and past the window it chooses another k than Python: k is judged
+/// on no line of it. The build before this judged k there (updates 9 and 10,
+/// `differs`, judged, k unexplained).
+#[test]
+fn a_chain_seeded_again_because_its_history_was_not_whole_leaves_k_unjudged() {
+    let mut r = Replay::new(KSWITCH);
+    let first = r.run(1, 3);
+    assert_eq!(strip_carried(&mut r.db, "true"), 6);
+    r.whole_from = 4;
+    let lines = r.run(4, r.documents.len());
+    let (m, _) = r.db.bound(MathKind::Kmeans, 4);
+    assert_eq!((m.reseed, m.skipped_updates), (None, 0));
+    let up = m.upstream.as_ref().unwrap();
+    assert_eq!(up.job_id, up.root_job_id, "at its PCA chain's first job");
+    assert_eq!(
+        observe::carried::KmeansStart::of(&m, 1),
+        observe::carried::KmeansStart::AfterPythonsFirstUpdate
+    );
+    for line in &first {
+        let tick = line["math_tick"].as_i64().unwrap();
+        let facts = r.db.result(MathKind::Kmeans, tick).facts;
+        assert_eq!(facts.get(observe::RESEEDED_WARM), None, "{line}");
+    }
+    let past = k_unjudged_from(&mut r, &lines, 4);
+    assert_eq!(past.len(), 2, "updates 9 and 10");
+    // The chain chooses another k than Python there: the difference is the
+    // history its seed lacks, not a finding.
+    assert!(
+        past.iter().any(|l| l["k_rust"] != l["k_python"]),
+        "{past:?}"
+    );
+}
+
+/// (c) A k-means chain begun after its PCA chain's first update, with no gap
+/// behind that root: the PCA of updates 1 and 2 runs alone, so the k-means
+/// chain's first job is at update 2, bound to the PCA chain's second job
+/// (the PCA root at 1 completed no seed, so nothing is counted). It starts
+/// from Python's document of update 2, a running state, and past the window
+/// it chooses another k than Python: k is judged on no line of it. The build
+/// before this judged k there (`differs`, judged, k unexplained).
+#[test]
+fn a_kmeans_chain_begun_after_its_pca_chains_first_update_leaves_k_unjudged() {
+    let mut r = Replay::new(KSWITCH);
+    pca_alone(&mut r, 1);
+    pca_alone(&mut r, 2);
+    let before = r.lines.lock().unwrap().len();
+    drive(&mut r.w, &settings(&[ZID]), 2);
+    let mut lines: Vec<Value> = r.lines.lock().unwrap()[before..]
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["math_tick"], 2, "{}", lines[0]);
+    let (m, _) = r.db.bound(MathKind::Kmeans, 2);
+    assert_eq!((m.reseed, m.skipped_updates), (None, 0));
+    assert!(!m.completes_a_seed());
+    let up = m.upstream.as_ref().unwrap();
+    assert_ne!(up.job_id, up.root_job_id, "after its PCA chain's first job");
+    assert_eq!(
+        observe::carried::KmeansStart::of(&m, 1),
+        observe::carried::KmeansStart::AfterItsPcaChain
+    );
+    lines.extend(r.run(3, r.documents.len()));
+    let past = k_unjudged_from(&mut r, &lines, 2);
+    assert!(!past.is_empty());
+    assert!(
+        past.iter().any(|l| l["k_rust"] != l["k_python"]),
+        "{past:?}"
+    );
 }
 
 /// On a chain begun by an ordinary reseed (update 4, the rows parted with no

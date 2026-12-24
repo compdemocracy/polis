@@ -252,20 +252,119 @@ pub fn alternatives_unseeded(ctx: &JobContext, previous: Option<&Value>) -> bool
     previous.is_some_and(|p| p[ALTERNATIVES_UNSEEDED] == true)
 }
 
+/// The `math_tick` Python gives a conversation's first update: its
+/// counter's first value (`math_ticks.math_tick` defaults to 0, and a
+/// conversation's first `increment_math_tick` inserts the row with it; a
+/// restart of Python does not reset it). A k-means chain is cold only when
+/// its first job is at that update ([`KmeansStart::Cold`]).
+pub const PYTHON_FIRST_TICK: i64 = 0;
+
+/// How a k-means chain began, read from its first job's manifest alone.
+/// Every way a chain can start lands in exactly one of these, and only
+/// [`KmeansStart::Cold`] began with Python, from nothing, at the
+/// conversation's first update: every other chain's first job starts from
+/// Python's document of a state that was already running, which holds
+/// neither the groupings of the k not chosen nor the smoother's count, so
+/// its k, groups and group centres are never judged ([`RESEEDED_WARM`]).
+///
+/// The starts, by where they are decided: the due rule's new roots
+/// (`due::decide`: no chain for the key, a chain that ended, a newest job
+/// that died or is gone, a tick that went down, a newest result without a
+/// whole history) bind no class, so they are `Cold`,
+/// `AfterPythonsFirstUpdate` or `AfterItsPcaChain` by the update and the
+/// PCA job they are bound to; the admission's new seeds bind a class
+/// (`Parted`, `Rebuilt`) or complete a seed after a gap (`AfterAGap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KmeansStart {
+    /// At Python's first update, bound to its PCA chain's first job, with no
+    /// class and nothing passed over.
+    Cold,
+    /// No class, bound to its PCA chain's first job, at an update after
+    /// Python's first: a first chain begun after Python's first update, or
+    /// one seeded again because a history was not whole, a job died, the
+    /// tick went down or the chain ended.
+    AfterPythonsFirstUpdate,
+    /// No class, bound to a PCA job that is not its PCA chain's first: the
+    /// k-means chain began after its PCA chain's first update.
+    AfterItsPcaChain,
+    /// Seeded again as parted with no update passed over.
+    Parted,
+    /// Seeded again as rebuilt.
+    Rebuilt,
+    /// Seeded again after updates passed over: it completes Python's
+    /// document of its update (`Manifest::completes_a_seed`). A first job
+    /// that counts updates passed over with no class, which no admission
+    /// writes, is read so too.
+    AfterAGap,
+}
+
+impl KmeansStart {
+    /// Of a chain's first k-means job's manifest, with `first_tick` the
+    /// update Python numbers first ([`PYTHON_FIRST_TICK`]). Every field of
+    /// the manifest is named and the class is matched with no wildcard, so
+    /// a field or a class added to the manifest does not compile until it
+    /// is classified here.
+    pub fn of(m: &Manifest, first_tick: i64) -> Self {
+        let Manifest {
+            schema: _,
+            kind: _,
+            zid: _,
+            math_env: _,
+            chain_key: _,
+            capture,
+            upstream,
+            previous: _,
+            seed: _,
+            skipped_updates,
+            storage_agree: _,
+            reseed,
+            pca_start: _,
+        } = m;
+        if m.completes_a_seed() || *skipped_updates != 0 {
+            return Self::AfterAGap;
+        }
+        match reseed {
+            Some(Reseed::Parted) => return Self::Parted,
+            Some(Reseed::Rebuilt) => return Self::Rebuilt,
+            None => {}
+        }
+        if !upstream.as_ref().is_some_and(|u| u.job_id == u.root_job_id) {
+            return Self::AfterItsPcaChain;
+        }
+        if capture.math_tick != first_tick {
+            return Self::AfterPythonsFirstUpdate;
+        }
+        Self::Cold
+    }
+
+    /// Whether the chain started from Python's document of a running state:
+    /// every start but [`Self::Cold`].
+    pub fn is_warm(self) -> bool {
+        match self {
+            Self::Cold => false,
+            Self::AfterPythonsFirstUpdate
+            | Self::AfterItsPcaChain
+            | Self::Parted
+            | Self::Rebuilt
+            | Self::AfterAGap => true,
+        }
+    }
+}
+
 /// Whether the k-means result a job is about to store carries the fact
-/// [`RESEEDED_WARM`]: its chain's first job was seeded again as parted with
-/// no update passed over (its own manifest, at the chain's first job: the
-/// class `parted`, and no seed completed), or the result it continued from
-/// carries it, as its step bound it. A chain's very first job (no class) and
-/// one seeded again as rebuilt (Python's state started cold too) do not. In
-/// memory only: no statement, never an error.
-pub fn reseeded_warm(ctx: &JobContext, previous: Option<&Value>) -> bool {
+/// [`RESEEDED_WARM`]: its chain's first job did not start cold with Python
+/// at the conversation's first update ([`KmeansStart::is_warm`], from its
+/// own manifest, with `first_tick` the update Python numbers first; a
+/// manifest that does not parse is read as warm), or the result it
+/// continued from carries it, as its step bound it. In memory only: no
+/// statement, never an error.
+pub fn reseeded_warm(ctx: &JobContext, previous: Option<&Value>, first_tick: i64) -> bool {
     if ctx.kind() != MathKind::Kmeans {
         return false;
     }
     if ctx.job_id() == ctx.root_job_id() {
         return Manifest::parse(ctx.manifest())
-            .is_ok_and(|m| m.reseed == Some(Reseed::Parted) && !m.completes_a_seed());
+            .map_or(true, |m| KmeansStart::of(&m, first_tick).is_warm());
     }
     previous.is_some_and(|p| p[RESEEDED_WARM] == true)
 }

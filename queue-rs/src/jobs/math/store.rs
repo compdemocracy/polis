@@ -1788,14 +1788,21 @@ pub fn carries(kind: MathKind) -> bool {
 /// over, `observe::ALTERNATIVES_UNSEEDED` (`carried::alternatives_unseeded`;
 /// the step sets it itself when it read it again from the chain's first
 /// manifest, `steps`), and for a k-means result of a chain whose first job
-/// was seeded again as parted with no update passed over,
-/// `observe::RESEEDED_WARM` (`carried::reseeded_warm`), and the mark it
+/// did not start cold with Python at the conversation's first update (with
+/// `first_tick` the update Python numbers first,
+/// `carried::PYTHON_FIRST_TICK`), `observe::RESEEDED_WARM`
+/// (`carried::reseeded_warm`), and the mark it
 /// carries when that mark is new; any other kind's as they are. `previous` is
 /// the facts of the result the job continued from, as its step bound them
 /// ([`keeping_the_bound`]); none for a chain's first job. In memory: no
 /// statement, never a failure. The steps' facts themselves are kept as they
 /// were given.
-pub fn carried_facts(ctx: &JobContext, previous: Option<&Value>, facts: Value) -> CarriedFacts {
+pub fn carried_facts(
+    ctx: &JobContext,
+    previous: Option<&Value>,
+    facts: Value,
+    first_tick: i64,
+) -> CarriedFacts {
     if !carries(ctx.kind) || !facts.is_object() {
         return CarriedFacts {
             facts,
@@ -1804,7 +1811,7 @@ pub fn carried_facts(ctx: &JobContext, previous: Option<&Value>, facts: Value) -
     }
     let (history, new_mark) = carried::build(ctx, previous, &facts);
     let unseeded = carried::alternatives_unseeded(ctx, previous);
-    let warm = carried::reseeded_warm(ctx, previous);
+    let warm = carried::reseeded_warm(ctx, previous, first_tick);
     let mut facts = facts;
     if let (Some(object), Ok(value)) = (facts.as_object_mut(), serde_json::to_value(&history)) {
         object.insert(carried::KEY.to_owned(), value);

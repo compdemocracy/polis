@@ -374,6 +374,9 @@ pub struct Worker {
     settle_wait: Duration,
     /// Conversation of the most recent confirmed math job success in `pass()`.
     last_succeeded_math: Option<i32>,
+    /// The `math_tick` Python gives a conversation's first update
+    /// (`observe::carried::PYTHON_FIRST_TICK`).
+    python_first_tick: i64,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -441,6 +444,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         after_commit: None,
         settle_wait: store::SETTLE_WAIT,
         last_succeeded_math: None,
+        python_first_tick: observe::carried::PYTHON_FIRST_TICK,
         cfg: cfg.clone(),
     })
 }
@@ -468,6 +472,13 @@ impl Worker {
     /// this worker: what a pass took beyond it is counted as database time.
     pub fn computing(&self) -> Duration {
         self.computing
+    }
+
+    /// The `math_tick` Python gave the conversation's first update, for a
+    /// replay of Python's documents numbered from another value than Python's
+    /// own counter (`observe::carried::PYTHON_FIRST_TICK`, the default).
+    pub fn python_first_tick(&mut self, tick: i64) {
+        self.python_first_tick = tick;
     }
 
     /// Sends the comparison's lines (`observe`) to `to` in place of standard
@@ -774,7 +785,12 @@ impl Worker {
             Ok(out) => {
                 // The comparison's history, in memory, from the predecessor
                 // the step bound: no statement, and never a failure.
-                let carried = store::carried_facts(&ctx, previous.as_ref(), out.facts);
+                let carried = store::carried_facts(
+                    &ctx,
+                    previous.as_ref(),
+                    out.facts,
+                    self.python_first_tick,
+                );
                 became = carried.new_mark;
                 let out = Output {
                     facts: carried.facts,
