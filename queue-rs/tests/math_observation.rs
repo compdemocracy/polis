@@ -2578,6 +2578,95 @@ fn a_kmeans_chain_started_late_under_a_pca_chain_seeded_after_a_gap_carries_the_
     }
 }
 
+/// The k-means chain alone seeded again after an update it passed over
+/// (update 1 followed, the PCA alone at 2 and 3, then the k-means at 3), and
+/// Python's update 4 written with its PCA centre, a component and a base
+/// cluster's centre changed. The PCA chain's own seed (update 1) is still in
+/// its window and explains the component and, through it, the base
+/// cluster's centre; nothing explains the centre, a mean of votes. The line
+/// is `differs` and judged: on a chain seeded after a gap no reason takes a
+/// whole line's judgment away (the build before this left it unjudged).
+#[test]
+fn a_centre_no_reason_explains_is_judged_beside_the_pca_chains_older_seed() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 1);
+    r.cut = true;
+    pca_alone(&mut r, 2);
+    pca_alone(&mut r, 3);
+    let before = r.lines.lock().unwrap().len();
+    drive(&mut r.w, &settings(&[ZID]), 2);
+    let seed: Value = serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap();
+    assert_eq!(
+        (&seed["math_tick"], &seed["verdict"]),
+        (&json!(3), &json!("seed")),
+        "{seed}"
+    );
+    let line = r.update(4, |d| {
+        d["pca"]["center"][0] = json!(0.987_654);
+        d["pca"]["comps"][1][0] = json!(0.987_654);
+        d["base-clusters"]["x"][0] = json!(99.0);
+    });
+    assert_eq!(
+        names(&line, "window_reasons"),
+        ["seeded", "alternatives_unseeded"],
+        "{line}"
+    );
+    assert_eq!(
+        names(&line, "differing"),
+        ["pca_center", "pca_comps", "base_centers"],
+        "{line}"
+    );
+    assert_eq!(names(&line, "unexplained"), ["pca_center"], "{line}");
+    assert_eq!(line["verdict"], "differs", "{line}");
+    assert_eq!(line["judged"], 1, "{line}");
+}
+
+/// The stepped biodiversity recording from update 25, the PCA alone at 26
+/// and 27 and the k-means chain alone seeded again at 27 after update 26
+/// passed over; Python's update 28 written with two participants exchanged
+/// between base clusters. The PCA chain's seed at 25 is still in its window,
+/// but the k-means chain started from Python's own state at 27, and the PCA
+/// at 28 is Python's: nothing explains the base clusters. The line is
+/// `differs` and judged (the build before this said `differs_in_window`).
+#[test]
+fn base_clusters_apart_after_a_kmeans_seed_after_a_gap_are_judged() {
+    let mut r = Replay::stepped();
+    r.cut = true;
+    r.engine_writes(25);
+    drive(&mut r.w, &settings(&[ZID]), 3);
+    for u in [26, 27] {
+        pca_alone_by(&mut r, u, Replay::engine_writes);
+    }
+    let before = r.lines.lock().unwrap().len();
+    drive(&mut r.w, &settings(&[ZID]), 2);
+    let seed: Value = serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap();
+    assert_eq!(
+        (&seed["math_tick"], &seed["verdict"]),
+        (&json!(27), &json!("seed")),
+        "{seed}"
+    );
+    let mut d = r.documents[28].clone();
+    let members = d["base-clusters"]["members"].as_array_mut().unwrap();
+    let wide: Vec<usize> = (0..members.len())
+        .filter(|&i| members[i].as_array().unwrap().len() > 1)
+        .collect();
+    let p = members[wide[0]][0].clone();
+    members[wide[0]][0] = members[wide[1]][0].clone();
+    members[wide[1]][0] = p;
+    r.db.python_document(28, r.cuts[28], &d);
+    let before = r.lines.lock().unwrap().len();
+    drive(&mut r.w, &settings(&[ZID]), 3);
+    let line: Value = serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap();
+    assert_eq!(line["math_tick"], 28, "{line}");
+    assert_eq!(line["participants_in_another_base_cluster"], 2, "{line}");
+    assert!(
+        names(&line, "unexplained").contains(&"base_clusters".to_owned()),
+        "{line}"
+    );
+    assert_eq!(line["verdict"], "differs", "{line}");
+    assert_eq!(line["judged"], 1, "{line}");
+}
+
 /// Update `tick`'s PCA alone, through a worker of its own, so that no pass
 /// admits a k-means or representativeness job on its way.
 fn pca_alone(r: &mut Replay, tick: usize) {

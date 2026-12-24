@@ -63,10 +63,13 @@
 //!
 //! **A judged update** (`"judged":1`, [`Judged::is_judged`]) is one that can be
 //! counted as evidence: `agrees` or `differs`, at least one update after the
-//! seed, and no reason in `window_reasons`, except that a `differs` whose
-//! only reason is `alternatives_unseeded` is judged: that reason explains k,
-//! the groups and what follows from them, and whatever else differs (the PCA,
-//! the base clusters) is unexplained by it. The reason is the k-means
+//! seed, and no reason in `window_reasons`, except on a chain seeded after
+//! updates passed over (`alternatives_unseeded`), where no reason takes the
+//! whole line's judgment away: that reason explains k, the groups and what
+//! follows from them, each other reason the fields it covers, and a
+//! `differs` there (in the PCA, the base clusters, any field none of them
+//! explains) is judged. There a reason the PCA chain's facts give covers no
+//! k-means field directly: the k-means chain started from Python's own state. The reason is the k-means
 //! results' own fact ([`ALTERNATIVES_UNSEEDED`]), carried from result to
 //! result beside the history. A conversation whose updates come
 //! faster than its chains follow is seeded again and again and may never have
@@ -98,8 +101,8 @@ use super::steps::RunRecord;
 use super::store::{self, ChainKey, JobContext, ResultRow};
 use crate::math::capture::Capture;
 use crate::math::compare::{
-    Chain, Compared, Field, Held, PythonUpdate, Reason, RustUpdate, compare, in_conv_can_move,
-    unexplained,
+    Chain, Compared, Field, Held, KMEANS_FIELDS, PythonUpdate, Reason, RustUpdate, compare,
+    in_conv_can_move, unexplained,
 };
 use polis_pca_kmeans::kmeans::IN_CONV_GREEDY_N;
 use polis_pca_kmeans::smoother::GROUP_K_BUFFER;
@@ -315,6 +318,18 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
         Some(Reseed::Rebuilt) => Reason::ReseededRebuilt,
         Some(Reseed::Parted) => Reason::ReseededParted,
     };
+    // A k-means chain seeded after updates passed over started from Python's
+    // own state of its first update, whatever the PCA chain above it did
+    // before: a reason the PCA chain's facts give (its own older seed, its
+    // row order, its history) covers no k-means field of it directly. A
+    // k-means field that differs because a PCA field differs is explained
+    // through that field (`Field::computed_from`), and only then.
+    let by = |chain: Chain, mut covered: BTreeSet<Field>| {
+        if chain == Chain::Pca && kmeans.alternatives_unseeded {
+            covered.retain(|f| !KMEANS_FIELDS.contains(f));
+        }
+        covered
+    };
     for (chain, past, recent) in [
         (Chain::Pca, pca, &pca_recent),
         (Chain::Kmeans, kmeans, &kmeans_recent),
@@ -327,7 +342,7 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
             (past.skipped_since_seed > 0, Reason::SkippedSinceSeed),
         ] {
             if holds {
-                hold(reason, reason.covers(chain, can_move));
+                hold(reason, by(chain, reason.covers(chain, can_move)));
             }
         }
     }
@@ -343,7 +358,7 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     for (chain, past) in [(Chain::Pca, pca), (Chain::Kmeans, kmeans)] {
         if past.history_incomplete {
             let reason = Reason::HistoryIncomplete;
-            hold(reason, reason.covers(chain, can_move));
+            hold(reason, by(chain, reason.covers(chain, can_move)));
         }
     }
     if kmeans.alternatives_unseeded {
@@ -356,7 +371,7 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
         // which the seed gave.
         hold(
             Reason::SkippedUpdates,
-            Reason::Seeded.covers(Chain::Pca, false),
+            by(Chain::Pca, Reason::Seeded.covers(Chain::Pca, false)),
         );
     }
     held
@@ -692,19 +707,17 @@ impl Judged {
 
     /// Whether this update says something about the engines that no seed and no
     /// other reason had a part in: `agrees` or `differs`, at least one update
-    /// after the seed, and no reason, except that a `differs` stays judged
-    /// when the only reason is `alternatives_unseeded`: it explains k, the
-    /// groups and what follows from them and nothing else, so what still
-    /// differs is unexplained by it.
+    /// after the seed, and no reason. On a chain seeded after updates passed
+    /// over (`alternatives_unseeded` holds) no reason takes the whole line's
+    /// judgment away: each reason explains the fields it covers and nothing
+    /// else, so a `differs` there (a field no reason explains) is judged,
+    /// whatever else holds.
     pub fn is_judged(&self) -> bool {
         let verdict = self.verdict();
-        let only_unseeded = self
-            .reasons
-            .keys()
-            .all(|r| *r == Reason::AlternativesUnseeded);
+        let unseeded = self.reasons.contains_key(&Reason::AlternativesUnseeded);
         [VERDICTS[0], VERDICTS[3]].contains(&verdict)
             && self.updates_since_seed >= 1
-            && (self.reasons.is_empty() || (verdict == VERDICTS[3] && only_unseeded))
+            && (self.reasons.is_empty() || (verdict == VERDICTS[3] && unseeded))
     }
 }
 

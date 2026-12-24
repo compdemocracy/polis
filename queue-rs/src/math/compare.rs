@@ -119,7 +119,14 @@
 //!   representativeness), and nothing else: a `differs` in the PCA, the base
 //!   clusters, the in-conversation set or any other field stays unexplained,
 //!   and such a line is still judged (`jobs::math::observe`,
-//!   `Judged::is_judged`). A line where nothing differs is not judged.
+//!   `Judged::is_judged`), whatever other reason holds: no reason takes a
+//!   whole line's judgment away on such a chain. Nor does an older seed of
+//!   the PCA chain above it (a PCA chain seeded before the k-means chain's
+//!   gap, still in its window) excuse a k-means field there: the k-means
+//!   chain started from Python's own state, so a reason the PCA chain's facts
+//!   give covers the PCA chain's own fields only, and a k-means field is
+//!   explained through them (`Field::computed_from`). A line where nothing
+//!   differs is not judged.
 //! - The consensus rank is `p-success * p-test`; an x86 Python may order
 //!   exactly tied entries otherwise (`polis_pca_kmeans::repness`, "No
 //!   floating-point sum"). Another comment, or other counts, is never a tie.
