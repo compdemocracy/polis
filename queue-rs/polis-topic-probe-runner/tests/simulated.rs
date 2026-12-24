@@ -20,6 +20,32 @@ const PROGRAM: &str = "/opt/compare/polis-topic-compare";
 /// The mark of the reader's scratch, and its bytes.
 const MARK: &str = ".polis-topic-probe-scratch";
 const MARK_TEXT: &str = "polis-topic-probe.scratch/1\n";
+/// The isolation properties the runner promises and proves, by name: the
+/// fixed set on its line. No private user namespace among them.
+const PROVEN: [&str; 21] = [
+    "network",
+    "read-only",
+    "user",
+    "cap-drop",
+    "privileged",
+    "no-new-privileges",
+    "ipc",
+    "cgroupns",
+    "pid-namespace",
+    "cpus",
+    "memory",
+    "memory-swap",
+    "pids-limit",
+    "tmpfs",
+    "mount",
+    "devices",
+    "log-driver",
+    "entrypoint",
+    "stdin",
+    "environment",
+    "ports",
+];
+
 /// Held while the stand-in runtime is written and while any process is
 /// started: a process started while another test's thread holds that file
 /// open for writing would keep it open, and the runtime could not then be
@@ -266,6 +292,14 @@ fn a_run_acts_on_the_created_id_and_proves_its_isolation_before_it_starts() {
     assert_eq!(line["verdict"], "measured", "{line}");
     assert_eq!(line["reason"], Value::Null);
     assert_eq!(line["removed"], true);
+    let proven: Vec<&str> = line["isolation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(proven, PROVEN);
+    assert!(!proven.iter().any(|p| p.starts_with("userns")));
     assert_eq!(
         sim.verbs(),
         [
@@ -299,6 +333,35 @@ fn a_create_that_printed_no_id_touches_nothing() {
     assert_eq!(line["detail"], "create");
     assert_eq!(line["removed"], false);
     assert_eq!(sim.verbs(), ["image", "create"], "{:?}", sim.trace());
+}
+
+#[test]
+fn an_inspection_without_its_pid_and_user_namespace_fields_never_starts_the_program() {
+    let sim = Sim::new("omitted", "line", LINE);
+    sim.made(|v| {
+        let host = v["HostConfig"].as_object_mut().unwrap();
+        host.remove("PidMode");
+        host.remove("UsernsMode");
+    });
+    let line = sim.run();
+    assert_eq!(line["reason"], "isolation_unavailable", "{line}");
+    assert_eq!(line["detail"], "pid-namespace");
+    assert_eq!(line["isolation"], json!([]));
+    assert_eq!(line["removed"], true);
+    assert!(
+        !sim.verbs().iter().any(|v| v == "start"),
+        "{:?}",
+        sim.trace()
+    );
+    sim.only_the_id_after_create();
+    // An inspection of another container than the one created proves
+    // nothing either.
+    let sim = Sim::new("other", "line", LINE);
+    sim.made(|v| v["Id"] = json!("d".repeat(64)));
+    let line = sim.run();
+    assert_eq!(line["reason"], "isolation_unavailable", "{line}");
+    assert_eq!(line["detail"], "inspect");
+    assert!(!sim.verbs().iter().any(|v| v == "start"));
 }
 
 #[test]

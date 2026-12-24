@@ -12,11 +12,23 @@
 //! The settings: no network (`--network=none`); a read-only root; the request
 //! directory mounted read-only at [`MOUNT_TARGET`] as the only mount; a user
 //! that is not root; every capability dropped; no privilege gain; no IPC
-//! namespace shared and no `/dev/shm`; a private cgroup namespace; limits on
-//! CPU, memory (with no swap beyond it) and process count; scratch either
-//! none or a size-capped `tmpfs` at [`SCRATCH_TARGET`]; no log kept by the
-//! runtime; no image pulled; no environment variable passed, no socket, no
-//! device and no secret mounted.
+//! namespace shared and no `/dev/shm`; a private cgroup namespace; a private
+//! PID namespace; limits on CPU, memory (with no swap beyond it) and process
+//! count; scratch either none or a size-capped `tmpfs` at
+//! [`SCRATCH_TARGET`]; no log kept by the runtime; no image pulled; no
+//! environment variable passed, no socket, no device and no secret mounted.
+//!
+//! Each is proven by the inspection, affirmatively: a field the runtime
+//! always reports must be there and say the setting; a field that is
+//! missing is no evidence and the setting is `isolation_unavailable`. Only
+//! `Tmpfs`, which the runtime leaves out when there is none, may be absent,
+//! and only when no scratch was asked for. What is proven is [`PROVEN`],
+//! the fixed set the runner's line names.
+//!
+//! Not promised: a user namespace of its own. The runtime's command line
+//! offers none per container (only a daemon set to remap users gives one),
+//! so the container shares the host's user namespace, and its user (65534 by
+//! default) is that user on the host too, without capabilities.
 
 use serde_json::Value;
 use std::path::PathBuf;
@@ -211,15 +223,49 @@ fn strings<'a>(v: &'a Value, path: &[&str]) -> Vec<&'a str> {
         .unwrap_or_default()
 }
 
-/// Null, absent, an empty list or an empty object.
+/// There, and null, an empty list or an empty object: the runtime reports
+/// the field and it holds nothing. Absent is no evidence.
 fn empty(v: &Value, path: &[&str]) -> bool {
     match path.iter().try_fold(v, |v, key| v.get(*key)) {
-        None | Some(Value::Null) => true,
+        Some(Value::Null) => true,
         Some(Value::Array(a)) => a.is_empty(),
         Some(Value::Object(o)) => o.is_empty(),
-        Some(_) => false,
+        None | Some(_) => false,
     }
 }
+
+/// Absent, or as [`empty`]: only for a field the runtime leaves out when
+/// it holds nothing.
+fn absent_or_empty(v: &Value, path: &[&str]) -> bool {
+    path.iter().try_fold(v, |v, key| v.get(*key)).is_none() || empty(v, path)
+}
+
+/// The isolation properties the inspection proves before the program
+/// starts, by the names `isolation_unavailable` gives them: the fixed set
+/// on the runner's line. A private user namespace is not one of them.
+pub const PROVEN: [&str; 21] = [
+    "network",
+    "read-only",
+    "user",
+    "cap-drop",
+    "privileged",
+    "no-new-privileges",
+    "ipc",
+    "cgroupns",
+    "pid-namespace",
+    "cpus",
+    "memory",
+    "memory-swap",
+    "pids-limit",
+    "tmpfs",
+    "mount",
+    "devices",
+    "log-driver",
+    "entrypoint",
+    "stdin",
+    "environment",
+    "ports",
+];
 
 /// Whether a refused `create` is a name already taken: a container this run
 /// did not make, which it never touches.
@@ -264,7 +310,11 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
     let nano_cpus = i64::try_from(plan.limits.cpus_milli.saturating_mul(1_000_000)).ok();
     let pids = i64::try_from(plan.limits.pids).ok();
     let mounts = container.get("Mounts").and_then(Value::as_array);
-    let checks: [(&'static str, bool); 22] = [
+    let env = container
+        .get("Config")
+        .and_then(|c| c.get("Env"))
+        .and_then(Value::as_array);
+    let checks: [(&'static str, bool); 21] = [
         (
             "network",
             text(container, &host("NetworkMode")) == Some("none"),
@@ -299,15 +349,11 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
             "cgroupns",
             text(container, &host("CgroupnsMode")) == Some("private"),
         ),
+        // Reported as "" (the runtime's own PID namespace for the
+        // container) or "private"; "host" or "container:<id>" shares one.
         (
             "pid-namespace",
-            text(container, &host("PidMode")).unwrap_or("").is_empty(),
-        ),
-        (
-            "userns",
-            text(container, &host("UsernsMode"))
-                .unwrap_or("")
-                .is_empty(),
+            matches!(text(container, &host("PidMode")), Some("" | "private")),
         ),
         ("cpus", number(container, &host("NanoCpus")) == nano_cpus),
         ("memory", number(container, &host("Memory")) == memory),
@@ -346,14 +392,17 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
         ),
         (
             "environment",
-            strings(container, &["Config", "Env"])
-                .iter()
-                .all(|e| image_env.iter().any(|i| i == e) || e.starts_with("PATH=")),
+            env.is_some_and(|e| {
+                e.iter().all(|e| {
+                    e.as_str()
+                        .is_some_and(|e| image_env.iter().any(|i| i == e) || e.starts_with("PATH="))
+                })
+            }),
         ),
         (
             "ports",
             empty(container, &host("PortBindings"))
-                && flag(container, &host("PublishAllPorts")) != Some(true),
+                && flag(container, &host("PublishAllPorts")) == Some(false),
         ),
     ];
     checks.iter().find(|(_, ok)| !ok).map(|(name, _)| *name)
@@ -361,7 +410,7 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
 
 fn tmpfs_holds(plan: &Plan, container: &Value) -> bool {
     match plan.tmpfs_options() {
-        None => empty(container, &["HostConfig", "Tmpfs"]),
+        None => absent_or_empty(container, &["HostConfig", "Tmpfs"]),
         Some(options) => container
             .get("HostConfig")
             .and_then(|h| h.get("Tmpfs"))
@@ -548,6 +597,71 @@ mod tests {
             edit(&mut v);
             assert_eq!(unhonoured(&plan(), &v, &image_env()), Some(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_setting_whose_evidence_is_missing_is_named_and_never_assumed() {
+        // Each field the runtime always reports, taken out of the
+        // inspection: the setting it proves is not proven.
+        let cases: [(&str, &[&str]); 17] = [
+            ("network", &["HostConfig", "NetworkMode"]),
+            ("read-only", &["HostConfig", "ReadonlyRootfs"]),
+            ("user", &["Config", "User"]),
+            ("cap-drop", &["HostConfig", "CapAdd"]),
+            ("privileged", &["HostConfig", "Privileged"]),
+            ("no-new-privileges", &["HostConfig", "SecurityOpt"]),
+            ("ipc", &["HostConfig", "IpcMode"]),
+            ("cgroupns", &["HostConfig", "CgroupnsMode"]),
+            ("pid-namespace", &["HostConfig", "PidMode"]),
+            ("cpus", &["HostConfig", "NanoCpus"]),
+            ("mount", &["HostConfig", "Binds"]),
+            ("mount", &["HostConfig", "VolumesFrom"]),
+            ("devices", &["HostConfig", "Devices"]),
+            ("log-driver", &["HostConfig", "LogConfig"]),
+            ("stdin", &["Config", "OpenStdin"]),
+            ("environment", &["Config", "Env"]),
+            ("ports", &["HostConfig", "PublishAllPorts"]),
+        ];
+        for (name, path) in cases {
+            let mut v = honoured();
+            let (last, parents) = match path.split_last() {
+                Some(split) => split,
+                None => panic!("empty path"),
+            };
+            let mut at = &mut v;
+            for key in parents {
+                at = &mut at[*key];
+            }
+            if let Some(object) = at.as_object_mut() {
+                object.remove(*last);
+            }
+            assert_eq!(
+                unhonoured(&plan(), &v, &image_env()),
+                Some(name),
+                "{path:?}"
+            );
+        }
+        // A PID namespace shared with the host is named too.
+        let mut v = honoured();
+        v["HostConfig"]["PidMode"] = json!("host");
+        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("pid-namespace"));
+        // The user namespace is not promised: whatever the inspection says
+        // of it, nothing is refused for it, and it is not in the fixed set.
+        let mut v = honoured();
+        v["HostConfig"]["UsernsMode"] = json!("host");
+        assert_eq!(unhonoured(&plan(), &v, &image_env()), None);
+        assert!(!PROVEN.iter().any(|p| p.contains("user") && *p != "user"));
+        // Tmpfs may be absent when no scratch was asked for, and only then.
+        let none = Plan {
+            limits: Limits::default(),
+            ..plan()
+        };
+        let mut v = honoured();
+        if let Some(h) = v["HostConfig"].as_object_mut() {
+            h.remove("Tmpfs");
+        }
+        assert_eq!(unhonoured(&none, &v, &image_env()), None);
+        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("tmpfs"));
     }
 
     #[test]

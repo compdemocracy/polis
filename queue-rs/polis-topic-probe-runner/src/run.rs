@@ -397,6 +397,7 @@ fn with_container(
     let mut report = refused("runtime_failed", Some("state"));
     report.stdout_bytes = stdout_total;
     report.stderr_bytes = stderr_total;
+    report.isolation = isolation::PROVEN.to_vec();
     report.exit_code = state
         .as_ref()
         .and_then(|s| s.get("ExitCode"))

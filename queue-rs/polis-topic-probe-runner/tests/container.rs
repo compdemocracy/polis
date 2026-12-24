@@ -177,6 +177,16 @@ fn without_newline(bytes: &[u8]) -> String {
 /// The runner's line relays the program's bytes as they were printed.
 fn relayed(line: &Value, out: &Output, expected: &[u8]) {
     assert_eq!(line["reason"], Value::Null, "{line}");
+    assert_eq!(line["removed"], true, "{line}");
+    let proven: Vec<&str> = line["isolation"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        proven,
+        polis_topic_probe_runner::isolation::PROVEN,
+        "{line}"
+    );
     let text = ok(String::from_utf8(out.stdout.clone()));
     let tail = format!(",\"observation\":{}}}\n", without_newline(expected));
     assert!(text.ends_with(&tail), "{text}");

@@ -81,6 +81,7 @@ nothing on standard output, and nothing touched.
 | no privilege gain | `--security-opt=no-new-privileges` | `SecurityOpt` |
 | no shared IPC, no `/dev/shm` | `--ipc=none` | `IpcMode` |
 | a private cgroup namespace | `--cgroupns=private` | `CgroupnsMode` |
+| a private PID namespace | the runtime's default | `PidMode` there and `""` or `private` |
 | CPU | `--cpus` (default 1) | `NanoCpus` |
 | memory, no swap | `--memory`, `--memory-swap` the same (default 1.5 GiB) | `Memory`, `MemorySwap` |
 | processes | `--pids-limit` (default 16) | `PidsLimit` |
@@ -90,10 +91,24 @@ nothing on standard output, and nothing touched.
 | no environment, socket, device, port or secret | nothing passed | `Config.Env` is the image's own; no device, no port |
 | the program and its one argument | `--entrypoint=<program>`, `/request`, `--workdir=/request` | `Entrypoint`, `Cmd`, `WorkingDir`; no standard input, no terminal |
 
-A private PID, mount and user namespace are the runtime's defaults and are
-checked (`PidMode`, `UsernsMode` empty). The hard time limit
-(`--time-limit-ms`, default 135,000) runs from the runner's start to the
-container's removal.
+Each setting is proven by the inspection, affirmatively: a field the runtime
+always reports must be there and say the setting, and a missing field is no
+evidence (`isolation_unavailable`, naming the setting). Only `Tmpfs`, which
+the runtime leaves out when there is none, may be absent, and only when no
+scratch was asked for. The line names what was proven (`isolation`), the
+fixed set: `network`, `read-only`, `user`, `cap-drop`, `privileged`,
+`no-new-privileges`, `ipc`, `cgroupns`, `pid-namespace`, `cpus`, `memory`,
+`memory-swap`, `pids-limit`, `tmpfs`, `mount`, `devices`, `log-driver`,
+`entrypoint`, `stdin`, `environment`, `ports`.
+
+Not promised: a user namespace of its own. The runtime's command line offers
+none per container (only a daemon set to remap users gives one), so the
+container shares the host's user namespace and its user (65534 by default)
+is that user on the host too, with no capability and no privilege gain. A
+private mount namespace comes with every container and is not a setting.
+
+The hard time limit (`--time-limit-ms`, default 135,000) runs from the
+runner's start to the container's removal.
 
 The runtime's command line is given only `HOME`, `PATH` and the runtime's own
 variables (`DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`,
@@ -143,6 +158,7 @@ One JSON object on one line, `observation` last:
 | `exit_code`, `oom_killed` | the runtime's record of the program's end, or null |
 | `stdout_bytes`, `stderr_bytes` | what the program wrote, counted |
 | `removed` | the container this run created is gone: removed by its id, and the runtime then said it has no such container (false when none was made) |
+| `isolation` | the isolation properties proven before the program started (the fixed set above); empty when it did not start |
 | `request_cleared` | the request directory was removed after the run |
 | `dur_ms` | from start to the line |
 | `observation` | the program's line, byte for byte without its newline, when it is relayed; else null |
@@ -162,7 +178,8 @@ reader's scratch refused and left as it was; every command after `create`
 naming the created id and never the name; a name already taken and a
 `create` with no id, after which nothing is touched; a removal that failed
 or was not confirmed, never `removed`; `equal` with both chain flags false,
-and a stream of one valid line and four bytes more.
+and a stream of one valid line and four bytes more; an inspection without its
+PID and user namespace fields, which never starts the program.
 
 The checks of the line (the contract fixture's line, an all-`equal` line,
 `equal` beside a `measured` stage, another run's identity, a duplicate key at
