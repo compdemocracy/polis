@@ -35,8 +35,11 @@
 //!    digests and the rebuilt spool's, as Python writes it, and its length
 //!    and SHA-256 must be the receipt's. Otherwise nothing is written.
 //! 5. The texts: `comments.txt` by conversation and comment id for every id
-//!    in the spool, with the text login; the program holds each to the
-//!    SHA-256 stored beside its vector.
+//!    in the spool, with the text login. Only a text whose SHA-256 is the one
+//!    stored beside its vector is written: a text edited since the run (or
+//!    otherwise not the run's own bytes) is withheld, so the program finds it
+//!    missing and says `text_missing` for the stages that need the texts,
+//!    while the stages that do not are compared as before.
 
 use crate::shared::request::Identity;
 use crate::steps::{self, Fact, ReceiptRefusal, StepRefusal};
@@ -171,10 +174,12 @@ pub struct Selected {
 pub struct Built {
     pub attempt_id: String,
     pub files: Vec<(String, Vec<u8>)>,
-    /// The spool's rows, and how many of their texts the text login read
-    /// with the SHA-256 stored beside the vector.
+    /// The spool's rows, how many of their texts the text login read with
+    /// the SHA-256 stored beside the vector (each written), and how many it
+    /// read with another (each withheld).
     pub texts_total: usize,
     pub texts_bound: usize,
+    pub texts_withheld: usize,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -633,18 +638,22 @@ pub fn read(
     )?;
     let mut comments = Vec::with_capacity(found.len());
     let mut bound = 0usize;
+    let mut withheld = 0usize;
     for row in found {
         let tid: i32 = row.try_get(0)?;
         let Some(txt) = row.try_get::<_, Option<String>>(1)? else {
             continue;
         };
-        if rebuilt
+        // Bytes that are not the run's own never go into the request.
+        if !rebuilt
             .rows
             .binary_search_by_key(&tid, |r| r.tid)
             .is_ok_and(|at| rebuilt.rows[at].text_sha[..] == Sha256::digest(txt.as_bytes())[..])
         {
-            bound += 1;
+            withheld += 1;
+            continue;
         }
+        bound += 1;
         comments.push(json!({"tid": tid, "txt": txt, "zid": run.zid}));
     }
     let comments_bytes = serde_json::to_vec(&Value::Array(comments))?;
@@ -689,6 +698,7 @@ pub fn read(
         files,
         texts_total: rebuilt.rows.len(),
         texts_bound: bound,
+        texts_withheld: withheld,
     }))
 }
 

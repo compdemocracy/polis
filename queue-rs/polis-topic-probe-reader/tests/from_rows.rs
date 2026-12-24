@@ -305,3 +305,55 @@ fn a_login_that_can_write_or_lacks_a_privilege_is_refused_before_anything_is_rea
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert_eq!(r.run_line(&stored.job)["outcome"], "request");
 }
+
+#[test]
+fn a_text_edited_since_the_run_is_withheld_from_the_request() {
+    let db = Db::new();
+    let c = content();
+    let stored = store(&db, &Spec::new(&c));
+    let edited = c.texts[0].0;
+    let changed = db
+        .admin()
+        .execute(
+            "UPDATE comments SET txt = 'generated edit' WHERE zid = $1 AND tid = $2",
+            &[&ZID, &edited],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let before = db.counts();
+    let r = read(&db, "1000");
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let line = r.run_line(&stored.job);
+    assert_eq!(line["outcome"], "request", "{line}");
+    assert_eq!(line["texts_total"], 300);
+    assert_eq!(line["texts_bound"], 299);
+    assert_eq!(line["texts_withheld"], 1);
+    assert_eq!(db.counts(), before, "the reader wrote to the database");
+    // The edited bytes are nowhere in the request; every text written is
+    // the run's own.
+    let comments = r.file(&stored.job, "inputs/comments.json");
+    assert!(!String::from_utf8_lossy(&comments).contains("generated edit"));
+    let parsed: Value = serde_json::from_slice(&comments).unwrap();
+    let written: Vec<(i32, String)> = parsed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["tid"].as_i64().unwrap() as i32,
+                c["txt"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected: Vec<(i32, String)> = c
+        .texts
+        .iter()
+        .filter(|(t, _)| *t != edited)
+        .cloned()
+        .collect();
+    assert_eq!(written, expected);
+    // The request names the file the reader wrote, by its digest.
+    let request: Value =
+        serde_json::from_slice(&r.file(&stored.job, "topic-compare-request.json")).unwrap();
+    assert_eq!(request["comments"]["sha256"], sha(&comments).as_str());
+}

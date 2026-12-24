@@ -203,7 +203,7 @@ fn a_run_with_a_step_line_of_another_attempt_is_not_compared_with_the_reader_s_r
     assert!(!r.out.exists(), "the scratch outlived its last request");
     let refused = of(&foreign);
     assert_eq!(
-        refused["schema"], "polis-topic-probe-reader.run/1",
+        refused["schema"], "polis-topic-probe-reader.run/2",
         "{refused}"
     );
     assert_eq!(refused["outcome"], "not_compared", "{refused}");

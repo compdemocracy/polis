@@ -104,9 +104,9 @@ polis-topic-probe-reader --max-comments 1000 --env <env> --out <new directory> \
   the last); otherwise it is removed before the reader exits.
 
 On standard output, one JSON line per selected run
-(`polis-topic-probe-reader.run/1`: the job, its conversation, `outcome`
-`request` with its attempt and how many of its texts are bound, or
-`not_compared` with its `reason`), then one summary line
+(`polis-topic-probe-reader.run/2`: the job, its conversation, `outcome`
+`request` with its attempt, how many of its texts are bound and how many
+are withheld, or `not_compared` with its `reason`), then one summary line
 (`polis-topic-probe-reader.summary/1`). No text, vector or log line is
 printed.
 
@@ -136,7 +136,7 @@ functions, or be a superuser. A refusal names the login and the privilege.
 | `<family>.jsonl`, five families | `pd_result_artifact_wire` of the run's own result artifact | the SHA-256 the run record lists for the family in this attempt's batch, and the batch's seal (computed again from the run record's families) |
 | `embeddings.spool` | the attempt's own embedding set (`pd_embedding_set`), its rows by binary COPY of `pd_embedding_rows`, written in the job daemon's spool layout | the set's digest, and Python's receipt (below) |
 | `output-manifest.json` | the attempt's stored output (`pq_attempt_logs`): the manifest line whose SHA-256 is the job's output manifest digest | that digest |
-| `inputs/comments.json` | `comments.txt` by conversation and comment id, for each comment in the spool, with the text login (`tid`, `txt`, `zid`) | the program holds each text to the SHA-256 stored beside its vector |
+| `inputs/comments.json` | `comments.txt` by conversation and comment id, for each comment in the spool, with the text login (`tid`, `txt`, `zid`) | the SHA-256 stored beside its vector: a text that is not the run's own bytes (edited since) is withheld (`texts_withheld`), so the program finds it missing and says `text_missing` for the stages that need the texts; the program holds each written text to the same digest |
 
 The counts in the request are the run's own step lines' (`delphi_step/1` on
 the attempt's standard output): Python's count of the comments it laid out

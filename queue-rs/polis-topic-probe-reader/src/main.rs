@@ -265,7 +265,7 @@ fn main() -> ExitCode {
             &models,
         );
         let base = json!({
-            "schema": "polis-topic-probe-reader.run/1",
+            "schema": "polis-topic-probe-reader.run/2",
             "env": env,
             "job_id": selected_run.job_id,
             "zid": selected_run.zid,
@@ -298,6 +298,7 @@ fn main() -> ExitCode {
                 record["directory"] = json!(selected_run.job_id);
                 record["texts_total"] = json!(built.texts_total);
                 record["texts_bound"] = json!(built.texts_bound);
+                record["texts_withheld"] = json!(built.texts_withheld);
             }
         }
         line(&record);
