@@ -1,5 +1,9 @@
 # polis-topic-probe-runner: one request directory in, one line out
 
+The second of the topic comparison probe's two programs; the probe as a
+whole, and the reader that writes the request directories, are described in
+`../polis-topic-probe-reader/README.md`.
+
 A binary that runs the topic comparison program (`polis-topic-compare`) on
 one request directory, in a container of its own with no network and hard
 limits, checks the one line the program prints, and writes that line, or a
@@ -146,6 +150,11 @@ POLIS_TOPIC_PROBE_RUNTIME="$(command -v docker)" POLIS_TOPIC_PROBE_STANDIN_IMAGE
 POLIS_TOPIC_PROBE_SCRATCH=<a directory the runtime can mount from> POLIS_TOPIC_PROBE_NAME_PREFIX=<prefix> \
   cargo test --locked -p polis-topic-probe-runner --test container -- --ignored --test-threads 4
 ```
+
+`make check-topic-comparison` makes that image itself (with the contract
+line beside the stand-ins as `contract-line.json`, for `request-line.sh`,
+which the end-to-end tests in `../polis-topic-probe-reader/tests/end_to_end.rs`
+start), runs these tests and those, and removes the image afterwards.
 
 A program that prints the contract line (relayed byte for byte), one that
 stalls (`time_limit`; the name is gone afterwards), one that fills memory

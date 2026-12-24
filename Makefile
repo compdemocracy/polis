@@ -412,6 +412,10 @@ check-polis-learning-draw: ## Run the learning draw crate's checks
 check-topic-probe-reader: ## Run the topic comparison probe reader's checks (needs POLIS_JOBS_TEST_DATABASE_URL)
 	@bash ci/local/topic-probe-reader.sh
 
+.PHONY: check-topic-comparison
+check-topic-comparison: ## Run the topic comparison probe's checks, reader and runner and both together (needs POLIS_JOBS_TEST_DATABASE_URL and POLIS_TOPIC_PROBE_RUNTIME)
+	@bash ci/local/topic-comparison.sh
+
 .PHONY: check-polis-routing-plan
 check-polis-routing-plan: ## Run the routing plan crate's checks (the frames adapter)
 	@bash ci/local/polis-routing-plan.sh

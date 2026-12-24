@@ -28,6 +28,7 @@ check. No command reduces the test selection or changes an assertion.
 | Routing equation crate | `make check-polis-routing-equation` | pinned Rust, Python 3, the base branch fetched |
 | Learning draw crate | `make check-polis-learning-draw` | pinned Rust, Python 3 |
 | Topic comparison probe reader | `make check-topic-probe-reader` | pinned Rust, Python 3, PostgreSQL 17 |
+| Topic comparison probe, reader and runner | `make check-topic-comparison` | pinned Rust, Python 3, PostgreSQL 17, Docker |
 | Vote matrix, PCA and k-means crate | `make check-polis-pca-kmeans` | pinned Rust, Python 3 |
 | The Delphi and API images' Rust builds from what those images copy, with their ignore files pinned (not the migration image) | `make check-production-compile-set` | pinned Rust |
 | Job graphs | `make check-job-graphs` | Node 22.23.4, pinned Rust, Python 3, Docker |
@@ -125,6 +126,16 @@ without `db-tests`, runs the unit tests and the database tests (on the
 throwaway PostgreSQL 17 named by `POLIS_JOBS_TEST_DATABASE_URL`, with
 `python3` or `POLIS_JOBS_TEST_PYTHON`), and verifies that no package of the
 workspace depends on the reader and that no Dockerfile names it.
+
+`make check-topic-comparison` runs `make check-topic-probe-reader`, then the
+runner's formatting, Clippy and tests and the same two production rules for
+it, then the runner's container tests and the end-to-end tests (a run stored
+in the database, the reader's request directory for it, the runner starting
+a stand-in program on that directory) with the container runtime named by
+`POLIS_TOPIC_PROBE_RUNTIME`. The stand-ins' image is made from a base image
+already on the host (`POLIS_TOPIC_PROBE_BASE_IMAGE`, default
+`python:3.11-slim`); nothing is pulled. The image, the scratch under
+`.ci-out/` and every container are named for the run and removed at the end.
 
 `make check-queue-rs` checks formatting for `polis-vote-factors`, runs Clippy
 with and without `jobs-integration`, and runs the unit tests. The worker and

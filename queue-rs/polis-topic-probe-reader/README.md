@@ -1,3 +1,50 @@
+# The topic comparison probe
+
+The probe compares a finished Python topic run with the Rust comparison
+program (`polis-topic-compare`), one run at a time, from what Postgres holds.
+It is two programs, run one after the other:
+
+1. **The reader** (this package, `polis-topic-probe-reader`) reads finished
+   runs from Postgres through two read-only logins and writes, for each run,
+   the request directory the comparison program reads, or one line saying
+   why that run is `not_compared`. It starts no other program.
+2. **The runner** (`../polis-topic-probe-runner`) takes one request
+   directory, starts the comparison program on it in a container with no
+   network and hard limits, checks the one line the program prints, and
+   writes that line or a fixed `not_compared` reason. It has no database
+   client and reads no connection string.
+
+```sh
+# 1. The reader: one JSON line per run on standard output.
+TOPIC_PROBE_QUEUE_DATABASE_URL=postgresql://<queue login>@<host>/<db> \
+TOPIC_PROBE_TEXT_DATABASE_URL=postgresql://<text login>@<host>/<db> \
+TOPIC_PROBE_TRANSPORT=<tls|local|loopback> \
+polis-topic-probe-reader --max-comments 1000 --env <env> --out <new directory> \
+  --conversation <zid> > reader.jsonl
+
+# 2. The runner, once for each line whose outcome is "request".
+polis-topic-probe-runner --runtime "$(command -v docker)" --image <image> \
+  --program <path of polis-topic-compare in the image> \
+  --request-dir <out>/<the line's directory> --container-name <name>
+```
+
+A run's result is the runner's line when the reader wrote a directory for
+it, and the reader's own line (with its reason) when it did not. Both lines
+carry the run's `env` and `job_id`; a runner's line also carries the
+`run_id` and `attempt_id` the reader wrote into the request, unchanged.
+
+The two programs share one JSON reader that refuses a key named twice and
+one definition of the request's name, schema and identity
+(`src/shared.rs`, compiled in from the runner's `src/strict.rs` and
+`src/request.rs`).
+
+What the probe never does: write to the database, keep a checkpoint or any
+record between runs, or change the job daemon (no package of the workspace
+depends on either program, and no image builds them).
+
+`make check-topic-comparison` runs both programs' tests and the end-to-end
+tests (`tests/end_to_end.rs`); see `docs/local-checks.md`.
+
 # polis-topic-probe-reader
 
 The reader of the topic comparison probe. Given a Postgres that holds
