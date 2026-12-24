@@ -288,9 +288,11 @@ def stub_evoc():
     evoc = types.ModuleType('evoc')
     clustering = types.ModuleType('evoc.clustering')
     clustering.knn_graph = lambda *args, **kwargs: None
+    knn_graph = types.ModuleType('evoc.knn_graph')
+    knn_graph.make_forest = lambda *args, **kwargs: None
     evoc.clustering = clustering
     evoc.EVoC = None
-    sys.modules.update({'evoc': evoc, 'evoc.clustering': clustering})
+    sys.modules.update({'evoc': evoc, 'evoc.clustering': clustering, 'evoc.knn_graph': knn_graph})
 
 
 if __name__ == '__main__':
