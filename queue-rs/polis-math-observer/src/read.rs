@@ -82,6 +82,9 @@ struct Sampling<'a, 'b> {
 }
 
 impl Sampling<'_, '_> {
+    /// Whether the read is still inside its limit: asked before each
+    /// statement and after it, so a statement that ends past the limit
+    /// refuses the sample as one that would start past it does.
     fn in_time(&self) -> Result<(), Refusal> {
         if self.began.elapsed() > self.settings.timeouts.read {
             return Err(Refusal::at(Reason::ReadTimeout, "read_deadline"));
@@ -98,6 +101,7 @@ impl Sampling<'_, '_> {
                 &[&self.settings.env, &self.zid, &kind.name(), &key.as_str()],
             )
             .map_err(|e| of_database(&e))?;
+        self.in_time()?;
         row.map(|r| r.try_get(0))
             .transpose()
             .map_err(|e| of_database(&e))
@@ -105,16 +109,17 @@ impl Sampling<'_, '_> {
 
     fn result(&mut self, job: Uuid, field: &'static str) -> Result<ResultRow, Refusal> {
         self.in_time()?;
-        store::result(self.tx, &self.settings.env, job)
-            .map_err(|e| of_anyhow(&e))?
-            .ok_or(Refusal::at(Reason::ResultRemoved, field))
+        let row = store::result(self.tx, &self.settings.env, job).map_err(|e| of_anyhow(&e))?;
+        self.in_time()?;
+        row.ok_or(Refusal::at(Reason::ResultRemoved, field))
     }
 
     fn input(&mut self, digest: &str, field: &'static str) -> Result<Vec<u8>, Refusal> {
         self.in_time()?;
-        store::input(self.tx, &self.settings.env, self.zid, digest)
-            .map_err(|e| of_anyhow(&e))?
-            .ok_or(Refusal::at(Reason::ResultRemoved, field))
+        let bytes = store::input(self.tx, &self.settings.env, self.zid, digest)
+            .map_err(|e| of_anyhow(&e))?;
+        self.in_time()?;
+        bytes.ok_or(Refusal::at(Reason::ResultRemoved, field))
     }
 
     /// The run record a result names: stored, of the result's kind and of
@@ -262,6 +267,7 @@ fn sample_into(
     let job = store::newest_result(s.tx, &settings.env, &repness_key)
         .map_err(|e| of_anyhow(&e))?
         .ok_or(Refusal::of(Reason::NoResult))?;
+    s.in_time()?;
     let repness = s.result(job, "math_repness")?;
     let tick = repness.order_key;
     *identity = Some(Identity {
@@ -376,6 +382,7 @@ fn sample_into(
         Err(CaptureError::Database(e)) => return Err(of_database(&e)),
         Err(_) => return Err(Refusal::of(Reason::PythonUnreadable)),
     };
+    s.in_time()?;
     if now.math_tick() != tick {
         return Err(moved(now.math_tick(), tick));
     }
@@ -392,6 +399,7 @@ fn sample_into(
         )
         .map_err(|e| of_database(&e))?
         .ok_or(Refusal::of(Reason::PythonAbsent))?;
+    s.in_time()?;
     let get = |e: postgres::Error| of_database(&e);
     let doc_tick: i64 = row.try_get(0).map_err(get)?;
     if doc_tick != tick {
@@ -417,6 +425,7 @@ fn sample_into(
             })
             .collect::<Result<Vec<_>, postgres::Error>>()
             .map_err(|e| of_database(&e))?;
+    s.in_time()?;
 
     // The cells' bound, before any vote is read.
     let order =
@@ -455,8 +464,15 @@ fn sample_into(
     if !same_votes(&repness_run.votes, &votes.identity) {
         return Err(Refusal::of(Reason::VotesMoved));
     }
+    // The read is accepted only inside its limit, the commit included: a
+    // read that ends past it is refused, whatever it read.
+    s.in_time()?;
+    let began = s.began;
     let identity = identity.clone().ok_or(Refusal::of(Reason::ReadFailed))?;
     tx.commit().map_err(|e| of_database(&e))?;
+    if began.elapsed() > settings.timeouts.read {
+        return Err(Refusal::at(Reason::ReadTimeout, "read_deadline"));
+    }
     Ok(Read {
         identity,
         manifest,

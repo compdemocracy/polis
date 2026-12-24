@@ -42,7 +42,9 @@ them is stopped by the caller; nothing of the daemon waits on it.
 
 One `REPEATABLE READ READ ONLY` transaction with its own lock timeout
 (500 ms), statement timeout (5 s), idle timeout (10 s) and a 30 s limit on
-the whole read, on one connection opened for the sample and closed before
+the whole read (held when each statement starts and when it ends, each page
+of the votes and the commit included: a read that ends past it is
+`read_timeout` with `read_deadline`, never judged), on one connection opened for the sample and closed before
 anything is computed or printed. Plain `SELECT`s: no write, no advisory lock,
 no row lock, no queue claim, no participation pool, no file. The session is
 also read-only by default (`default_transaction_read_only=on`).

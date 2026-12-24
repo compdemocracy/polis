@@ -992,3 +992,80 @@ fn no_name_of_the_stored_document_reaches_the_line() {
         assert_eq!(line["field"], field, "{line}");
     }
 }
+
+/// A read past the read's own limit is refused, whichever operation ends
+/// past it, the last short page of the votes among them. The independent
+/// read held the observer's vote read behind a lock past its limit, and the
+/// pair was judged.
+#[test]
+fn a_read_past_its_limit_is_refused_at_every_operation() {
+    // The votes reader: a deadline already passed refuses the read even when
+    // its first page is its last.
+    let mut db = Db::new();
+    db.store_comments(&[(0, 0)]);
+    db.store_votes(&[Vote {
+        pid: Pid(0),
+        tid: Tid(0),
+        choice: VoteChoice::Agree,
+        created: 10,
+    }]);
+    let mut client = Client::connect(&url_for(&db.name, LOGIN), NoTls).unwrap();
+    let mut tx = client.build_transaction().read_only(true).start().unwrap();
+    let passed = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap();
+    assert!(matches!(
+        votes::read_in(&mut tx, ZID, 12, 100, passed),
+        Err(votes::VotesFailure::Deadline)
+    ));
+    drop(tx);
+    drop(client);
+    drop(db);
+
+    // The independent read's case: the sample waits on the votes past its
+    // read limit, under its lock timeout.
+    let recording = Recording::read("vw-straight", &VW);
+    let r = three_updates(&recording);
+    let mut observer_db = r.db.observer_client().unwrap();
+    let pid: i32 = observer_db
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let mut holder = Client::connect(&url_for(&r.db.name, "postgres"), NoTls).unwrap();
+    holder
+        .batch_execute("BEGIN; LOCK TABLE votes IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        for _ in 0..1000 {
+            let blocked: bool = holder
+                .query_one(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                    &[&pid],
+                )
+                .unwrap()
+                .get(0);
+            if blocked {
+                std::thread::sleep(Duration::from_millis(900));
+                holder.batch_execute("ROLLBACK").unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the observer never waited on the votes");
+    });
+    let short = Settings {
+        timeouts: Timeouts {
+            read: Duration::from_millis(500),
+            lock: Duration::from_secs(4),
+            ..Timeouts::default()
+        },
+        ..observer_settings()
+    };
+    let line = Observer::default()
+        .observe(&short, ZID, || Ok(observer_db))
+        .unwrap();
+    release.join().unwrap();
+    let line: Value = serde_json::from_str(&line).unwrap();
+    assert!(line["read_ms"].as_u64().unwrap() > 500, "{line}");
+    never_judged(&line, "read_timeout", Some("read_deadline"));
+}

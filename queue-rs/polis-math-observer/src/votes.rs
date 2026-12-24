@@ -48,7 +48,8 @@ struct Stored {
 }
 
 /// Every vote of `zid` created at or before `t`, on `tx`, refused past
-/// `max` rows or once `deadline` has passed after a page.
+/// `max` rows or once `deadline` has passed when any of its operations
+/// ends (the prepare, the bind, each page, the last one included).
 pub fn read_in(
     tx: &mut Transaction<'_>,
     zid: i32,
@@ -61,13 +62,25 @@ pub fn read_in(
     hash.update(VOTES_SCHEMA.as_bytes());
     hash.update(b"\n");
     hash.update(format!("storage-agree={}\n", convention.agree).as_bytes());
+    // Every operation is held to the deadline when it ends: the prepare,
+    // the bind and each page, the last short one among them.
+    let past = || Instant::now() > deadline;
     let statement = tx.prepare(VOTES_SQL)?;
+    if past() {
+        return Err(VotesFailure::Deadline);
+    }
     let portal = tx.bind(&statement, &[&zid, &t])?;
+    if past() {
+        return Err(VotesFailure::Deadline);
+    }
     let (mut rows, mut exact_duplicates, mut undecodable) = (0u64, 0u64, 0u64);
     let mut last: Option<Stored> = None;
     let mut votes = Vec::new();
     loop {
         let page = tx.query_portal(&portal, PAGE_ROWS)?;
+        if past() {
+            return Err(VotesFailure::Deadline);
+        }
         let n = page.len();
         if n > max.saturating_sub(usize::try_from(rows).unwrap_or(usize::MAX)) {
             return Err(VotesFailure::TooMany);
@@ -106,9 +119,6 @@ pub fn read_in(
         }
         if n < PAGE_ROWS as usize {
             break;
-        }
-        if Instant::now() > deadline {
-            return Err(VotesFailure::Deadline);
         }
     }
     if undecodable > 0 {
