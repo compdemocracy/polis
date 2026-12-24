@@ -45,7 +45,12 @@
 //! Python clustered with KMeans) has its tree count withheld (`null`: its
 //! layers did not come from a forest), so the layers are `not_compared`
 //! (`tree_count_null`) and the map is compared as before; the request also
-//! says `python_fell_back`, which the program reports.
+//! says `python_fell_back`, which the program reports. A run whose `evoc`
+//! step lines disagree about it, one of them saying it fell back, is not
+//! known to have fallen back or not: its tree count is withheld as
+//! `unreadable` (`tree_count_unreadable`: the layers are not compared), the
+//! request says nothing of a fallback, and the run's line says
+//! `python_fell_back: null`.
 
 use crate::shared::request::Identity;
 use crate::steps::{self, Fact, ReceiptRefusal, StepRefusal};
@@ -186,8 +191,10 @@ pub struct Built {
     pub texts_total: usize,
     pub texts_bound: usize,
     pub texts_withheld: usize,
-    /// The run's own step line says its clustering fell back.
-    pub python_fell_back: bool,
+    /// What the run's own step lines say of a fallback: `Some(true)` it fell
+    /// back, `Some(false)` it did not, none when they do not say or
+    /// disagree.
+    pub python_fell_back: Option<bool>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -673,6 +680,10 @@ pub fn read(
     let fell_back = facts.fell_back == Some(true);
     let trees = if fell_back {
         Fact::Missing("null")
+    } else if facts.fallback_claimed {
+        // The lines disagree about a fallback: the count is disputed, and
+        // withheld with the word for two lines that disagree.
+        Fact::Missing("unreadable")
     } else {
         facts.evoc_trees
     };
@@ -718,7 +729,7 @@ pub fn read(
         texts_total: rebuilt.rows.len(),
         texts_bound: bound,
         texts_withheld: withheld,
-        python_fell_back: fell_back,
+        python_fell_back: facts.fell_back,
     }))
 }
 

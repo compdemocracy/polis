@@ -50,6 +50,12 @@ pub struct Facts {
     /// clustered with KMeans instead, `Some(false)` when it did not; none
     /// when no `ok` line records it as a boolean, or two disagree.
     pub fell_back: Option<bool>,
+    /// Some `ok` line of the `evoc` step records `fallback: true`, whether
+    /// or not the others agree: a claim that its layers may not have come
+    /// from a forest. With [`Facts::fell_back`] not `Some(true)`, the
+    /// fallback is disputed (the lines disagree, or another records no
+    /// boolean), and the tree count with it.
+    pub fallback_claimed: bool,
 }
 
 /// Why the step lines cannot be used at all.
@@ -69,6 +75,7 @@ pub fn facts(lines: &[&str], job_id: &str, attempt_id: &str) -> Result<Facts, St
             python_comments: Fact::Missing("unread"),
             evoc_trees: Fact::Missing("unread"),
             fell_back: None,
+            fallback_claimed: false,
         });
     }
     let mut unparsed = false;
@@ -113,21 +120,26 @@ pub fn facts(lines: &[&str], job_id: &str, attempt_id: &str) -> Result<Facts, St
             Some(_) => Fact::Missing("unreadable"),
         }
     };
-    let mut fallbacks = steps
+    let fallbacks: Vec<Option<bool>> = steps
         .iter()
         .filter(|o| {
             o.get("step").and_then(Value::as_str) == Some("evoc")
                 && o.get("status").and_then(Value::as_str) == Some("ok")
         })
-        .map(|o| o.get("fallback").and_then(Value::as_bool));
-    let fell_back = match fallbacks.next() {
-        Some(Some(first)) if fallbacks.all(|other| other == Some(first)) => Some(first),
+        .map(|o| o.get("fallback").and_then(Value::as_bool))
+        .collect();
+    let fell_back = match fallbacks.split_first() {
+        Some((Some(first), rest)) if rest.iter().all(|other| *other == Some(*first)) => {
+            Some(*first)
+        }
         _ => None,
     };
+    let fallback_claimed = fallbacks.contains(&Some(true));
     Ok(Facts {
         python_comments: fact("umap", "n_comments", 0..=u64::from(u32::MAX)),
         evoc_trees: fact("evoc", "n_trees", 1..=64),
         fell_back,
+        fallback_claimed,
     })
 }
 
@@ -212,6 +224,7 @@ mod tests {
                 python_comments: Fact::Recorded(300),
                 evoc_trees: Fact::Recorded(8),
                 fell_back: None,
+                fallback_claimed: false,
             })
         );
     }
@@ -234,6 +247,26 @@ mod tests {
         // A failed line's record does not count.
         let failed = yes.replace(r#""status":"ok""#, r#""status":"failed""#);
         assert_eq!(of(&[&umap, &failed, &no]), Ok(Some(false)));
+    }
+
+    #[test]
+    fn one_attempt_whose_lines_say_both_is_unknown_and_its_claim_is_kept() {
+        let umap = line("umap", r#","n_comments":300"#);
+        let facts_of =
+            |lines: &[&str]| facts(lines, JOB, ATTEMPT).map(|f| (f.fell_back, f.fallback_claimed));
+        let yes = line("evoc", r#","fallback":true,"n_trees":8"#);
+        let no = line("evoc", r#","fallback":false,"n_trees":8"#);
+        let unrecorded = line("evoc", r#","n_trees":8"#);
+        // Both values in one attempt, in either order: not known, and the
+        // claim of a fallback is kept.
+        assert_eq!(facts_of(&[&umap, &no, &yes]), Ok((None, true)));
+        assert_eq!(facts_of(&[&umap, &yes, &no]), Ok((None, true)));
+        // A claim beside a line that records none: not known either.
+        assert_eq!(facts_of(&[&umap, &yes, &unrecorded]), Ok((None, true)));
+        // Agreement: known, and only a fallback is a claim.
+        assert_eq!(facts_of(&[&umap, &yes, &yes]), Ok((Some(true), true)));
+        assert_eq!(facts_of(&[&umap, &no, &no]), Ok((Some(false), false)));
+        assert_eq!(facts_of(&[&umap, &no, &unrecorded]), Ok((None, false)));
     }
 
     #[test]

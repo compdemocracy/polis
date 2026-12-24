@@ -190,7 +190,14 @@ layers did not come from a forest), so the program says `not_compared`
 (`tree_count_null`) for the layers and compares the map as before; the
 request also carries `python_fell_back: true`, which the program reports,
 and the run's line says `python_fell_back`. A run that did not fall back is
-written as before, without the key.
+written as before, without the key. A run whose `ok` `evoc` lines disagree,
+one of them saying `fallback: true` (both values in one attempt, or a claim
+beside a line that records none), is not known to have fallen back or not:
+its tree count is withheld with the word `unreadable` (the program says
+`not_compared`, `tree_count_unreadable`, for the layers), the request
+carries no `python_fell_back`, and the run's line says
+`python_fell_back: null`. The run's line says `null` too when the lines do
+not record it.
 
 Python's receipt: when Python writes its output manifest it prints, on
 standard error, the manifest's length and SHA-256. That manifest is the

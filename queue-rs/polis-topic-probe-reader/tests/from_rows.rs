@@ -392,3 +392,32 @@ fn a_run_that_fell_back_has_its_tree_count_withheld_and_says_so() {
     assert_eq!(made["evoc_trees"], 8);
     assert!(made.get("python_fell_back").is_none(), "{made}");
 }
+
+#[test]
+fn a_run_whose_step_lines_say_both_keeps_the_fallback_unknown_and_withholds_its_trees() {
+    let db = Db::new();
+    let c = content();
+    let mut spec = Spec::new(&c);
+    let mut steps = spec.step_lines();
+    // One attempt, two ok evoc lines: one says it did not fall back, the
+    // other that it did.
+    let fallback = steps[1].replace("\"fallback\":false", "\"fallback\":true");
+    assert_ne!(fallback, steps[1]);
+    steps.push(fallback);
+    spec.steps = Some(steps);
+    let disputed = store(&db, &spec);
+    let before = db.counts();
+    let r = read(&db, "1000");
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let line = r.run_line(&disputed.job);
+    assert_eq!(line["outcome"], "request", "{line}");
+    assert_eq!(line["python_fell_back"], Value::Null, "{line}");
+    let made: Value =
+        serde_json::from_slice(&r.file(&disputed.job, "topic-compare-request.json")).unwrap();
+    assert_eq!(made["evoc_trees"], Value::Null, "{made}");
+    assert_eq!(made["evoc_trees_source"], Value::Null);
+    assert_eq!(made["evoc_trees_missing"], "unreadable");
+    assert!(made.get("python_fell_back").is_none(), "{made}");
+    assert_eq!(made["python_comments"], 300);
+    assert_eq!(db.counts(), before);
+}
