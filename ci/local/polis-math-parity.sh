@@ -6,10 +6,8 @@
 # standard output and standard error, and reach nothing else), the fixture
 # checksums (this crate's tests/fixtures/*/SHA256SUMS, and its copies of
 # the two polis-pca-kmeans recordings its chain test reads), the
-# dependents rule (the one package that depends on this crate is
-# polis-queue-adapter, the root package of the workspace, by a normal
-# dependency: the worker's comparison and this crate's tests are to judge
-# "the same" by one rule table; any other edge fails), and the crate's own
+# dependents rule (no package depends on this crate: no production package
+# compiles it; any edge fails), and the crate's own
 # dependency rule (its normal dependencies are polis-pca-kmeans, by path
 # inside queue-rs (its vote types), serde, serde_json and sha2; its
 # dev-dependencies are queue-rs crates by path). These are review aids, not
@@ -126,11 +124,10 @@ for name in ("vw.json", "biodiversity.json"):
 print("the chain test's recordings (copies in chain/): the SHA-256 polis-pca-kmeans lists")
 PY2
 
-# The dependents rule, read from cargo metadata: the one package that depends
-# on this crate is polis-queue-adapter, by a normal dependency; any other
-# edge, of any kind (normal, dev, build, renamed, by path, target-specific),
-# fails, and so does that edge missing. All features are enabled so an
-# optional dependency cannot hide one.
+# The dependents rule, read from cargo metadata: no package depends on this
+# crate; any edge, of any kind (normal, dev, build, renamed, by path,
+# target-specific), fails. All features are enabled so an optional
+# dependency cannot hide one.
 METADATA="$(mktemp)"
 trap 'rm -f "$METADATA"' EXIT
 (cd "$CHECK_ROOT/queue-rs" && cargo metadata --format-version 1 --locked --all-features) > "$METADATA" \
@@ -149,14 +146,14 @@ for pkg in meta["packages"]:
         if d["name"] == "polis-math-parity" or (path and os.path.realpath(path) == crate_dir):
             found.add((pkg["name"], d["kind"] or "normal", d.get("target"), bool(d.get("optional")),
                        d.get("rename")))
-want = {("polis-queue-adapter", "normal", None, False, None)}
+want = set()
 bad = [f"{e[0]} depends on it ({e[1]}): not an allowed edge" for e in sorted(found - want, key=repr)]
 bad += [f"{e[0]} does not depend on it ({e[1]}): the rule names an edge that is not there"
         for e in sorted(want - found, key=repr)]
 if bad:
     print("\n".join(bad)); sys.exit(1)
 PY3
-echo 'dependents rule: polis-math-parity is depended on by polis-queue-adapter (normal) only'
+echo 'dependents rule: no package depends on polis-math-parity'
 
 # The crate's own dependency rule, from the same metadata: the library's
 # normal dependencies are exactly polis-pca-kmeans (by path inside queue-rs:

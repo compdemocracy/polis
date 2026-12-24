@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 license = "AGPL-3.0-or-later"
-description = "The math outputs beyond the three math steps: the tallies, comment priorities, companions, the stored document, the comment geometry, the moderation reader and the capture from the atoms, over polis-pca-kmeans (a pure library; polis-queue-adapter depends on it and calls nothing of it yet)."
+description = "The math outputs beyond the three math steps: the tallies, comment priorities, companions, the stored document, the comment geometry, the moderation reader and the capture from the atoms, over polis-pca-kmeans (a pure library; no production package depends on it)."
 
 [lib]
 name = "polis_math_outputs"

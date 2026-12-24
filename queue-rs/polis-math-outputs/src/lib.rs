@@ -19,8 +19,8 @@
 //!   with each group's mean vote (`participant_info`).
 //!
 //! Every function is pure, as in polis-pca-kmeans: no database, no async
-//! runtime, no network, no files, no clock, no threads. polis-queue-adapter
-//! names this crate as a dependency and calls nothing of it yet
+//! runtime, no network, no files, no clock, no threads. No production
+//! package depends on this crate; polis-math-parity's tests do
 //! (`make check-polis-math-outputs` holds which packages depend on it). The
 //! `math-chain-outputs` binary is polis-pca-kmeans' `math-chain` with these
 //! outputs as further outputs.

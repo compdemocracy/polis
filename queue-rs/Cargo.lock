@@ -1593,8 +1593,6 @@ dependencies = [
  "bytes",
  "libc",
  "native-tls",
- "polis-math-outputs",
- "polis-math-parity",
  "polis-migrate",
  "polis-pca-kmeans",
  "postgres",

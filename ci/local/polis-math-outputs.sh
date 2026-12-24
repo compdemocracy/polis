@@ -8,15 +8,12 @@
 # input, standard output, standard error and the process exit code), the
 # fixture checksums, the dependents rule, and the ported routines rule.
 #
-# The dependents rule: the packages that depend on this crate are exactly
-# polis-queue-adapter, by a normal dependency (the root package of the
-# workspace, which builds polis-jobs: the images build from queue-rs alone, so
-# the crate is compiled where the math worker is), and the parity harness
-# polis-math-parity, by a dev-dependency (its routing weights test); and the
-# one package that depends on that harness is polis-queue-adapter, by a
-# normal dependency. Any other edge, of any kind, fails. Every package that
-# depends on polis-queue-adapter compiles this crate with it; that is cargo's
-# doing and is not an edge of its own.
+# The dependents rule: the one package that depends on this crate is the
+# parity harness polis-math-parity, by a dev-dependency (its tests), and no
+# package depends on that harness. No production package (polis-queue-adapter,
+# which builds polis-jobs, polis-api, or any other) depends on either, so
+# neither is compiled into an image's binaries. Any other edge, of any kind,
+# fails.
 #
 # The ported routines rule: no source file, manifest, lockfile or README
 # under queue-rs names a crate or a module of routines ported from another
@@ -142,8 +139,8 @@ done
 
 # The dependents rule, read from cargo metadata: every edge onto this crate
 # and onto the parity harness, of any kind (normal, dev, build, renamed, by
-# path, target-specific), must be one of the three the header names, and each
-# of the three must be there. All features are enabled so an optional
+# path, target-specific), must be the one the header names, and it must be
+# there. All features are enabled so an optional
 # dependency cannot hide one.
 METADATA="$(mktemp)"
 trap 'rm -f "$METADATA"' EXIT
@@ -166,9 +163,8 @@ def dependents(name):
                            d.get("rename")))
     return found
 allowed = {
-    "polis-math-outputs": {("polis-queue-adapter", "normal", None, False, None),
-                           ("polis-math-parity", "dev", None, False, None)},
-    "polis-math-parity": {("polis-queue-adapter", "normal", None, False, None)},
+    "polis-math-outputs": {("polis-math-parity", "dev", None, False, None)},
+    "polis-math-parity": set(),
 }
 bad = []
 for name, want in allowed.items():
@@ -180,7 +176,7 @@ for name, want in allowed.items():
 if bad:
     print("\n".join(bad)); sys.exit(1)
 PY3
-echo 'dependents rule: polis-math-outputs is depended on by polis-queue-adapter (normal) and polis-math-parity (dev) only; polis-math-parity by polis-queue-adapter (normal) only'
+echo 'dependents rule: polis-math-outputs is depended on by polis-math-parity (dev) only; polis-math-parity by no package'
 
 # The ported routines rule. The names are of the crate and the module such
 # routines live in where they exist; neither is in this workspace.

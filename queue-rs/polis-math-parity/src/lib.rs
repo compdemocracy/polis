@@ -19,7 +19,7 @@
 //!
 //! A pure library: no database, no network, no files, no clock, no threads.
 //! Whoever runs it reads the files and hands this crate their bytes.
-//! polis-queue-adapter names it as a dependency and calls nothing of it yet.
+//! No package depends on it.
 
 pub mod case;
 pub mod compare;

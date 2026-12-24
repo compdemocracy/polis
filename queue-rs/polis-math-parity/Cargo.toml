@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 license = "AGPL-3.0-or-later"
-description = "The math parity harness's formats and its one comparer: the case, the recording, the rule table per output and the report (a library; polis-queue-adapter depends on it and calls nothing of it yet)."
+description = "The math parity harness's formats and its one comparer: the case, the recording, the rule table per output and the report (a library; no package depends on it)."
 
 [lib]
 name = "polis_math_parity"

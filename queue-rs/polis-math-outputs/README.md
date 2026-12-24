@@ -6,18 +6,15 @@ writes into its document beyond those steps, and the parts of an update read
 from the conversation's rows. A pure library, as polis-pca-kmeans is: no
 database, no async runtime, no network, no files, no clock, no threads.
 
-**polis-queue-adapter depends on this crate, and nothing calls it yet.** The
-crate is a member of the `queue-rs` workspace, because the Delphi image
-builds `polis-jobs` from `queue-rs` alone. The root package
-(polis-queue-adapter, which builds `polis-jobs`) names it as a normal
-dependency, so it is compiled with that package and with every package that
-depends on it (polis-api, polis-math-routing and the others), and a change
-here rebuilds them. No code outside this crate and its tests calls a function
-of it: the math worker's steps, what it writes and what it logs are what they
-were. `make check-polis-math-outputs` holds the edges (`cargo metadata`: the
-packages that depend on this crate are exactly polis-queue-adapter, by a
-normal dependency, and the parity harness polis-math-parity, by a
-dev-dependency for its routing weights test; any other edge fails the check).
+**No production package depends on this crate.** It is a member of the
+`queue-rs` workspace; no package that builds a binary of an image
+(polis-queue-adapter, which builds `polis-jobs`, polis-api or any other)
+names it, so it is compiled into none of them, and what the math job daemon
+computes, writes and logs is what it was. `make check-polis-math-outputs`
+holds the edges (`cargo metadata`: the one package that depends on this
+crate is the parity harness polis-math-parity, by a dev-dependency for its
+tests, and no package depends on that harness; any other edge fails the
+check).
 
 ## What it holds
 
