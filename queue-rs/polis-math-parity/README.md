@@ -290,6 +290,13 @@ reason the caller has: the inputs, the moderation, the size), and returns a
   coordinate written as an integer included, null where the ids do not align
   completely (ids and counts are exact and never bounded; only the families
   the design names carry a bound);
+- outside the bounded families every value is compared in its exact JSON
+  type and value: an integer equals only an integer, a float only a float,
+  an id or a count is an integer and a set of ids a list of integers; the
+  one written exception is `FLOAT_FORM_ID`
+  (`repness_full.group_repness.*.*.group_id`), which Python stores as an
+  integral float and the Rust's writer copies, so the same integral float
+  on both sides is the same id there;
 - `priorities`: `not_compared`, its own result;
 - `to_value()`: all of it as JSON with fixed names and no data.
 

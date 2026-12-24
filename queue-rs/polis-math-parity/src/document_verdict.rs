@@ -658,22 +658,24 @@ fn integer(n: &Number) -> Option<i128> {
         .or_else(|| n.as_u64().map(i128::from))
 }
 
-/// Equal by value: two integers exactly, any other two numbers as binary64
-/// (so `-0.0` is `0.0`), everything else part by part.
-fn same(a: &Value, b: &Value) -> bool {
+/// Equal in JSON type and value: an integer only an integer of the same
+/// value, a float only a float of the same value (as binary64, so `-0.0` is
+/// `0.0`), everything else part by part. No value outside a bounded family
+/// is compared any other way.
+fn exactly(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (integer(x), integer(y)) {
             (Some(x), Some(y)) => x == y,
-            _ => match (x.as_f64(), y.as_f64()) {
-                (Some(x), Some(y)) => x == y,
-                _ => false,
-            },
+            (None, None) => matches!((x.as_f64(), y.as_f64()), (Some(x), Some(y)) if x == y),
+            _ => false,
         },
         (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y))
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| exactly(x, y))
         }
         (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, x)| y.get(k).is_some_and(|y| same(x, y)))
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, x)| y.get(k).is_some_and(|y| exactly(x, y)))
         }
         _ => a == b,
     }
@@ -1021,7 +1023,7 @@ fn facts(
         (None, Ok(_)) => (Some(false), "user-vote-counts"),
     };
     let columns = match (pd.get("votes-base"), rd.get("votes-base")) {
-        (Some(p), Some(r)) => same(p, r),
+        (Some(p), Some(r)) => exactly(p, r),
         (p, r) => p.is_none() && r.is_none(),
     };
     let facts = Facts {
@@ -1043,16 +1045,18 @@ fn facts(
 /// How a number is judged.
 #[derive(Clone, Copy)]
 enum Kind {
-    /// An id or a count: two integers of one value, or two floats of one
-    /// integral value (the form in which Python writes `repness_full`'s
-    /// `group_id` and the Rust's writer copies it). Any other pair, a float
-    /// against an integer among them, is a difference. No bound, ever.
-    Integer,
+    /// An id or a count: two integers of one value. Any other pair, a float
+    /// against an integer or a float on both sides among them, is a
+    /// difference; the one exception is [`FLOAT_FORM_ID`], where
+    /// `float_form` is set and the same integral float on both sides is the
+    /// same id. No bound, ever.
+    Integer { float_form: bool },
     /// A floating value of a family the design bounds: any two numbers,
     /// integer-valued ones included, by the bound, with the rule it fails;
     /// the difference is recorded in the family.
     Bounded(Bound, Rule),
-    /// Any other number: equal by value, two integers exactly.
+    /// Any other number: exactly, in JSON type and value (an integer equals
+    /// only an integer, a float only a float).
     Exact,
 }
 
@@ -1119,12 +1123,20 @@ const TOP_INTEGERS: [&str; 10] = [
     "user-vote-counts",
 ];
 
+/// The one place an id is read in a float's form, and the one exception to
+/// "an integer equals only an integer" outside the bounded families: Python
+/// itself stores `repness_full.group_repness.*.*.group_id` as an integral
+/// float (`0.0`) and the Rust's writer copies it, so the same integral float
+/// on both sides is the same id here. A float against an integer is a
+/// difference here too, and so is any float of any other id or count.
+pub const FLOAT_FORM_ID: [&str; 5] = ["repness_full", "group_repness", "*", "*", "group_id"];
+
 fn classify(path: &[&'static str]) -> Class {
     let at = |i: usize| path.get(i).copied().unwrap_or("");
     let last = path.last().copied().unwrap_or("");
     let integer = |rule| Class {
         rule,
-        kind: Kind::Integer,
+        kind: Kind::Integer { float_form: false },
         family: None,
     };
     let bounded = |bound, rule, family| Class {
@@ -1156,7 +1168,9 @@ fn classify(path: &[&'static str]) -> Class {
             } else if LIST_INTEGERS.contains(&last)
                 || (list, at(1)) == ("repness_full", "comment_ids")
             {
-                Kind::Integer
+                Kind::Integer {
+                    float_form: path == FLOAT_FORM_ID,
+                }
             } else {
                 Kind::Exact
             };
@@ -1464,10 +1478,10 @@ impl Walk {
 
     fn number(&mut self, path: &[&'static str], class: Class, r: &Number, p: &Number) {
         match class.kind {
-            Kind::Integer => {
+            Kind::Integer { float_form } => {
                 let holds = match (integer(r), integer(p)) {
                     (Some(a), Some(b)) => a == b,
-                    (None, None) => matches!(
+                    (None, None) if float_form => matches!(
                         (r.as_f64(), p.as_f64()),
                         (Some(a), Some(b)) if a == b && a.fract() == 0.0
                     ),
@@ -1489,19 +1503,26 @@ impl Walk {
                 }
             }
             Kind::Exact => {
-                if let (Some(a), Some(b)) = (integer(r), integer(p)) {
-                    if a != b {
-                        self.fail(class.rule, path);
+                // An integer against a float is a difference of type, and the
+                // family's largest difference is then unknown.
+                let holds = match (integer(r), integer(p)) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => match (r.as_f64(), p.as_f64()) {
+                        (Some(a), Some(b)) => {
+                            self.maxima.record(class.family, (a - b).abs());
+                            a == b
+                        }
+                        _ => {
+                            self.maxima.lose(class.family);
+                            false
+                        }
+                    },
+                    _ => {
+                        self.maxima.lose(class.family);
+                        false
                     }
-                    return;
-                }
-                let (Some(a), Some(b)) = (r.as_f64(), p.as_f64()) else {
-                    self.fail(class.rule, path);
-                    self.maxima.lose(class.family);
-                    return;
                 };
-                self.maxima.record(class.family, (a - b).abs());
-                if a != b {
+                if !holds {
                     self.fail(class.rule, path);
                 }
             }
@@ -1797,7 +1818,9 @@ impl Walk {
         };
         let holds = match (sorted(r), sorted(p)) {
             (Some(a), Some(b)) => a == b,
-            _ => same(r, p),
+            // A list of ids holds integers only: any other list differs.
+            _ if r.is_array() || p.is_array() => false,
+            _ => exactly(r, p),
         };
         if !holds {
             self.fail(Rule::Sets, path);

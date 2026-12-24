@@ -756,10 +756,17 @@ fn the_two_column_types_read_back_otherwise() {
     let rust = json_column.clone();
     assert_eq!(formed(&json_column, &rust).verdict, Verdict::Identical);
     assert_eq!(formed(&jsonb_column, &rust).verdict, Verdict::WithinBounds);
+    // Such a float read back as an integer: within bounds where a bound is
+    // read, a difference of type in an exact field (outside the bounded
+    // families an integer equals only an integer).
+    let (mut a, mut b) = (doc(), doc());
+    *at(&mut a, "/pca/comment-projection/0/2") = n("1e+16");
+    *at(&mut b, "/pca/comment-projection/0/2") = n("10000000000000000");
+    assert_eq!(formed(&b, &a).verdict, Verdict::WithinBounds);
     let (mut a, mut b) = (doc(), doc());
     *at(&mut a, "/group-aware-consensus/11") = n("1e+16");
     *at(&mut b, "/group-aware-consensus/11") = n("10000000000000000");
-    assert_eq!(formed(&b, &a).verdict, Verdict::WithinBounds);
+    assert_eq!(differs(&formed(&b, &a)).0, Rule::Exact);
 }
 
 // ---- the 589 updates of the public replay recordings ----
@@ -1673,4 +1680,95 @@ fn a_pair_not_compared_carries_its_reason_and_nothing_else() {
     nothing(&formed(&p, &r));
     nothing(&formed(&json!([1]), &doc()));
     nothing(&formed(&doc(), &Value::Null));
+}
+
+// ---- the cases of the independent re-read ----
+
+/// Outside the bounded families a value equals only a value of its own JSON
+/// type: an integer only an integer, a float only a float, a list of ids only
+/// a list of integers. The one exception is written in the code: Python
+/// writes `repness_full.group_repness.*.*.group_id` as an integral float and
+/// the Rust's writer copies it, so the same integral float on both sides is
+/// the same id there, and nowhere else.
+#[test]
+fn outside_the_bounded_families_a_value_equals_only_its_own_type() {
+    // The re-read's case: an integer against a float in a moderation set.
+    let (mut p, mut r) = (doc(), doc());
+    *at(&mut p, "/moderation/mod_in_tids") = json!([10.0, 11]);
+    *at(&mut r, "/moderation/mod_in_tids") = json!([10, 11]);
+    assert_eq!(
+        differs(&formed(&p, &r)),
+        (Rule::Sets, "moderation.mod_in_tids".to_owned())
+    );
+    // The same in a top-level set, in either direction, and floats on both
+    // sides of a list of ids.
+    for (pointer, python, rust) in [
+        ("/mod-in", json!([10, 11]), json!([10.0, 11])),
+        (
+            "/in-conv",
+            json!([0, 1, 2, 3, 4, 5.0]),
+            json!([0, 1, 2, 3, 4, 5]),
+        ),
+        (
+            "/moderation/mod_in_tids",
+            json!([10.0, 11.0]),
+            json!([10.0, 11.0]),
+        ),
+    ] {
+        let (mut p, mut r) = (doc(), doc());
+        *at(&mut p, pointer) = python.clone();
+        *at(&mut r, pointer) = rust.clone();
+        assert_eq!(
+            differs(&formed(&p, &r)).0,
+            Rule::Sets,
+            "{pointer} {python} {rust}"
+        );
+    }
+    // An exact number of no named family, and one of a key the schema does
+    // not name: an integer against the same float differs.
+    for (pointer, python, rust) in [
+        ("/group-aware-consensus/10", json!(1), json!(1.0)),
+        ("/group-aware-consensus/10", json!(0.0), json!(0)),
+        (
+            "/vote_stats/comment_stats/10/agree_ratio",
+            json!(1),
+            json!(1.0),
+        ),
+    ] {
+        let (mut p, mut r) = (doc(), doc());
+        *at(&mut p, pointer) = python.clone();
+        *at(&mut r, pointer) = rust.clone();
+        assert_eq!(
+            differs(&formed(&p, &r)).0,
+            Rule::Exact,
+            "{pointer} {python} {rust}"
+        );
+    }
+    let (mut p, mut r) = (doc(), doc());
+    p["an-unnamed-number"] = json!(2);
+    r["an-unnamed-number"] = json!(2.0);
+    assert_eq!(differs(&formed(&p, &r)), (Rule::Exact, "*".to_owned()));
+    // An id or a count written as the same integral float on both sides is
+    // not an id or a count: it differs.
+    for pointer in [
+        "/repness/0/0/n-trials",
+        "/comment_count",
+        "/votes-base/10/A/0",
+        "/repness_full/comment_repness/0/tid",
+        "/group-votes/0/votes/10/S",
+    ] {
+        let (mut p, mut r) = (doc(), doc());
+        let value = p.pointer(pointer).and_then(Value::as_i64).unwrap();
+        *at(&mut p, pointer) = json!(value as f64);
+        *at(&mut r, pointer) = json!(value as f64);
+        assert!(
+            matches!(formed(&p, &r).verdict, Verdict::Differs { .. }),
+            "{pointer}"
+        );
+    }
+    // The exception, and only there.
+    let (mut p, mut r) = (doc(), doc());
+    *at(&mut p, "/repness_full/group_repness/0/0/group_id") = json!(0.0);
+    *at(&mut r, "/repness_full/group_repness/0/0/group_id") = json!(0.0);
+    assert_eq!(formed(&p, &r).verdict, Verdict::Identical);
 }

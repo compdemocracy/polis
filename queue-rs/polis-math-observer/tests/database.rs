@@ -1181,3 +1181,43 @@ fn a_run_naming_itself_or_a_cutoff_not_the_captures_is_no_pair() {
     link(&mut r, job, back.as_deref());
     judged_again(&r);
 }
+
+/// The line of one sample with one integer of Python's stored document at
+/// `pointer` stored as the float of its own value (and read back so), the
+/// document restored and judged as before.
+fn with_float_at(r: &mut Replay, pointer: &str) -> Value {
+    let saved: Value =
+        r.db.su
+            .query_one("SELECT data FROM math_main", &[])
+            .unwrap()
+            .get(0);
+    let base = sample(r);
+    let mut edited = saved.clone();
+    let item = edited.pointer_mut(pointer).unwrap();
+    *item = serde_json::json!(item.as_i64().unwrap() as f64);
+    let back: Value =
+        r.db.su
+            .query_one("UPDATE math_main SET data=$1 RETURNING data", &[&edited])
+            .unwrap()
+            .get(0);
+    assert!(back.pointer(pointer).unwrap().is_f64(), "{pointer}");
+    let line = sample(r);
+    r.db.su
+        .execute("UPDATE math_main SET data=$1", &[&saved])
+        .unwrap();
+    assert_eq!(sample(r)["verdict"], base["verdict"]);
+    line
+}
+
+/// The independent re-read's case through the observer: in Python's stored
+/// document, an integer of a moderation set stored as a float was accepted.
+/// It differs.
+#[test]
+fn a_float_for_an_integer_in_the_stored_document_differs() {
+    let recording = Recording::read("vw-straight", &VW);
+    let mut r = three_updates(&recording);
+    let line = with_float_at(&mut r, "/moderation/mod_in_tids/0");
+    assert_eq!(line["verdict"], "differs", "{line}");
+    assert_eq!(line["rule"], "sets", "{line}");
+    assert_eq!(line["field"], "moderation.mod_in_tids", "{line}");
+}
