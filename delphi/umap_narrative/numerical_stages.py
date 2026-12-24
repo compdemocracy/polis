@@ -72,6 +72,16 @@ def _seed_evoc(seed):
         clustering.knn_graph = knn_graph
         np.random.set_state(state)
 
+    # This rests on how Numba schedules, not on its API, which promises only a
+    # thread count. In Numba 0.62.1 (the version delphi/requirements.lock pins
+    # and the image installs) the workqueue layer runs a parallel loop as one
+    # task per active queue and wraps its queue index to zero on each launch,
+    # so at one thread every parallel loop, this one and EVōC's tie-breaking
+    # loop alike, runs on queue zero's own pool thread, and the stream seeded
+    # here is the one the ties draw from. The OpenMP layer runs them on the
+    # calling thread. test_evoc_repeatable.py checks the tie draws against
+    # RandomState(seed) under each layer the image loads, so a Numba that
+    # schedules otherwise fails it.
     try:
         seed_numba_pool(seed)
     except BaseException:
