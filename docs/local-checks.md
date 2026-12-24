@@ -30,6 +30,8 @@ check. No command reduces the test selection or changes an assertion.
 | Topic comparison probe reader | `make check-topic-probe-reader` | pinned Rust, Python 3, PostgreSQL 17 |
 | Topic comparison probe, reader and runner | `make check-topic-comparison` | pinned Rust, Python 3, PostgreSQL 17, Docker |
 | Vote matrix, PCA and k-means crate | `make check-polis-pca-kmeans` | pinned Rust, Python 3 |
+| Math outputs crate | `make check-polis-math-outputs` | pinned Rust, Python 3 |
+| Math parity crate | `make check-polis-math-parity` | pinned Rust, Python 3 |
 | The Delphi and API images' Rust builds from what those images copy, with their ignore files pinned (not the migration image) | `make check-production-compile-set` | pinned Rust |
 | Job graphs | `make check-job-graphs` | Node 22.23.4, pinned Rust, Python 3, Docker |
 | CLI | `make check-polis-cli` | Python 3.12, pinned Rust |

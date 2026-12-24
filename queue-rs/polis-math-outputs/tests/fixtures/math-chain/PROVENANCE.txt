@@ -1,0 +1,31 @@
+The standard output of math-chain before the further outputs were added,
+for tests/math_chain_legacy.rs. Public fixtures: the inputs are the public
+vw export (tests/fixtures/vw/votes.csv) and the public biodiversity export
+(delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/), read in time order.
+
+legacy-stdout.json: for each of two independent warm chains (vw, biodiversity),
+at the cuts 1, 2, 5, 17 and 60 votes and every ninth of the stream (14 updates
+each, every update given the state the update before wrote), the SHA-256 and
+the length in bytes of the whole standard output, final newline included.
+The input names no further output (no "outputs" key).
+
+Made from the binary at commit afce86984434bec322b357c1d2495f822f4c07a5
+("Prepare Polis 2.55.1", the edge branch before the further outputs), built
+in a scratch worktree of that commit on an Apple M4 Pro under macOS (arm64):
+
+  (cd queue-rs && cargo build --locked --offline --release -p polis-pca-kmeans --bin math-chain)
+
+The binary's SHA-256 was
+f8c0784e3f6b8c8b5da028526228c7e646070e6b739a0fb591cdc4c8c5bb44e4.
+That binary is polis-pca-kmeans' math-chain, unchanged since; this crate's
+math-chain-outputs is it with the further outputs. The test's own driver ran
+it, from this tree:
+
+  (cd queue-rs && MATH_CHAIN_LEGACY_BINARY=<that binary> \
+     cargo test --locked -p polis-math-outputs --test math_chain_legacy -- \
+     --ignored --nocapture record_the_legacy_output)
+
+which prints one line, "RECORDING <json>"; the JSON was written here with one
+update per line (keys cut, stdout_sha256, bytes). The test then runs this
+tree's binary (debug, as cargo test builds it) the same way and must write
+the same bytes.

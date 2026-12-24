@@ -1,0 +1,74 @@
+Generated degenerate conversations and the Python engine's results on them,
+for tests/degenerate_updates.rs. Public fixtures: every vote here was made
+up for the test; no conversation's data is in this folder.
+
+The inputs (export convention: agree = +1, pass = 0, disagree = -1; a
+timestamp a minute apart per vote, in file order):
+  zero-votes.csv          the header only: no vote
+  one-participant.csv     participant 7 on comments 0..8 (9 votes)
+  one-comment.csv         participants 0..9 on comment 3 (10 votes)
+  one-base-cluster.csv    participants 0..3 all vote alike on comments 0..7
+                          (agree, agree, disagree, pass, agree, disagree,
+                          disagree, agree), comment by comment (32 votes)
+  two-base-clusters.csv   participants 0..2 vote that way, 3..5 the opposite
+                          (agree and disagree swapped, pass kept) (48 votes)
+
+The cases and their cuts (cumulative vote counts, one update each, each
+update warm from the one before; a cut of 0 is an update with no vote):
+  zero-votes                   zero-votes.csv          0
+  one-participant              one-participant.csv     4, 9
+  one-comment                  one-comment.csv         5, 10
+  one-base-cluster             one-base-cluster.csv    16, 32
+  two-base-clusters            two-base-clusters.csv   24, 48
+  zero-then-two-base-clusters  two-base-clusters.csv   0, 24, 48
+
+Per case, two recordings, made by the recorders beside the other
+recordings (the engine's own functions, unchanged):
+  <case>.chain.json    ../recorded/make_recorded_witness.py --cuts ... --repness
+                       (projections, vote counts, in-conversation set, base
+                       clusters, every grouping tried, silhouettes, the
+                       smoother, the chosen groups, representativeness and
+                       consensus)
+  <case>.tallies.json  ../tallies/make_tallies_witness.py --cuts ... --document
+                       (the tallies; per update the document's fields the
+                       empty contract names and those beside them, through
+                       the service's encoder; the contract's digest,
+                       polismath.empty_output.contract_sha256)
+The two recorders were extended for this folder, and nothing else of theirs
+changed: a cut may repeat the one before it or be 0 (an update given no
+vote: update_votes returns before reading the timestamp, so 0 is passed),
+and the tallies recorder's --document. Each recording names its CSV's
+SHA-256 (votes_csv_sha256).
+
+Engine: delphi/polismath at afce86984 (the engine's files unchanged).
+Platform (remade 2026-12-23 under Linux with glibc, the C library production
+runs on): the Delphi image (the test stage of delphi/Dockerfile; its packages
+the versions delphi/requirements.lock pins), Linux aarch64, Debian 13,
+glibc 2.41 (the container VM of an Apple M4 Pro build box), Python 3.12.16,
+numpy 1.26.4, pandas 2.3.3, scipy 1.16.3, scikit-learn 1.7.2, sqlalchemy
+2.0.44; BLAS numpy's OpenBLAS 0.3.23.dev, armv8 kernel (scipy's OpenBLAS
+0.3.29.dev, neoversen1, is loaded too), one thread; no network. Each command
+below was run as
+  docker run --rm --network none -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+    -e MKL_NUM_THREADS=1 -v <checkout>:/repo:ro -v <out>:/out -w /repo <image> \
+    python -I <the command, its --out under /out>
+and the output copied here. Compared, before it replaced it, with the
+recording made natively on macOS arm64 (Python 3.12.15, the same packages,
+OpenBLAS 0.3.23.dev armv8): every value equal; only the
+machine and Python version strings differ.
+
+Regenerate (from the repository root, in a venv of the pinned versions; the
+last line checks the bytes):
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  D=math-rs/polis-math-outputs/tests/fixtures/degenerate
+  R=queue-rs/polis-pca-kmeans/tests/fixtures/recorded/make_recorded_witness.py
+  T=math-rs/polis-math-outputs/tests/fixtures/tallies/make_tallies_witness.py
+  for spec in zero-votes:zero-votes.csv:0 one-participant:one-participant.csv:4,9 \
+      one-comment:one-comment.csv:5,10 one-base-cluster:one-base-cluster.csv:16,32 \
+      two-base-clusters:two-base-clusters.csv:24,48 \
+      zero-then-two-base-clusters:two-base-clusters.csv:0,24,48; do
+    IFS=: read -r name csv cuts <<< "$spec"
+    python -I $R --delphi delphi --votes-csv $D/$csv --cuts $cuts --repness --out $D/$name.chain.json
+    python -I $T --delphi delphi --votes-csv $D/$csv --cuts $cuts --document --out $D/$name.tallies.json
+  done
+  (cd $D && shasum -a 256 -c SHA256SUMS)

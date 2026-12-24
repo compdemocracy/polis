@@ -1,0 +1,50 @@
+[package]
+name = "polis-math-observer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "The whole-document observer: a separate, read-only program that pairs the math jobs' committed results of one update with the Python engine's stored document of the same update and prints one line (no production image builds it; nothing depends on it)."
+
+[lib]
+name = "polis_math_observer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "polis-math-observer"
+path = "src/main.rs"
+
+# No features: a feature would be a way to switch something on. The observer
+# is switched on by its own setting (POLIS_MATH_OBSERVER=1) and nothing else.
+
+[dependencies]
+anyhow = "1"
+# The math jobs' own readers, used as they are and never changed from here:
+# the chain keys, the stored results and inputs, the run records and the
+# admission manifest, the capture of Python's row and the votes' identity.
+# This package depends on the daemon's library; the daemon's packages do not
+# depend on this one.
+polis-queue-adapter = { path = ".." }
+# The Rust's whole document from the three results and the votes.
+polis-math-outputs = { path = "../polis-math-outputs" }
+# The verdict on the pair.
+polis-math-parity = { path = "../polis-math-parity" }
+# The fold, the stored states and the vote types.
+polis-pca-kmeans = { path = "../polis-pca-kmeans" }
+postgres = { version = "0.19", features = ["with-serde_json-1", "with-uuid-1"] }
+# float_roundtrip: Python's document and the results are read back exactly.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# The database tests apply the repository's release migration chain to a
+# throwaway database with the runner itself, as the math jobs' tests do.
+polis-migrate = { path = "../polis-migrate" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"

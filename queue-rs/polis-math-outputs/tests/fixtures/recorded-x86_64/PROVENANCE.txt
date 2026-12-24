@@ -1,0 +1,47 @@
+Recorded witnesses made on x86_64: the two further restart recordings of
+the Python engine (delphi/polismath), as first recorded on an x86_64 Linux
+build box, kept beside the Linux aarch64 remakes of the same commands in
+../recorded/. The tests read both, so the projection and extremity the Rust
+code computes from each recording's own centre and components are compared
+bit for bit with the values x86_64 Python wrote as well as with the values
+aarch64 Python wrote.
+
+Where from: the files ../recorded/vw-restart2-production.json and
+../recorded/vw-restart3-production.json as added in commit cb076be62 and
+held unchanged up to commit 1cf29b4ec (the same git blobs, 554a041ba2e1 and
+542a57dab8f3); commit 3d680923c replaced them in ../recorded/ with the
+aarch64 remakes. Restored here byte for byte from 1cf29b4ec: their SHA-256
+are the ones ../recorded/SHA256SUMS listed at that commit.
+
+Source export: delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/
+2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv (the same bytes as
+tests/fixtures/vw/votes.csv; each recording names its SHA-256). Public
+export convention: agree = +1, read by the replay package's sign-aware
+reader. No vote is written anywhere.
+
+Platform: x86_64 Linux, Python 3.12.3, numpy 1.26.4 with its bundled
+OpenBLAS 0.3.23.dev, pandas 2.3.3, scipy 1.16.3, scikit-learn 1.7.2, one
+BLAS thread, on delphi/polismath as of commit cb076be62. The script is
+../recorded/make_recorded_witness.py at that commit, with --order
+production and --restart-at R; at --restart-at R it applies the whole
+moderation state up to R, as the service does after a reload (neither file
+has moderation).
+  vw-restart2-production.json: N = 5, no moderation, restart at update 2.
+    The smoother chooses k = 3 at every update.
+  vw-restart3-production.json: N = 10, no moderation, restart at update 3.
+    The smoother chooses k = 2 at updates 1 and 2 and k = 3 from update 3.
+Regenerate (on an x86_64 Linux machine with those packages):
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I make_recorded_witness.py \
+    --delphi delphi --votes-csv <the vw votes.csv> --ticks 5 \
+    --order production --restart-at 2 --out vw-restart2-production.json
+  ... --ticks 10 --order production --restart-at 3 --out vw-restart3-production.json
+
+Against the aarch64 remakes: every participant list, row and column order,
+group, base cluster, chosen k and smoother state is the same; projections,
+components, centres and silhouettes differ in their last bits (x86_64 and
+aarch64 BLAS kernels sum in different orders). The comment geometry test
+(tests/comment_geometry.rs) takes each file's own centre and components as
+input, so it compares the Rust geometry with what each platform's Python
+computed from the same input.
+
+SHA256SUMS lists every file in this folder.

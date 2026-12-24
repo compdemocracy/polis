@@ -1,0 +1,51 @@
+Copies, byte for byte, of the files tests/from_rust_document.rs reads, so
+that it reads them at run time from inside this crate: never by include_str!
+across crates or out of math-rs, and never from another crate's tree. The
+test checks each file's SHA-256 against SHA256SUMS (this folder) when it
+reads it. Public fixtures only: the two public exports (agree = +1, read
+through the vote convention module), the Python engine's document recordings
+made from them and from the made-up degenerate conversations, and the
+Python engine's empty-output contract.
+
+Each copy's original, from the repository root:
+
+  2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+      delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+  2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv
+      delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv
+  battery-vw-every-vote-56.json
+      math-rs/polis-math-outputs/tests/fixtures/document/battery-vw-every-vote-56.json
+  battery-vw-single-cut.json
+      math-rs/polis-math-outputs/tests/fixtures/document/battery-vw-single-cut.json
+  biodiversity-6.json
+      math-rs/polis-math-outputs/tests/fixtures/document/biodiversity-6.json
+  one-base-cluster.csv
+      math-rs/polis-math-outputs/tests/fixtures/degenerate/one-base-cluster.csv
+  one-base-cluster.json
+      math-rs/polis-math-outputs/tests/fixtures/document/one-base-cluster.json
+  one-comment.csv
+      math-rs/polis-math-outputs/tests/fixtures/degenerate/one-comment.csv
+  one-comment.json
+      math-rs/polis-math-outputs/tests/fixtures/document/one-comment.json
+  one-participant.csv
+      math-rs/polis-math-outputs/tests/fixtures/degenerate/one-participant.csv
+  one-participant.json
+      math-rs/polis-math-outputs/tests/fixtures/document/one-participant.json
+  pc-zerovote-01-empty.json
+      delphi/scripts/schedules/pc-zerovote-01-empty.json
+  two-base-clusters.csv
+      math-rs/polis-math-outputs/tests/fixtures/degenerate/two-base-clusters.csv
+  two-base-clusters.json
+      math-rs/polis-math-outputs/tests/fixtures/document/two-base-clusters.json
+  vw-10.json
+      math-rs/polis-math-outputs/tests/fixtures/document/vw-10.json
+  vw-moderation-5.json
+      math-rs/polis-math-outputs/tests/fixtures/document/vw-moderation-5.json
+  zero-then-two-base-clusters.json
+      math-rs/polis-math-outputs/tests/fixtures/document/zero-then-two-base-clusters.json
+  zero-votes.csv
+      math-rs/polis-math-outputs/tests/fixtures/degenerate/zero-votes.csv
+  zero-votes.json
+      math-rs/polis-math-outputs/tests/fixtures/document/zero-votes.json
+
+When an original changes, copy it again and update SHA256SUMS.

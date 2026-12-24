@@ -1,0 +1,12 @@
+{
+ "python": "3.12.16",
+ "machine": "aarch64",
+ "numpy": "1.26.4",
+ "participants": 131072,
+ "agrees": 65537,
+ "vote_stats": {
+  "sha256": "56fed871dbd2aa7135b4e374edae34a58d86ccecdf75c84bbb23abe5212c899d",
+  "bytes": 9981647
+ },
+ "comment_0": "{\"n_votes\": 131072, \"n_agree\": 65537, \"n_disagree\": 65535, \"agree_ratio\": 0.5000076293945312}"
+}

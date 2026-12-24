@@ -1526,6 +1526,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-math-observer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "polis-math-outputs",
+ "polis-math-parity",
+ "polis-migrate",
+ "polis-pca-kmeans",
+ "polis-queue-adapter",
+ "postgres",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
+name = "polis-math-outputs"
+version = "0.1.0"
+dependencies = [
+ "polis-pca-kmeans",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "polis-math-parity"
+version = "0.1.0"
+dependencies = [
+ "polis-math-outputs",
+ "polis-math-routing",
+ "polis-pca-kmeans",
+ "polis-routing-draw",
+ "polis-routing-plan",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "polis-math-routing"
 version = "0.1.0"
 dependencies = [

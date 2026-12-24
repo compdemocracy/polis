@@ -1,0 +1,8 @@
+timestamp,datetime,comment-id,voter-id,vote
+1700000001,generated,1,2,-1
+1700000002,generated,2,2,0
+1700000003,generated,0,1,1
+1700000004,generated,1,3,0
+1700000064,generated,0,3,0
+1700000065,generated,2,0,1
+1700000066,generated,1,0,-1

@@ -1,0 +1,103 @@
+Python's whole math_main document, update by update, for the two public
+conversations: the reference queue-rs/tests/math_document_observation.rs
+replays the math job daemon against, with the comparison of the whole
+document on. Public fixtures only (delphi/real_data); the conversation id
+written in every document (1) is the test's made-up conversation.
+
+Made by make_whole_document_recording.py (in this folder; its header says
+exactly what it runs): the Python engine's own functions, unchanged, in the
+order the poller runs them (delphi/polismath/poller/service.py): a cold first
+update (every row and the whole moderation state), then votes updates and
+moderation updates, each followed by recompute(); then the document as
+MathWriter.write_conv_updates makes it (to_dict() through the service's
+encoder), the value the service sends to Postgres. Votes are read by the
+replay package's sign-aware reader (export convention: agree = +1); no vote is
+written anywhere.
+
+The four recordings
+  vw-straight.jsonl.xz             vw, 4,683 rows in steps of 100: 77 updates
+  biodiversity-straight.jsonl.xz   biodiversity, 29,802 rows in steps of 500:
+                                   105 updates
+  vw-single.jsonl.xz               vw, the first 200 rows one row a step:
+                                   206 updates
+  biodiversity-single.jsonl.xz     biodiversity, the first 200 rows one row a
+                                   step: 201 updates
+
+The update order (the four .schedule files). A step commits its rows and the
+comments that arrived with them together. The poller has two loops, votes and
+moderation, and after a step each publishes an update of its own (the
+moderation loop only when the step brought comments), in either order. The
+order here is the one a live replay of the same exports gave on 2026-12-24:
+PostgreSQL 17, the Python poller and the math job daemon in one Compose stack
+on an x86_64 Linux machine, the same steps, each row given the database's clock.
+Each schedule line is one of that run's engine updates as its own recompute
+line reported it: the update's number (the engine's math_tick, from 0), v or
+m, the rows of its batch, and the vote matrix's cells, columns and rows after
+it. The recorder reproduces the order and stops if a batch or one of the
+three counts is not the schedule's: all 589 updates matched. Which loop
+published first after a step is a fact of that run and of nothing else; the
+rows' created here are the epoch 1700000000000 plus the row's position in the
+export's time order, not that run's clock.
+
+Biodiversity's update 26 is a moderation update with no vote changed: the ten
+comments of the step that ends at row 7,000, polled before that step's votes
+were read (the engine had read 6,500 rows, as at update 25).
+
+Recorded form: JSON lines. The first line is the header: the form, the
+export's and the schedule's SHA-256, every comment's [tid, mod] as the
+comments export records it, and the versions of what ran. Each further line is
+one update: update, kind (v or m), batch, db_rows and db_comments (what the
+database holds at that moment), py_rows (the rows the engine has read), t (the
+last_vote_timestamp the writer stores) and document (the whole document, as
+plain JSON numbers: Python's repr of a float reads back to the same bits).
+
+Engine: delphi/polismath at c182e2661.
+Platform: a local build of the Delphi image (delphi/Dockerfile; its packages
+the versions delphi/requirements.lock pins), image id sha256:53d93257622c,
+Linux aarch64, glibc 2.41 (the container VM of an Apple M4 Pro build machine),
+Python 3.12.16, numpy 1.26.4, pandas 2.3.3, scipy 1.16.3, scikit-learn 1.7.2;
+BLAS numpy's OpenBLAS 0.3.23.dev, armv8 kernel (scipy's OpenBLAS 0.3.29.dev,
+neoversen1, is loaded too), one thread each; no network. Each command below
+was run as
+  docker run --rm --network none -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+    -e MKL_NUM_THREADS=1 -v <checkout>:/repo:ro -v <out>:/out -w /repo <image> \
+    python -I <the command, its --out under /out>
+and each output compressed with xz -9 -T1 (XZ Utils 5.8.2).
+
+Sizes (bytes), as recorded and as committed:
+  vw-straight             7,804,404      646,452
+  biodiversity-straight  31,925,899    2,101,040
+  vw-single               5,675,448      192,932
+  biodiversity-single     4,276,724       42,060
+  together               49,682,475    2,982,484
+
+SHA-256 of each recording before compression:
+  c3ea7e50b937fda660dc5d2ae531ad9ef8b1e7920e750f6d8fa6e104ecd03d97  vw-straight.jsonl
+  c5f3d7140fc17c6f87b2849b261a17d4a4208c5fa4cd43666fffd42b2de18b6a  biodiversity-straight.jsonl
+  a554263941206a99b07ad091fdc43b2afe53acf2bc8c6e146853f6a564f73512  vw-single.jsonl
+  de0c12f91be1d315762591ccc148a87a95b8203ba2dfdbb7ed6730b14f89d97b  biodiversity-single.jsonl
+SHA256SUMS holds the SHA-256 of every file in this folder as committed.
+
+The document's math_tick field is the engine's wall clock at recording, so a
+regenerated recording differs in that field and has new checksums; nothing
+reads the field (the test writes the update's number to the math_tick column,
+which is what the math jobs read).
+
+Regenerate (from the repository root, in the image above or a venv of the
+pinned versions):
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+  F=queue-rs/tests/fixtures/math-document-replay
+  R=$F/make_whole_document_recording.py
+  VW=delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd
+  BIO=delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53
+  python -I $R --delphi delphi --votes-csv $VW-votes.csv --comments-csv $VW-comments.csv --name vw-straight --step 100 --schedule $F/vw-straight.schedule --out vw-straight.jsonl
+  python -I $R --delphi delphi --votes-csv $BIO-votes.csv --comments-csv $BIO-comments.csv --name biodiversity-straight --step 500 --schedule $F/biodiversity-straight.schedule --out biodiversity-straight.jsonl
+  python -I $R --delphi delphi --votes-csv $VW-votes.csv --comments-csv $VW-comments.csv --name vw-single --step 1 --rows 200 --schedule $F/vw-single.schedule --out vw-single.jsonl
+  python -I $R --delphi delphi --votes-csv $BIO-votes.csv --comments-csv $BIO-comments.csv --name biodiversity-single --step 1 --rows 200 --schedule $F/biodiversity-single.schedule --out biodiversity-single.jsonl
+  xz -9 -T1 vw-straight.jsonl biodiversity-straight.jsonl vw-single.jsonl biodiversity-single.jsonl
+
+In polis-math-parity (tests/fixtures/math-document-replay/): copied
+unchanged, with this paragraph added, for tests/document_verdict.rs, which
+reads Python's documents only. The replay test named in the first paragraph
+is not in this crate; the Rust's documents of these updates are produced by
+running the math job daemon and are not recorded here.
