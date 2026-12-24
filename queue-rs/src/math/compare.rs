@@ -132,7 +132,8 @@
 //!   judged for the fields no reason covers (`equal_unjudged` when a reason
 //!   covers every one).
 //! - Every other start of a k-means chain but one, a cold start with Python
-//!   at the conversation's first update, re-runs its own update from
+//!   at the conversation's first update (whose k-means computes that update
+//!   from nothing, as Python's did: `jobs::math::steps`), re-runs its own update from
 //!   Python's document of a running state: a seed again as parted or as
 //!   rebuilt, a first chain begun after Python's first update, a chain seeded
 //!   again because its history was not whole (or its job died, or the tick

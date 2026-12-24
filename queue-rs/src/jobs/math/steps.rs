@@ -13,7 +13,15 @@
 //! upstream job's result (k-means reads the PCA of the same update;
 //! representativeness reads the k-means and, through the k-means run's own
 //! record, the PCA whose order the votes are folded in). Every result is
-//! checked against the output digest the manifest names. The votes up to T
+//! checked against the output digest the manifest names. One first job
+//! reads no seed for its k-means: a k-means chain begun cold with Python at
+//! the conversation's first update (`observe::carried::KmeansStart::Cold`,
+//! by the manifest and the first tick the daemon was told,
+//! `JobContext::python_first_tick`) computes that update from nothing,
+//! exactly as the library's first update of a conversation does
+//! (`polis_pca_kmeans::state::cold_kmeans`): no groups, no k, the smoother
+//! as at a conversation's start, so its k and groups are its own; its PCA
+//! still starts from the seed. The votes up to T
 //! come through the one votes reader (`crate::math::votes`), decoded by the
 //! storage convention; nothing here states a vote's sign.
 //!
@@ -81,7 +89,7 @@ use crate::math::votes::{
 use polis_pca_kmeans::kmeans::{KmeansInput, Point, kmeans_update, vote_counts_before_moderation};
 use polis_pca_kmeans::repness::{repness, unfold_groups};
 use polis_pca_kmeans::state::{
-    PcaOutput, read_kmeans, read_pca, write_kmeans, write_pca, write_repness,
+    PcaOutput, cold_kmeans, read_kmeans, read_pca, write_kmeans, write_pca, write_repness,
 };
 use polis_pca_kmeans::{
     Pca, Pid, Seed, Tid, first_fold_rows, fold, pca, project, row_order_agrees, seed_from_document,
@@ -316,6 +324,10 @@ struct Bound {
     /// A chain's first job seeded again after updates passed over
     /// (`Manifest::completes_a_seed`): the seed is stored as the result.
     completes: bool,
+    /// k-means: the chain's first job, begun cold with Python at the
+    /// conversation's first update (`observe::carried::KmeansStart::Cold`):
+    /// it computes from nothing, never from the seed.
+    from_empty: bool,
     /// k-means: the chain's first job completed a seed after updates passed
     /// over, read from that job's manifest because the result this job
     /// continues from was stored by other code without the fact.
@@ -503,6 +515,7 @@ impl MathStep {
         // the chain's first job's own manifest, which every build leaves as
         // it is and which stays while the chain does (`store::root_manifest`).
         let mut unseeded = false;
+        let mut from_empty = false;
         let mut gap_not_found = false;
         let mut other_code = false;
         let root_gap = |tx: &mut postgres::Transaction<'_>, key: &str, root: uuid::Uuid| {
@@ -553,6 +566,11 @@ impl MathStep {
             let doc: Value =
                 serde_json::from_slice(&bytes).map_err(|_| permanent("math_seed_refused"))?;
             let seed = seed_from_document(&doc).map_err(|_| permanent("math_seed_refused"))?;
+            from_empty = self.kind == MathKind::Kmeans
+                && matches!(
+                    observe::carried::KmeansStart::of(&m, job.python_first_tick()),
+                    observe::carried::KmeansStart::Cold
+                );
             Start::Seed(s.sha256.clone(), Box::new(seed))
         } else {
             return Err(permanent("math_manifest_unreadable"));
@@ -670,6 +688,7 @@ impl MathStep {
             python_in_conv: capture.in_conv_order().to_vec(),
             reseed: m.reseed,
             completes: m.completes_a_seed(),
+            from_empty,
             unseeded,
             gap_not_found,
             other_code,
@@ -788,11 +807,15 @@ impl MathStep {
                     Start::Previous(_, bytes) => {
                         read_kmeans(&bytes).map_err(|_| permanent("math_previous_unreadable"))?
                     }
+                    // A chain begun cold with Python at the conversation's
+                    // first update computes it from nothing, as Python did:
+                    // the seed's groups and its count of 1 are not read.
                     // After a rebuild Python's smoother starts cold: the
                     // seed counts the stored choice as it does. After a
                     // parting, a pending switch the document cannot show
                     // is lost (polis_pca_kmeans::seed, the module's notes).
                     Start::Seed(_, seed) => match b.reseed {
+                        _ if b.from_empty => cold_kmeans(),
                         Some(Reseed::Rebuilt) if !b.completes => seed.after_rebuild().kmeans,
                         _ => seed.kmeans,
                     },

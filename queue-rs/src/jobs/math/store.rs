@@ -1298,6 +1298,7 @@ impl Lease {
 ///         manifest: vec![],
 ///         config_sha256: String::new(),
 ///         input_sha256: String::new(),
+///         python_first_tick: 0,
 ///     }
 /// }
 /// ```
@@ -1317,6 +1318,13 @@ pub struct JobContext {
     manifest: Vec<u8>,
     config_sha256: String,
     input_sha256: String,
+    /// The `math_tick` Python gives a conversation's first update, as the
+    /// daemon that claimed the job was told (`Worker::python_first_tick`;
+    /// `observe::carried::PYTHON_FIRST_TICK` unless a replay says
+    /// otherwise). Not stored and not read from the database: the k-means
+    /// step reads it to tell a chain begun cold with Python at the
+    /// conversation's first update (`observe::carried::KmeansStart::Cold`).
+    python_first_tick: i64,
 }
 
 impl JobContext {
@@ -1360,6 +1368,21 @@ impl JobContext {
         &self.manifest
     }
 
+    /// The `math_tick` Python gives a conversation's first update, as the
+    /// daemon that claimed the job was told.
+    pub fn python_first_tick(&self) -> i64 {
+        self.python_first_tick
+    }
+
+    /// The same context, as a daemon told that Python's first update is
+    /// `tick` claims it (`Worker::python_first_tick`).
+    pub(crate) fn told_python_first_tick(self, tick: i64) -> Self {
+        Self {
+            python_first_tick: tick,
+            ..self
+        }
+    }
+
     /// Unit-test fixture constructor inside this crate only. Carries blank
     /// admission digests so it can never pass [`finish`].
     #[cfg(test)]
@@ -1389,6 +1412,7 @@ impl JobContext {
             manifest,
             config_sha256: String::new(),
             input_sha256: String::new(),
+            python_first_tick: carried::PYTHON_FIRST_TICK,
         }
     }
 }
@@ -1442,6 +1466,7 @@ pub fn job_context(db: &mut Client, lease: &Lease) -> Result<Option<JobContext>>
         manifest,
         config_sha256: lease.config_sha256.clone(),
         input_sha256: lease.input_sha256.clone(),
+        python_first_tick: carried::PYTHON_FIRST_TICK,
     }))
 }
 

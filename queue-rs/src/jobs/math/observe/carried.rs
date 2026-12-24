@@ -277,7 +277,9 @@ pub const PYTHON_FIRST_TICK: i64 = 0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KmeansStart {
     /// At Python's first update, bound to its PCA chain's first job, with no
-    /// class and nothing passed over.
+    /// class and nothing passed over. Its first job's k-means computes that
+    /// update from nothing, as the library's first update of a conversation
+    /// does, never from the seed (`steps`).
     Cold,
     /// No class, bound to its PCA chain's first job, at an update after
     /// Python's first: a first chain begun after Python's first update, or

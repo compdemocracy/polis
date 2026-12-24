@@ -680,7 +680,11 @@ impl Worker {
     pub fn run_claimed(&mut self, lease: &Lease) -> Result<Outcome> {
         let _phase = phase::enter(phase::Phase::Capture);
         self.transition(lease, "queued", "running", None);
-        let context = store::job_context(self.db()?, lease);
+        // The step reads the first tick this daemon was told from the context
+        // (a k-means chain begun cold with Python computes from nothing).
+        let first_tick = self.python_first_tick;
+        let context = store::job_context(self.db()?, lease)
+            .map(|c| c.map(|c| c.told_python_first_tick(first_tick)));
         let ctx = match context {
             Ok(Some(ctx)) => ctx,
             Ok(None) => {

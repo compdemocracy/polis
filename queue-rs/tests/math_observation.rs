@@ -21,9 +21,12 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use polis_pca_kmeans::state::{read_kmeans, read_pca};
+use polis_pca_kmeans::kmeans::{
+    KmeansInput, KmeansOutput, KmeansState, Point, kmeans_update, vote_counts_before_moderation,
+};
+use polis_pca_kmeans::state::{cold_kmeans, read_kmeans, read_pca};
 use polis_pca_kmeans::votes::{SOURCE_AGREE_EXPORT, StorageConvention};
-use polis_pca_kmeans::{Pid, Tid, Vote, seed_from_document};
+use polis_pca_kmeans::{Pid, Seed, Tid, Vote, fold, project, seed_from_document};
 use polis_queue_adapter::{
     jobs::{
         config::{self, KeepResults, Load},
@@ -43,12 +46,12 @@ use polis_queue_adapter::{
             store::{self, JobContext, Output},
         },
     },
-    math::votes::ReadLimits,
+    math::votes::{ReadLimits, read_votes_up_to},
 };
 use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::{Read as _, Write as _},
     net::{Shutdown, TcpListener, TcpStream},
     num::NonZeroUsize,
@@ -75,6 +78,10 @@ const KSWITCH: &str =
     include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-kswitch-documents.json");
 const MODERATION: &str =
     include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-moderation-documents.json");
+/// Python's own recording of the same ten updates as `KSWITCH`, with its
+/// smoother's state at each.
+const KSWITCH_PRODUCTION: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-kswitch-production.json");
 const RESTART: &str =
     include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart-documents.json");
 const RESTART_2: &str =
@@ -4056,6 +4063,151 @@ fn a_chain_from_a_cold_start_at_the_first_update_still_judges_k() {
         assert_eq!(line["judged"], 1, "{line}");
         assert_eq!(line["k_rust"], line["k_python"], "{line}");
     }
+}
+
+/// The k-means of update `tick` as the step computes it from `state`: the
+/// stored PCA of the same update, the votes up to its T read by the one votes
+/// reader, folded in that PCA's order without Python's moderated-out
+/// comments, and the counts before moderation.
+fn kmeans_of_update(r: &mut Replay, tick: i64, state: &KmeansState) -> KmeansOutput {
+    let (m, _) = r.db.bound(MathKind::Kmeans, tick);
+    let p = read_pca(&r.db.result(MathKind::Pca, tick).output).unwrap();
+    let votes = read_votes_up_to(&mut r.db.login(), ZID, m.capture.t, &ReadLimits::default())
+        .unwrap()
+        .votes;
+    let held: BTreeSet<Tid> = r.documents[(tick - r.db.first_tick) as usize]["mod-out"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| Tid(t.as_i64().unwrap() as i32))
+        .collect();
+    let matrix = fold(&p.order, &votes, &held);
+    let proj: Vec<(Pid, Point)> = matrix
+        .rows()
+        .iter()
+        .copied()
+        .zip(project(&matrix, &p.pca))
+        .collect();
+    let counts = vote_counts_before_moderation(matrix.rows(), &votes);
+    kmeans_update(
+        &KmeansInput {
+            proj: &proj,
+            vote_counts: &counts,
+            n_comments: matrix.n_cols(),
+        },
+        state,
+    )
+}
+
+/// The seed the k-means job of update `tick` was bound to (a chain's first
+/// job), as the step reads it.
+fn kmeans_seed(r: &mut Replay, tick: i64) -> Seed {
+    let (_, record) = r.db.bound(MathKind::Kmeans, tick);
+    let bytes = store::input(
+        &mut r.db.su,
+        ENV,
+        ZID,
+        record.seed_sha256.as_deref().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    seed_from_document(&serde_json::from_slice(&bytes).unwrap()).unwrap()
+}
+
+/// A k-means chain begun cold with Python at the conversation's first update
+/// computes that update from nothing, exactly as the library's first update
+/// of a conversation does (`cold_kmeans`, the start the library's own tests
+/// give one): no groups, no k, the smoother as at a conversation's start. Its
+/// stored result is that, never the update from the seed's groups at
+/// Python's k and its count of 1, which the build before this stored; so its
+/// smoother has counted this update's best k once, as Python's had.
+#[test]
+fn a_kmeans_chain_begun_cold_at_the_first_update_computes_it_from_nothing() {
+    let mut r = Replay::new(KSWITCH);
+    r.update(1, |_| {});
+    let (m, _) = r.db.bound(MathKind::Kmeans, 1);
+    assert_eq!(
+        observe::carried::KmeansStart::of(&m, 1),
+        observe::carried::KmeansStart::Cold
+    );
+    let stored = read_kmeans(&r.db.result(MathKind::Kmeans, 1).output).unwrap();
+    let from_nothing = kmeans_of_update(&mut r, 1, &cold_kmeans().state);
+    let seed = kmeans_seed(&mut r, 1);
+    assert!(
+        seed.kmeans.chosen_k.is_some(),
+        "the seed holds Python's groups"
+    );
+    let from_the_seed = kmeans_of_update(&mut r, 1, &seed.kmeans.state);
+    assert_ne!(
+        from_the_seed, from_nothing,
+        "the two starts give two results"
+    );
+    assert_eq!(stored, from_nothing, "computed from nothing");
+    assert_eq!(stored.state.smoother.last_k_count, 1);
+    // Every later update of the chain continues from its own result, and its
+    // smoother is Python's at every update (Python's recording of the same
+    // ten updates).
+    let python: Value = serde_json::from_str(KSWITCH_PRODUCTION).unwrap();
+    let mut previous = stored;
+    for tick in 1..=r.documents.len() as i64 {
+        if tick > 1 {
+            r.update(tick as usize, |_| {});
+        }
+        let got = read_kmeans(&r.db.result(MathKind::Kmeans, tick).output).unwrap();
+        if tick > 1 {
+            assert_eq!(got, kmeans_of_update(&mut r, tick, &previous.state));
+        }
+        let sm = &python["ticks"][(tick - 1) as usize];
+        assert_eq!(sm["tick"], tick);
+        let sm = &sm["smoother"];
+        assert_eq!(
+            (
+                got.state.smoother.last_k.map(|k| k as u64),
+                u64::from(got.state.smoother.last_k_count),
+                got.state.smoother.smoothed_k.map(|k| k as u64),
+            ),
+            (
+                sm["last_k"].as_u64(),
+                sm["last_k_count"].as_u64().unwrap(),
+                sm["smoothed_k"].as_u64(),
+            ),
+            "update {tick}: the smoother is Python's"
+        );
+        previous = got;
+    }
+}
+
+/// A chain's first k-means job at any start but the cold one still starts
+/// from Python's document: here a first chain begun at update 3, after
+/// Python's first update (`KmeansStart::AfterPythonsFirstUpdate`). Its
+/// stored result is the update from the seed's groups at Python's k and its
+/// count of 1, and not the update from nothing.
+#[test]
+fn a_kmeans_chain_begun_warm_still_starts_from_pythons_document() {
+    let mut r = Replay::new(KSWITCH);
+    r.python_writes(1, |_| {});
+    r.python_writes(2, |_| {});
+    r.update(3, |_| {});
+    let (m, _) = r.db.bound(MathKind::Kmeans, 3);
+    let start = observe::carried::KmeansStart::of(&m, 1);
+    assert_eq!(
+        start,
+        observe::carried::KmeansStart::AfterPythonsFirstUpdate
+    );
+    assert!(start.is_warm());
+    let stored = read_kmeans(&r.db.result(MathKind::Kmeans, 3).output).unwrap();
+    let seed = kmeans_seed(&mut r, 3);
+    assert!(
+        seed.kmeans.chosen_k.is_some(),
+        "the seed holds Python's groups"
+    );
+    let from_the_seed = kmeans_of_update(&mut r, 3, &seed.kmeans.state);
+    let from_nothing = kmeans_of_update(&mut r, 3, &cold_kmeans().state);
+    assert_ne!(
+        from_the_seed, from_nothing,
+        "the two starts give two results"
+    );
+    assert_eq!(stored, from_the_seed, "copied from Python's document");
 }
 
 /// Every k-means result at and after update `from` carries `reseeded_warm`,
