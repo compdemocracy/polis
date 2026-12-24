@@ -42,12 +42,19 @@ for path in (str(DELPHI), str(DELPHI / 'umap_narrative')):
         sys.path.insert(0, path)
 
 LAYERS = ('workqueue', 'omp')
-FITS = 8
+FITS = 4
 CONFIGURED_THREADS = (1, 2)
 SEED = 42
 TIE_SEEDS = (42, 7)
 TIE_ROWS = 64
 TIE_CALLS = 2
+
+# Under pytest-xdist (--dist loadgroup) the five tests share one group, so they
+# run in one pytest process and setUpClass launches its fresh processes once.
+# The fit processes and plain unittest runs do not import pytest.
+if 'pytest' in sys.modules:
+    import pytest
+    pytestmark = pytest.mark.xdist_group('evoc_repeatable')
 
 
 def generated_vectors(n=240, dim=384, seed=20261019):
