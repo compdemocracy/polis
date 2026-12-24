@@ -90,6 +90,17 @@
 //!   whoever an update admitted. They stay until the chain is seeded again,
 //!   hence `skipped_since_seed`. When both are equal nothing is left of the
 //!   update passed over once the window is past, and the reason is not named.
+//!   A third effect does not fade either, and no reason excuses it past the
+//!   window: Python's k-means starts each update from the one before, so the
+//!   base clusters of a chain that went on past such an update stay other
+//!   than Python's (a few participants, at every later update, on the public
+//!   biodiversity export). So a chain no longer goes on past one: the
+//!   admission seeds it again at the next update
+//!   (`jobs::math::admission`), whose line and window say `reseeded_parted`,
+//!   with `skipped_updates` when it is the PCA chain that was seeded again
+//!   (its start vectors are older than the update before). A chain's own
+//!   facts give `skipped_updates` and `skipped_since_seed` only on results
+//!   stored before that.
 //! - After a restart Python has no in-conversation set and rebuilds it from
 //!   the threshold and the floor of 15. The floor acts only when fewer than 15
 //!   are over the threshold, and then the rebuilt set has at most 15.
@@ -134,7 +145,8 @@
 //! - A chain's updates passed over since its seed are the ticks it has no
 //!   result for. An import raises the conversation's tick too
 //!   (`server/src/workers/import-processor.ts`), so one counts as an update
-//!   passed over although Python may have written no document at that tick.
+//!   passed over although Python may have written no document at that tick,
+//!   and the chain is seeded again at the next update as after any other.
 //!   Nothing deletes results today; once something does, a deleted result
 //!   counts as an update passed over.
 

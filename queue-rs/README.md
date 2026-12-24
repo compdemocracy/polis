@@ -377,8 +377,12 @@ mode's loop on every pass). Only the conversations listed in `POLIS_JOBS_MATH_CO
 or unset: none, never all), under the served label `POLIS_JOBS_MATH_ENV`.
 One read-only snapshot over stored rows decides what is due: PCA when
 `math_main.math_tick` is above the chain's newest admitted or refused tick
-and its newest job has succeeded (so a surge leaves one job in flight and
-the job records how many updates it skipped); a dead or cancelled newest job
+and its newest job has succeeded (so a surge leaves one job in flight; the
+chain then has no job for the updates in between, and since Python's k-means
+starts each update from the one before, the admission of the next update
+supersedes the chain as parted and starts a new one from that update's seed
+instead of going on, for a k-means chain that would pass over an update as
+for a PCA chain); a dead or cancelled newest job
 stops the chain and the next tick starts a new one from that update's seed;
 a lower tick supersedes the chain. k-means and representativeness follow the
 newest result under the active upstream chain's root, and their chain keys

@@ -938,64 +938,82 @@ fn a_changed_document_in_the_window_differs_in_window_when_the_reason_explains_t
 }
 
 /// Python's update 3 is written and passed over (a surge: update 4 is there
-/// when the worker looks). The chain's path is then not Python's: the line of
-/// update 4 and those of the four after it say so (the chain's smoother is a
-/// step behind, so it takes the new k an update later than Python), and the
-/// column order stays explained after them.
+/// when the worker looks). Python's k-means stepped there and the chain's did
+/// not, so the chain does not go on: it is superseded as parted, and update 4
+/// is a new chain's first, from Python's document of update 4. Its line and
+/// those of the four after it say so; no update is counted as passed over by
+/// a chain, because none goes on past one; and past the window nothing is
+/// excused.
 #[test]
-fn an_update_passed_over_is_a_reason_for_the_window_and_for_the_column_order_after_it() {
+fn an_update_passed_over_seeds_the_chains_again_and_is_a_reason_for_their_window_only() {
     let mut r = Replay::new(KSWITCH);
-    r.run(1, 2);
+    let before = r.run(1, 2);
     r.python_writes(3, |_| {});
-    let line = r.update(4, swap_two_columns);
-    assert_eq!(line["skipped_updates"], 1);
-    assert_eq!(line["skipped_since_seed"], 1);
-    assert_eq!(line["updates_since_seed"], 2);
+    let line = r.update(4, |_| {});
+    assert_eq!(line["skipped_updates"], 0);
+    assert_eq!(line["skipped_since_seed"], 0);
+    assert_eq!(line["updates_since_seed"], 0);
     assert_eq!(
         names(&line, "window_reasons"),
-        ["seeded", "skipped_updates", "skipped_since_seed"]
+        ["reseeded_parted", "skipped_updates"]
     );
-    assert_eq!(line["verdict"], "differs_in_window", "{line}");
-    assert!(names(&line, "differing").contains(&"column_order".to_owned()));
-    r.run(5, 8).iter().for_each(unequal_is_expected);
-    let line = r.update(9, swap_two_columns);
-    assert_eq!(names(&line, "window_reasons"), ["skipped_since_seed"]);
-    assert_eq!(line["verdict"], "differs_in_window", "{line}");
-    let line = r.update(10, shift_a_component);
+    assert_eq!(line["verdict"], "agrees_at_seed", "{line}");
+    assert_ne!(line["chain"], before[0]["chain"], "a new chain: {line}");
+    assert_eq!(line["first_chain"], before[0]["chain"], "{line}");
+    let old: Uuid = before[0]["chain"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        chain_state(&mut r.db, old),
+        (
+            "superseded".to_owned(),
+            Some(
+                "reseed (parted) at tick 4: 1 of python's updates since tick 2 passed over"
+                    .to_owned()
+            )
+        )
+    );
+    // The new chain follows Python's column order from its seed on.
+    let window = r.run(5, 8);
+    window.iter().for_each(unequal_is_expected);
+    for line in &window {
+        assert_eq!(line["chain"], window[0]["chain"], "{line}");
+        assert_eq!(line["skipped_since_seed"], 0, "{line}");
+        assert_eq!(line["column_order_equal"], true, "{line}");
+        assert_eq!(line["base_clusters_equal"], true, "{line}");
+    }
+    // What a seed cannot take from a document, pinned as it is: Python
+    // chooses k = 3 from update 6, from a grouping for k = 3 it has carried
+    // since its first update. A document holds only the groups of the chosen
+    // k, so the new chain's grouping for k = 3 began at update 4, and it still
+    // chooses 2 one update past its window, where nothing excuses it. (The
+    // chain that went on past update 3 took the new k one update after
+    // Python and agreed from there.)
+    let line = r.update(9, |_| {});
+    assert_eq!(names(&line, "window_reasons"), Vec::<String>::new());
+    assert_eq!((&line["k_python"], &line["k_rust"]), (&json!(3), &json!(2)));
     assert_eq!(line["verdict"], "differs", "{line}");
-    assert_eq!(names(&line, "unexplained"), ["pca_comps"]);
+    assert_eq!(names(&line, "unexplained"), ["k", "groups", "repness"]);
+    assert_eq!(line["judged"], 1, "{line}");
 }
 
 /// A conversation that Python updates faster than its chains follow: every
-/// second update is written and passed over. The next admission finds the row
-/// order parted and seeds again, so no chain gets past its first update: each
-/// line starts from Python's own document, never says `agrees` and is never
-/// judged, and the conversation is many chains under one `first_chain`.
+/// second update is written and passed over. The next admission seeds again
+/// (an update was passed over; at 5, 7 and 9 the row order had parted too),
+/// so no chain gets past its first update: each line starts from Python's
+/// own document, never says `agrees` and is never judged, and the
+/// conversation is many chains under one `first_chain`.
 #[test]
 fn a_conversation_updated_in_bursts_is_never_judged_and_is_one_conversation_in_the_lines() {
     let mut r = Replay::new(KSWITCH);
     let first = r.update(1, |_| {});
     let conversation = first["first_chain"].clone();
     assert_eq!(conversation, first["chain"]);
-    // The second update read still continues the first chain.
-    r.python_writes(2, |_| {});
-    let line = r.update(3, |_| {});
-    assert_eq!(
-        (&line["updates_since_seed"], &line["skipped_updates"]),
-        (&json!(1), &json!(1))
-    );
-    assert_eq!(
-        (&line["judged"], &line["chain"]),
-        (&json!(0), &conversation)
-    );
-    unequal_is_expected(&line);
-    let mut chains = vec![line["chain"].clone()];
-    for tick in [5, 7, 9] {
+    let mut chains = vec![first["chain"].clone()];
+    for tick in [3, 5, 7, 9] {
         r.python_writes(tick - 1, |_| {});
         let line = r.update(tick, |_| {});
         assert_eq!(line["updates_since_seed"], 0, "{line}");
-        // The new chain's start vectors are two updates old, and its row order
-        // had parted.
+        assert_eq!(line["skipped_updates"], 0, "{line}");
+        // The new chain's start vectors are two updates old.
         assert_eq!(
             names(&line, "window_reasons"),
             ["reseeded_parted", "skipped_updates"],
@@ -1008,7 +1026,7 @@ fn a_conversation_updated_in_bursts_is_never_judged_and_is_one_conversation_in_t
         assert!(!chains.contains(&line["chain"]), "a new chain: {line}");
         chains.push(line["chain"].clone());
     }
-    assert_eq!(chains.len(), 4);
+    assert_eq!(chains.len(), 5);
 }
 
 /// A participant who came into the conversation since the document before is
@@ -1036,8 +1054,8 @@ fn leave_out(doc: &mut Value, pid: &Value) {
 
 /// An update passed over cannot change who is in conversation once there were
 /// seven comments and fifteen participants in at the chain's first update, as
-/// here: Python's set one participant short after one is a difference, and not
-/// one of the update passed over.
+/// here: Python's set one participant short after one is a difference, and
+/// neither the update passed over nor the new seed after it excuses it.
 #[test]
 fn an_update_passed_over_does_not_excuse_the_in_conversation_set_here() {
     let mut r = Replay::new(KSWITCH);
@@ -1055,10 +1073,10 @@ fn an_update_passed_over_does_not_excuse_the_in_conversation_set_here() {
     let new = list.iter().rfind(|p| !before.contains(p)).unwrap().clone();
     r.python_writes(2, |_| {});
     let line = r.update(3, |doc| leave_out(doc, &new));
-    assert_eq!(line["updates_since_seed"], 1, "the chain went on: {line}");
+    assert_eq!(line["updates_since_seed"], 0, "seeded again: {line}");
     assert_eq!(
         names(&line, "window_reasons"),
-        ["seeded", "skipped_updates"],
+        ["reseeded_parted", "skipped_updates"],
         "{line}"
     );
     assert_eq!(line["participants_in_one_in_conv_only"], 1, "{line}");
@@ -2248,6 +2266,91 @@ fn a_kmeans_chain_alone_without_a_whole_history_is_seeded_again_under_its_key() 
     assert_eq!(line["updates_since_seed"], 1, "{line}");
 }
 
+/// The PCA of updates 4 and 5 runs before the k-means of update 4 is
+/// admitted, so the k-means chain has no job for update 4. It does not go on
+/// from update 3 to update 5: it alone is seeded again at update 5, as
+/// parted, under the same key, from Python's document of update 5; the PCA
+/// chain, which passed over nothing, continues.
+#[test]
+fn a_kmeans_chain_that_would_pass_over_an_update_is_seeded_again_under_its_key() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 3);
+    let s = settings(&[ZID]);
+    let (pca, kmeans) = (
+        r.db.result(MathKind::Pca, 3),
+        r.db.result(MathKind::Kmeans, 3),
+    );
+    // The PCA's admissions alone, so that no pass admits the k-means of
+    // update 4 on its way.
+    let mut ahead = r.db.worker_with("math_pca", Steps::built());
+    let mut login = r.db.login();
+    for tick in [4, 5] {
+        r.python_writes(tick, |_| {});
+        let pca_due = due::due(&mut login, &s)
+            .unwrap()
+            .due
+            .into_iter()
+            .find(|d| d.view.kind == MathKind::Pca)
+            .unwrap();
+        math::admission::act(&mut login, &s, &pca_due).unwrap();
+        assert!(
+            matches!(
+                ahead.pass().unwrap(),
+                Pass::Ran {
+                    outcome: Outcome::Succeeded,
+                    ..
+                }
+            ),
+            "PCA of update {tick}"
+        );
+    }
+    let before = r.lines.lock().unwrap().len();
+    assert_eq!(
+        drive(&mut r.w, &s),
+        2,
+        "the k-means of update 5 and its representativeness"
+    );
+    let lines: Vec<Value> = r.lines.lock().unwrap()[before..]
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["math_tick"], 5, "{line}");
+    unequal_is_expected(line);
+    assert_eq!(names(line, "window_reasons"), ["reseeded_parted"], "{line}");
+    assert_eq!(line["updates_since_seed"], 0, "{line}");
+    assert_eq!(line["skipped_updates"], 0, "{line}");
+    assert_eq!(line["skipped_since_seed"], 0, "{line}");
+    let pca_5 = r.db.result(MathKind::Pca, 5);
+    assert_eq!(pca_5.root_job_id, pca.root_job_id);
+    let kmeans_5 = r.db.result(MathKind::Kmeans, 5);
+    assert_eq!(kmeans_5.job_id, kmeans_5.root_job_id);
+    assert_ne!(kmeans_5.root_job_id, kmeans.root_job_id);
+    assert_eq!(kmeans_5.chain_key, kmeans.chain_key, "the same key");
+    assert_eq!(kmeans_5.facts["reseed"], "parted");
+    assert_eq!(kmeans_5.facts["skipped_updates"], 0);
+    assert_eq!(
+        chain_state(&mut r.db, kmeans.root_job_id),
+        (
+            "superseded".to_owned(),
+            Some(
+                "reseed (parted) at tick 5: 1 of python's updates since tick 3 passed over"
+                    .to_owned()
+            )
+        )
+    );
+    assert_eq!(chain_state(&mut r.db, pca.root_job_id).0, "active");
+    assert_eq!(
+        r.db.count("SELECT count(*) FROM math_job_results WHERE order_key=4"),
+        1,
+        "the PCA result of update 4 and nothing else"
+    );
+    let line = r.update(6, |_| {});
+    assert_eq!(line["updates_since_seed"], 1, "{line}");
+    assert_eq!(line["chain"], lines[0]["chain"], "{line}");
+}
+
 /// Two workers read the same newest result without a whole history and both
 /// act on it: one supersedes the chain and admits the root, the other finds the
 /// chain moved; one root, and the chain goes on from it.
@@ -2389,38 +2492,100 @@ fn each_single_update_passed_over() -> Vec<(usize, Vec<Value>)> {
     done
 }
 
-/// The defect, pinned as it is: update 26 is passed over and every other
-/// update is followed. Python's k-means took a step there that the chain's
-/// did not (a 100th base cluster, split off with no new participant), the
-/// chain goes on from its own state, and its base clusters are never Python's
-/// again: other at every update after it. For the window the update passed
-/// over is the reason; past it nothing is, and each line is counted as
-/// evidence that the engines differ.
+/// Update 26 is passed over and every other update is followed. Python's
+/// k-means took a step there that the chains did not (a 100th base cluster,
+/// split off with no new participant), so the chains do not go on from their
+/// own state: at update 27 they are seeded again from Python's document of
+/// that update, as "parted". No line differs; the window after the new seed
+/// says why it is not counted; past it every line agrees and is counted.
+/// Before chains were seeded again there, the base clusters were other than
+/// Python's at every update from 27 to 104, and the 73 lines from 32 on said
+/// `differs` and were counted.
 #[test]
-fn update_26_passed_over_leaves_the_base_clusters_apart_at_every_later_update() {
+fn update_26_passed_over_seeds_the_chains_again_at_27_and_no_line_differs() {
     let lines = stepped_with(&[26]);
     println!("{}", told(&[26], &lines));
+    for line in lines.iter().filter(|l| l["judged"] != 1) {
+        println!(
+            "update {}: {} {} differing {} since seed {}",
+            line["math_tick"],
+            line["verdict"],
+            line["window_reasons"],
+            line["differing"],
+            line["updates_since_seed"],
+        );
+    }
     assert_eq!(lines.len(), 104);
+    assert_eq!(differs_at(&lines, false), Vec::<i64>::new());
+    // The seed at 27 lists the participants in conversation; the places it
+    // gives the others part from Python's at update 45, where the rule
+    // that was already there seeds the chains once more, for the order.
+    let seeds = [0, 27, 45];
     for line in &lines {
         let u = line["math_tick"].as_i64().unwrap();
-        assert_eq!(
-            line["chain"], lines[0]["chain"],
-            "the chain went on: {line}"
-        );
-        assert_eq!(line["base_clusters_equal"], u < 26, "update {u}: {line}");
-        assert_eq!(line["skipped_since_seed"], i64::from(u > 26), "{line}");
-        if (27..27 + WINDOW as i64 + 1).contains(&u) {
-            assert_eq!(line["verdict"], "differs_in_window", "update {u}: {line}");
-            assert_eq!(names(line, "window_reasons"), ["skipped_updates"]);
+        let seed = *seeds.iter().rfind(|s| **s <= u).unwrap();
+        let at = |update: i64| &lines[(update - i64::from(update > 26)) as usize];
+        assert_eq!(line["first_chain"], lines[0]["chain"], "{line}");
+        for other in seeds {
+            assert_eq!(line["chain"] == at(other)["chain"], other == seed, "{line}");
         }
+        assert_eq!(line["updates_since_seed"], u - seed, "{line}");
+        // No chain goes on past an update it has no job for.
+        assert_eq!(line["skipped_updates"], 0, "{line}");
+        assert_eq!(line["skipped_since_seed"], 0, "{line}");
+        let reasons = names(line, "window_reasons");
+        if u - seed > WINDOW as i64 {
+            assert_eq!(line["verdict"], "agrees", "update {u}: {line}");
+            assert_eq!(line["judged"], 1, "update {u}: {line}");
+            continue;
+        }
+        assert_eq!(line["judged"], 0, "update {u}: {line}");
+        match seed {
+            0 => assert_eq!(reasons, ["seeded"], "update {u}"),
+            // The new PCA chain's start vectors are two updates old.
+            27 => assert_eq!(
+                reasons,
+                ["reseeded_parted", "skipped_updates"],
+                "update {u}"
+            ),
+            _ => assert_eq!(reasons, ["reseeded_parted"], "update {u}"),
+        }
+        // Equal, the seed's own update included, but for the base clusters
+        // at the seed for the order.
+        assert_eq!(
+            line["differing"],
+            if u == 45 { "base_clusters" } else { "none" },
+            "{line}"
+        );
     }
-    assert_eq!(differs_at(&lines, true), (32..=104).collect::<Vec<i64>>());
+    assert_eq!(lines[26]["math_tick"], 27);
+    assert_eq!(lines[26]["verdict"], "agrees_at_seed", "{}", lines[26]);
 }
 
+/// Each single update from 1 to 104 passed over, every other one followed,
+/// pinned as it is. Before chains were seeded again after an update passed
+/// over, 20 of the 104 left lines that said `differs` and were counted, 600
+/// lines in all, and for 19 of the 20 they ran to the last update. Now 7 of
+/// the 104 do, 28 lines in all, and none runs on: passing over update 2, 3,
+/// 4 or 5 leaves them from six updates later up to update 14 (Python chooses
+/// k = 3 until then and k = 2 from update 15), and passing over update 35,
+/// 36 or 37 leaves them at updates 43 and 44 (the chains are seeded once
+/// more at 45, for the row order). So a new seed does not yet give every
+/// conversation Python's results after its window: what remains is not
+/// established here. 104 replays of 104 updates, so it is run by hand:
+/// `cargo test --release --features jobs-integration --test math_observation -- --ignored each_single_update --nocapture`.
 #[test]
 #[ignore = "104 replays of 104 updates"]
-fn each_single_update_passed_over_table() {
+fn each_single_update_passed_over_leaves_no_line_that_differs_from_update_45_on() {
+    let mut differ = vec![];
     for (u, lines) in each_single_update_passed_over() {
         println!("{}", told(&[u], &lines));
+        assert_eq!(lines.len(), 104, "update {u}");
+        let at = differs_at(&lines, false);
+        assert!(at.iter().all(|t| *t < 45), "update {u}: {at:?}");
+        if !at.is_empty() {
+            differ.push(u);
+        }
     }
+    assert_eq!(differ, [2, 3, 4, 5, 35, 36, 37]);
 }

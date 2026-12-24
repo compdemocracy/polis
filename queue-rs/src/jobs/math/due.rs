@@ -32,7 +32,9 @@
 //! - an active chain whose newest admitted or refused tick is above the
 //!   source tick: superseded, and a new root is due from that update;
 //! - an active chain whose newest job has not succeeded: not due (one job in
-//!   flight per chain, so a surge skips the updates in between);
+//!   flight per chain, so a surge skips the updates in between, and the
+//!   admission of the next update then seeds a PCA or k-means chain again
+//!   instead of going on: `admission`);
 //! - an active chain: due when the source tick is above the newest tick it
 //!   admitted or refused; the job continues from the newest one, except that
 //!   a PCA or k-means chain whose newest result does not carry a whole

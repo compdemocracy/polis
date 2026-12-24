@@ -8,7 +8,8 @@
 //! bytes once by their SHA-256, the seed for a chain's first job, and the
 //! admission manifest (`Manifest`: the capture's digest, `math_tick` and T;
 //! the previous job's id and output digest, or the seed's digest; the
-//! updates skipped in a surge; the storage convention), enqueues the job with
+//! updates skipped in a surge, none since a chain is seeded again after one;
+//! the storage convention), enqueues the job with
 //! the manifest's digest as its input (`math-input:<sha256>`) and records
 //! the chain link (J1's `store::admit_in_transaction`). The source id is
 //! `tick:<math_tick>;capture:<sha256>`.
@@ -68,6 +69,28 @@
 //! participants' places); Python's warm state was not reset, a pending
 //! switch of k is lost with it, and the chosen k is not certifiable for the
 //! smoother's buffer (4 updates) after it.
+//!
+//! **An update passed over is a parting too.** One job is in flight per
+//! chain, so when Python writes two updates while a job runs, the chain has
+//! no job for the first of them. Python's k-means starts every update from
+//! the base clusters and groups the update before left, with or without a
+//! new vote (an update that only moderates a comment runs it too), so after
+//! such an update its state is one the chain never held, and nothing later
+//! brings the two back together: on the public biodiversity export one
+//! update passed over left a few participants in another base cluster at
+//! every later update. So a chain goes on only to the update right after its
+//! newest job's. A PCA admission whose capture is further on supersedes the
+//! chain as "parted" (`... N of python's updates since tick M passed over`)
+//! and admits a new chain's first job from that capture's seed, exactly as
+//! when the orders part; the k-means and representativeness chains follow
+//! the new PCA chain. A k-means admission whose upstream result is further
+//! on than the update after its own newest job's does the same for the
+//! k-means chain alone, under its key, and binds the class itself. The
+//! representativeness keeps nothing from one update to the next and goes on.
+//! The new chain's manifest counts no update passed over
+//! (`skipped_updates` 0): it starts from Python's document of its own
+//! update. What is not in a document is still lost at such a seed, as at any
+//! "parted" one (the groupings of the k not chosen, a pending switch of k).
 //!
 //! What no check here sees: a Python restart that loses no in-conversation
 //! participant and leaves the order the chain carries (a quiet conversation
@@ -334,8 +357,9 @@ pub struct Admitted {
     pub reseeded: Option<Reseeded>,
 }
 
-/// A chain superseded at a PCA admission because Python's state parted from
-/// it.
+/// A chain superseded at an admission because Python's state parted from
+/// it: a PCA chain, or a k-means chain that would have passed over an
+/// update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reseeded {
     pub superseded_root_job_id: Uuid,
@@ -347,7 +371,8 @@ pub struct Reseeded {
 
 /// The start of the state reason of a chain superseded because Python's
 /// state parted from it: `reseed (rebuilt) at tick N: ...` or
-/// `reseed (parted) at tick N: ...`.
+/// `reseed (parted) at tick N: ...` (after an update passed over,
+/// `... N of python's updates since tick M passed over`).
 pub const RESEED: &str = "reseed";
 
 /// An update refused, stored on a chain record.
@@ -794,6 +819,43 @@ fn previous_ref(start: &Start) -> Option<(JobRef, Uuid)> {
     }
 }
 
+/// Why a chain whose newest job is `p` cannot go on to the update `tick`:
+/// Python wrote updates in between that the chain has no job for. None when
+/// `tick` is the update right after `p`'s.
+fn passed_over(tick: i64, p: &due::Previous) -> Option<String> {
+    let n = tick - p.tick - 1;
+    (n > 0).then(|| format!("{n} of python's updates since tick {} passed over", p.tick))
+}
+
+/// The state reason of a chain superseded for a new seed (see [`RESEED`]).
+fn reseed_reason(class: Reseed, tick: i64, why: &str) -> String {
+    format!("{RESEED} ({}) at tick {tick}: {why}", class.name())
+        .chars()
+        .take(256)
+        .collect()
+}
+
+/// Supersedes, in the admitting transaction, the active chain whose newest
+/// job is `p`, so that the same transaction can admit a new chain's first
+/// job. False when the chain is no longer active or `p` is no longer its
+/// newest job: it moved, and nothing was written.
+fn supersede_for_a_new_seed(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    p: &due::Previous,
+    reason: &str,
+) -> Result<bool> {
+    let n = tx.execute(
+        "UPDATE public.math_job_chains SET state = 'superseded', state_reason = $3, \
+         updated_at = clock_timestamp() \
+         WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
+         AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+           WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $4)",
+        &[&env, &p.root_job_id, &reason, &p.job_id],
+    )?;
+    Ok(n == 1)
+}
+
 /// Admits a PCA job: reads the capture outside the conversation lock under its
 /// own short timeout, then takes the conversation lock as the first standalone
 /// statement of the admitting transaction and revalidates source, predecessor,
@@ -978,21 +1040,16 @@ fn admit_pca(
                 },
                 (None, None) => None,
             };
+            // The orders can still be one while the states are not: an
+            // update passed over is a parting too (the module's notes).
+            let parting = match (parting, &rows) {
+                (None, Some(_)) => passed_over(tick, p).map(|why| (Reseed::Parted, why)),
+                (parting, _) => parting,
+            };
             bound_results.push((p.job_id, p.output_sha256.clone()));
             if let Some((class, why)) = parting {
-                let reason: String = format!("{RESEED} ({}) at tick {tick}: {why}", class.name())
-                    .chars()
-                    .take(256)
-                    .collect();
-                let n = tx.execute(
-                    "UPDATE public.math_job_chains SET state = 'superseded', state_reason = $3, \
-                     updated_at = clock_timestamp() \
-                     WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
-                     AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
-                       WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $4)",
-                    &[&settings.env, &p.root_job_id, &reason, &p.job_id],
-                )?;
-                if n != 1 {
+                let reason = reseed_reason(class, tick, &why);
+                if !supersede_for_a_new_seed(&mut tx, &settings.env, p, &reason)? {
                     tx.rollback()?;
                     return Ok(Outcome::Skipped(MOVED.into()));
                 }
@@ -1262,7 +1319,6 @@ fn admit_downstream(
             "math_upstream_capture_mismatch"
         );
         let tick = up.order_key;
-        let previous = previous_ref(start);
         // Check (a): every bound result (upstream, previous, and for
         // representativeness the folded_in PCA result named by the upstream
         // k-means run record) is still stored with its exact digest.
@@ -1317,6 +1373,35 @@ fn admit_downstream(
                 up.between
             }
         };
+        // A k-means chain goes on only to the update right after its newest
+        // job's: its state is the one Python's k-means left there. Else it
+        // is superseded here and a new chain starts from this update's
+        // seed, in the same transaction, as a PCA chain does.
+        let mut start = start.clone();
+        let mut reseeded = None;
+        if view.kind == MathKind::Kmeans
+            && let Start::After(p) = &start
+            && let Some(why) = passed_over(tick, p)
+        {
+            let class = Reseed::Parted;
+            let reason = reseed_reason(class, tick, &why);
+            if !supersede_for_a_new_seed(&mut tx, env, p, &reason)? {
+                tx.rollback()?;
+                return Ok(Outcome::Skipped(MOVED.into()));
+            }
+            reseeded = Some(Reseeded {
+                superseded_root_job_id: p.root_job_id,
+                class,
+                reason,
+            });
+            start = Start::Root;
+        }
+        let start = &start;
+        let skipped = match start {
+            Start::Root => 0,
+            Start::After(_) => skipped,
+        };
+        let previous = previous_ref(start);
         let seed = previous.is_none().then(|| seed_bytes(&capture));
         let manifest = Manifest {
             schema: MANIFEST_SCHEMA.into(),
@@ -1344,9 +1429,12 @@ fn admit_downstream(
             skipped_updates: skipped,
             storage_agree: StorageConvention::CURRENT.agree,
             // A k-means chain's first job at the update a PCA chain was
-            // seeded again starts as that PCA chain did.
+            // seeded again starts as that PCA chain did; one seeded again
+            // here, with its own class.
             reseed: match (view.kind, start) {
-                (MathKind::Kmeans, Start::Root) => upstream_reseed,
+                (MathKind::Kmeans, Start::Root) => {
+                    reseeded.as_ref().map(|r| r.class).or(upstream_reseed)
+                }
                 _ => None,
             },
             pca_start: None,
@@ -1378,7 +1466,7 @@ fn admit_downstream(
                     capture_digest.into(),
                     &body,
                     skipped,
-                    None,
+                    reseeded,
                 ));
             }
             Ok(Admit::Stale(_)) => {
