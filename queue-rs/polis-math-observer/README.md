@@ -53,7 +53,14 @@ representativeness result by the daemon's index, and only that result's own
 references: its run record, the manifest it names, the k-means result the
 manifest names and the PCA result the k-means run folded its votes in, each
 by job and output digest, of the update's tick and of the active chain; the
-capture the manifest names; Python's row, whose capture now must have the
+capture the manifest names. All three runs are verified before anything is
+judged: each result's own run record (of its kind and of the code that wrote
+the result), the manifest each run names (of its kind, its chain and the
+same capture), and every link between them both ways, all three runs having
+read the same votes; any other pair is `not_compared` (`digest_mismatch` or
+`not_the_update`, with `pca_run_record`, `kmeans_run_record`,
+`repness_run_record`, `pca_manifest`, `kmeans_manifest` or `manifest` as
+the field). Then Python's row, whose capture now must have the
 manifest's digest; Python's whole document and the comments' moderation
 rows; the votes up to T, whose identity must be the one the
 representativeness run recorded.
@@ -81,7 +88,7 @@ passed between two samples of a conversation), `unjudged` (every
 `no_connection`, `no_active_chain`, `no_result`, `result_removed` (a result
 or input the update names is gone, as the removal pass removes them),
 `not_the_update`, `digest_mismatch` (the field names which: a run record,
-the manifest, a result, or `capture`: Python's row at the same tick changed),
+a manifest, a result, or `capture`: Python's row at the same tick changed),
 `python_moved` (`ahead`: Python's row has moved past the job's tick),
 `python_absent`, `over_bound` (`document`, `cells`, `votes`), `votes_moved`,
 `votes_unreadable`, `read_timeout`, `read_failed`, `result_unreadable`,

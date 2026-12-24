@@ -31,10 +31,17 @@
 //! references are followed: its run record, the admission manifest the run
 //! record names, the k-means result the manifest names (by job and output
 //! digest), the PCA result the k-means run record folded its votes in (by
-//! job and output digest), and the capture the manifest names. Every result
-//! must be of the update's tick (its order key), of the active chain, and
-//! carry the digest it is named by; the stored inputs are held to their
-//! digests by the table's own check. Python's row is the one the update was
+//! job and output digest), and the capture the manifest names. All three
+//! runs are verified before anything is judged: each result's own run
+//! record, of the result's kind and of the code that wrote it; the manifest
+//! each run names, of its kind, its chain and the same capture; and every
+//! link both ways (the representativeness manifest and run name the k-means
+//! result, the k-means manifest and run name the PCA result, the k-means and
+//! representativeness runs folded their votes in that PCA result, and all
+//! three runs read the same votes). Every result must be of the update's
+//! tick (its order key), of the active chain, and carry the digest it is
+//! named by; the stored inputs are held to their digests by the table's own
+//! check. Python's row is the one the update was
 //! admitted from only when its capture now, read in the same snapshot, has
 //! the digest the manifest names (the conversation, the label, the column
 //! tick, T, `caching_tick`, `modified` and the nine fields the capture

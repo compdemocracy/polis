@@ -7,7 +7,7 @@ use polis_math_outputs::moderation::CommentRow;
 use polis_pca_kmeans::Tid;
 use polis_pca_kmeans::state::read_pca;
 use polis_queue_adapter::jobs::math::MathKind;
-use polis_queue_adapter::jobs::math::admission::Manifest;
+use polis_queue_adapter::jobs::math::admission::{JobRef, Manifest};
 use polis_queue_adapter::jobs::math::due::chain_key;
 use polis_queue_adapter::jobs::math::steps::{ResultRef, RunRecord};
 use polis_queue_adapter::jobs::math::store::{self, ChainKey, ResultRow};
@@ -117,13 +117,46 @@ impl Sampling<'_, '_> {
             .ok_or(Refusal::at(Reason::ResultRemoved, field))
     }
 
-    fn run_record(&mut self, row: &ResultRow, field: &'static str) -> Result<RunRecord, Refusal> {
+    /// The run record a result names: stored, of the result's kind and of
+    /// the code that wrote the result.
+    fn run_record(
+        &mut self,
+        row: &ResultRow,
+        kind: MathKind,
+        field: &'static str,
+    ) -> Result<RunRecord, Refusal> {
         let digest = row
             .input_digest
             .clone()
             .ok_or(Refusal::at(Reason::DigestMismatch, field))?;
         let bytes = self.input(&digest, field)?;
-        RunRecord::parse(&bytes).ok_or(Refusal::at(Reason::DigestMismatch, field))
+        let run = RunRecord::parse(&bytes).ok_or(Refusal::at(Reason::DigestMismatch, field))?;
+        if run.kind != kind.name() || run.code_digest != row.code_digest {
+            return Err(Refusal::at(Reason::DigestMismatch, field));
+        }
+        Ok(run)
+    }
+
+    /// The admission manifest a run names: stored, of the run's kind, this
+    /// conversation, this label and the run's chain.
+    fn manifest(
+        &mut self,
+        run: &RunRecord,
+        kind: MathKind,
+        key: &ChainKey,
+        field: &'static str,
+    ) -> Result<Manifest, Refusal> {
+        let bytes = self.input(&run.manifest_sha256, field)?;
+        let manifest =
+            Manifest::parse(&bytes).map_err(|_| Refusal::at(Reason::DigestMismatch, field))?;
+        if manifest.kind != kind.name()
+            || manifest.zid != self.zid
+            || manifest.math_env != self.settings.math_env
+            || manifest.chain_key != key.as_str()
+        {
+            return Err(Refusal::at(Reason::NotTheUpdate, field));
+        }
+        Ok(manifest)
     }
 
     /// A result named by a reference: present, of the reference's digest, of
@@ -151,6 +184,15 @@ impl Sampling<'_, '_> {
         }
         Ok(row)
     }
+}
+
+/// Whether a manifest's reference names this result: its job, its output,
+/// its chain's root and its tick.
+fn same_job(a: &JobRef, job: &ResultRow) -> bool {
+    a.job_id == job.job_id.to_string()
+        && a.output_sha256 == job.output_sha256
+        && a.root_job_id == job.root_job_id.to_string()
+        && a.math_tick == job.order_key
 }
 
 fn same_ref(a: Option<&ResultRef>, job: &ResultRow) -> bool {
@@ -233,22 +275,14 @@ fn sample_into(
         return Err(Refusal::at(Reason::NotTheUpdate, "math_repness"));
     }
 
-    // Its own references, and nothing chosen independently.
-    let repness_run = s.run_record(&repness, "repness_run_record")?;
-    if repness_run.kind != MathKind::Repness.name()
-        || repness_run.code_digest != repness.code_digest
-    {
-        return Err(Refusal::at(Reason::DigestMismatch, "repness_run_record"));
-    }
-    let manifest_bytes = s.input(&repness_run.manifest_sha256, "manifest")?;
-    let manifest = Manifest::parse(&manifest_bytes)
-        .map_err(|_| Refusal::at(Reason::DigestMismatch, "manifest"))?;
-    if manifest.kind != MathKind::Repness.name()
-        || manifest.zid != zid
-        || manifest.math_env != label
-        || manifest.chain_key != repness_key.as_str()
-        || manifest.capture.math_tick != tick
-    {
+    // Its own references, and nothing chosen independently: each of the
+    // three results, its own run record (of its kind and its code), the
+    // manifest that run names (of its kind, the conversation, the label, its
+    // chain and the same capture: the same update), and the links between
+    // them, both ways, before anything is judged.
+    let repness_run = s.run_record(&repness, MathKind::Repness, "repness_run_record")?;
+    let manifest = s.manifest(&repness_run, MathKind::Repness, &repness_key, "manifest")?;
+    if manifest.capture.math_tick != tick {
         return Err(Refusal::at(Reason::NotTheUpdate, "manifest"));
     }
     if let Some(id) = identity.as_mut() {
@@ -266,10 +300,24 @@ fn sample_into(
         &kmeans_key,
         "math_kmeans",
     )?;
+    if !same_job(&upstream, &kmeans) {
+        return Err(Refusal::at(Reason::NotTheUpdate, "manifest"));
+    }
     if !same_ref(repness_run.upstream.as_ref(), &kmeans) {
         return Err(Refusal::at(Reason::DigestMismatch, "repness_run_record"));
     }
-    let kmeans_run = s.run_record(&kmeans, "kmeans_run_record")?;
+    let kmeans_run = s.run_record(&kmeans, MathKind::Kmeans, "kmeans_run_record")?;
+    let kmeans_manifest = s.manifest(
+        &kmeans_run,
+        MathKind::Kmeans,
+        &kmeans_key,
+        "kmeans_manifest",
+    )?;
+    if kmeans_manifest.capture != manifest.capture
+        || kmeans_manifest.storage_agree != manifest.storage_agree
+    {
+        return Err(Refusal::at(Reason::NotTheUpdate, "kmeans_manifest"));
+    }
     let folded_in = kmeans_run
         .folded_in
         .clone()
@@ -282,8 +330,32 @@ fn sample_into(
         &pca_key,
         "math_pca",
     )?;
+    if !kmeans_manifest
+        .upstream
+        .as_ref()
+        .is_some_and(|up| same_job(up, &pca))
+    {
+        return Err(Refusal::at(Reason::NotTheUpdate, "kmeans_manifest"));
+    }
+    if !same_ref(kmeans_run.upstream.as_ref(), &pca) {
+        return Err(Refusal::at(Reason::DigestMismatch, "kmeans_run_record"));
+    }
     if !same_ref(repness_run.folded_in.as_ref(), &pca) || kmeans_run.votes != repness_run.votes {
         return Err(Refusal::at(Reason::DigestMismatch, "repness_run_record"));
+    }
+    let pca_run = s.run_record(&pca, MathKind::Pca, "pca_run_record")?;
+    let pca_manifest = s.manifest(&pca_run, MathKind::Pca, &pca_key, "pca_manifest")?;
+    if pca_manifest.capture != manifest.capture
+        || pca_manifest.storage_agree != manifest.storage_agree
+        || pca_manifest.upstream.is_some()
+    {
+        return Err(Refusal::at(Reason::NotTheUpdate, "pca_manifest"));
+    }
+    if pca_run.upstream.is_some()
+        || pca_run.folded_in.is_some()
+        || pca_run.votes != repness_run.votes
+    {
+        return Err(Refusal::at(Reason::DigestMismatch, "pca_run_record"));
     }
     // The capture the update was admitted from is still stored.
     s.input(&manifest.capture.sha256, "capture")?;

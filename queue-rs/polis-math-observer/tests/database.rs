@@ -812,3 +812,109 @@ fn a_stalled_observer_changes_nothing_the_daemon_does() {
         newest + 1
     );
 }
+
+// ---- the cases of the independent read ----
+
+/// The newest result of `kind` at the update `tick`: its job and the run
+/// record it names.
+fn result_of(r: &mut Replay, kind: &str, tick: i64) -> (uuid::Uuid, Option<String>) {
+    let row =
+        r.db.su
+            .query_one(
+                "SELECT r.job_id, r.input_digest FROM math_job_results r JOIN math_job_chains c
+                 ON c.env=r.env AND c.root_job_id=r.root_job_id WHERE c.kind=$1 AND r.order_key=$2",
+                &[&kind, &tick],
+            )
+            .unwrap();
+    (row.get(0), row.get(1))
+}
+
+/// Names `digest` as the run record of the result `job`.
+fn link(r: &mut Replay, job: uuid::Uuid, digest: Option<&str>) {
+    let n =
+        r.db.su
+            .execute(
+                "UPDATE math_job_results SET input_digest=$2 WHERE job_id=$1",
+                &[&job, &digest],
+            )
+            .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// A stored input, by its digest.
+fn input_of(r: &mut Replay, digest: &str) -> Vec<u8> {
+    r.db.su
+        .query_one(
+            "SELECT body FROM math_job_inputs WHERE digest=$1",
+            &[&digest],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// The pair is formed only from the three runs of one update: each result's
+/// own run record, of its kind and its code; the manifest each run names, of
+/// the same update; and the links between them. The independent read found
+/// the PCA's run never read: a k-means result whose run was the
+/// representativeness run's, a PCA result with no run, and update 3 with
+/// update 2's PCA run were all judged. Each is refused, and the pair is
+/// judged again once its link is restored.
+#[test]
+fn the_three_runs_of_one_update_and_their_links_or_no_pair() {
+    let recording = Recording::read("vw-straight", &VW);
+    let mut r = Replay::new(&recording, &VW);
+    for n in 0..3 {
+        r.update(n);
+    }
+    // Update 2's PCA run record and the manifest it names, for the last case.
+    let (_, old_run) = result_of(&mut r, "math_pca", 2);
+    let old_run = old_run.unwrap();
+    let old_body = input_of(&mut r, &old_run);
+    let old_manifest = serde_json::from_slice::<Value>(&old_body).unwrap()["manifest_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_manifest_body = input_of(&mut r, &old_manifest);
+    r.update(3);
+    let base = sample(&r);
+    assert_eq!(base["math_tick"], 3);
+    let (repness, repness_run) = result_of(&mut r, "math_repness", 3);
+    let (kmeans, kmeans_run) = result_of(&mut r, "math_kmeans", 3);
+    let (pca, pca_run) = result_of(&mut r, "math_pca", 3);
+    let judged_again = |r: &Replay| assert_eq!(sample(r)["verdict"], base["verdict"]);
+
+    // The k-means result linked to the representativeness run.
+    link(&mut r, kmeans, repness_run.as_deref());
+    never_judged(&sample(&r), "digest_mismatch", Some("kmeans_run_record"));
+    link(&mut r, kmeans, kmeans_run.as_deref());
+    judged_again(&r);
+
+    // A PCA result with no run record, and one with the k-means' run.
+    link(&mut r, pca, None);
+    never_judged(&sample(&r), "digest_mismatch", Some("pca_run_record"));
+    link(&mut r, pca, kmeans_run.as_deref());
+    never_judged(&sample(&r), "digest_mismatch", Some("pca_run_record"));
+
+    // Update 3's PCA result with update 2's PCA run (its run record and
+    // manifest stored again, as the removal pass may have removed them).
+    for (digest, body) in [(&old_run, &old_body), (&old_manifest, &old_manifest_body)] {
+        r.db.su
+            .execute(
+                "INSERT INTO math_job_inputs(env,zid,digest,body) SELECT env,zid,$1,$2
+                 FROM math_job_results WHERE job_id=$3 ON CONFLICT DO NOTHING",
+                &[digest, body, &pca],
+            )
+            .unwrap();
+    }
+    assert_ne!(Some(&old_run), pca_run.as_ref());
+    link(&mut r, pca, Some(&old_run));
+    never_judged(&sample(&r), "not_the_update", Some("pca_manifest"));
+    link(&mut r, pca, pca_run.as_deref());
+    judged_again(&r);
+
+    // The representativeness result with the k-means run.
+    link(&mut r, repness, kmeans_run.as_deref());
+    never_judged(&sample(&r), "digest_mismatch", Some("repness_run_record"));
+    link(&mut r, repness, repness_run.as_deref());
+    judged_again(&r);
+}
