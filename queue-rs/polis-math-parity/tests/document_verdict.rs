@@ -181,10 +181,16 @@ fn signed_zero_is_within_bounds_never_identical() {
 }
 
 #[test]
-fn an_integer_against_the_same_float_is_within_bounds_never_identical() {
+fn an_integer_against_the_same_float_is_within_bounds_only_where_a_float_is_read() {
+    // A coordinate: within bounds, never identical.
+    let (mut p, mut r) = (doc(), doc());
+    *at(&mut p, "/proj/2/0") = json!(1);
+    *at(&mut r, "/proj/2/0") = json!(1.0);
+    assert_eq!(formed(&p, &r).verdict, Verdict::WithinBounds);
+    // A count: a difference.
     let (p, mut r) = (doc(), doc());
     *at(&mut r, "/n") = json!(6.0);
-    assert_eq!(formed(&p, &r).verdict, Verdict::WithinBounds);
+    assert_eq!(differs(&formed(&p, &r)), (Rule::Exact, "n".to_owned()));
 }
 
 /// Each bounded field: its pointer, family and the bound and rule that hold
@@ -1311,4 +1317,116 @@ fn the_readers_cases_come_out_as_the_rules_say() {
         .map(|(n, l)| ((*n).to_owned(), l.iter().map(|s| (*s).to_owned()).collect()))
         .collect();
     assert_eq!(got_all, want);
+}
+
+// ---- the cases of the independent read ----
+
+/// Ids and counts are exact: two integers of one value, or the same
+/// integral float on both sides (Python's form of `repness_full`'s
+/// `group_id`, which the Rust's writer copies). A float against an integer
+/// is a difference, and neither is given a bound.
+#[test]
+fn ids_and_counts_are_exact() {
+    // The reader's case: 10000.0 trials against 10001.
+    let p = json!({"repness": {"0": [{"tid": 8, "n-trials": 10000.0}]}});
+    let r = json!({"repness": {"0": [{"tid": 8, "n-trials": 10001}]}});
+    assert_eq!(
+        differs(&formed(&p, &r)),
+        (Rule::Exact, "repness.*.*.n-trials".to_owned())
+    );
+    for (python, rust) in [
+        (json!(10000.0), json!(10001)),
+        (json!(2.0), json!(2)),
+        (json!(2), json!(2.0)),
+        (json!(2), json!(3)),
+    ] {
+        let (mut p, mut r) = (doc(), doc());
+        *at(&mut p, "/repness/0/0/n-trials") = python.clone();
+        *at(&mut r, "/repness/0/0/n-trials") = rust.clone();
+        let j = formed(&p, &r);
+        assert_eq!(
+            differs(&j),
+            (Rule::Exact, "repness.*.*.n-trials".to_owned()),
+            "{python} {rust}"
+        );
+        assert_eq!(
+            j.maxima.get(Family::ListStatistics),
+            Some(0.0),
+            "a count is not a statistic: {python} {rust}"
+        );
+    }
+    // The reader's case: a group id of the full list shifted by 5e-7.
+    let (p, mut r) = (doc(), doc());
+    *at(&mut r, "/repness_full/group_repness/0/0/group_id") = json!(0.0000005);
+    assert_eq!(
+        differs(&formed(&p, &r)),
+        (
+            Rule::Exact,
+            "repness_full.group_repness.*.*.group_id".to_owned()
+        )
+    );
+    // Python's float form of a group id on both sides is the same id;
+    // against the integer it is a difference.
+    let (mut p, mut r) = (doc(), doc());
+    *at(&mut p, "/repness_full/group_repness/0/0/group_id") = json!(0.0);
+    *at(&mut r, "/repness_full/group_repness/0/0/group_id") = json!(0.0);
+    assert_eq!(formed(&p, &r).verdict, Verdict::Identical);
+    assert_eq!(
+        differs(&formed(&p, &doc())),
+        (
+            Rule::Exact,
+            "repness_full.group_repness.*.*.group_id".to_owned()
+        )
+    );
+    // Every other id and count, written as the float of its own value.
+    for pointer in [
+        "/n",
+        "/n-cmts",
+        "/zid",
+        "/participant_count",
+        "/comment_count",
+        "/lastVoteTimestamp",
+        "/last_updated",
+        "/user-vote-counts/3",
+        "/vote_stats/n_votes",
+        "/vote_stats/comment_stats/10/n_agree",
+        "/vote_stats/participant_stats/0/n_disagree",
+        "/participant_info/2/n_votes",
+        "/votes-base/10/A/0",
+        "/group-votes/1/n-members",
+        "/group-votes/0/votes/10/S",
+        "/repness/1/0/n-agree",
+        "/repness/1/0/n-success",
+        "/consensus/agree/0/n-success",
+        "/consensus/disagree/0/n-trials",
+        "/repness_full/comment_ids/1",
+        "/repness_full/comment_repness/0/gid",
+        "/repness_full/comment_repness/0/tid",
+        "/repness_full/group_repness/0/0/comment_id",
+        "/repness_full/consensus_comments/agree/0/n-trials",
+    ] {
+        let (p, mut r) = (doc(), doc());
+        let value = p.pointer(pointer).and_then(Value::as_i64).unwrap();
+        *at(&mut r, pointer) = json!(value as f64);
+        let j = formed(&p, &r);
+        assert!(
+            matches!(j.verdict, Verdict::Differs { .. }),
+            "{pointer}: {:?}",
+            j.verdict
+        );
+    }
+}
+
+/// Only the families the design names carry a bound: a float of a list
+/// that is not one of the list's named statistics is exact.
+#[test]
+fn only_the_named_statistics_carry_a_bound() {
+    let (mut p, mut r) = (doc(), doc());
+    p["repness"]["0"][0]["an-unnamed-float"] = json!(0.5);
+    r["repness"]["0"][0]["an-unnamed-float"] = json!(0.5000001);
+    assert_eq!(differs(&formed(&p, &r)).0, Rule::Exact);
+    // The same difference in a named statistic is within its bound.
+    let (p, mut r) = (doc(), doc());
+    *at(&mut r, "/repness/0/0/p-test") = json!(1.5000001);
+    assert_eq!(formed(&p, &r).verdict, Verdict::WithinBounds);
 }

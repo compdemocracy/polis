@@ -918,3 +918,53 @@ fn the_three_runs_of_one_update_and_their_links_or_no_pair() {
     link(&mut r, repness, repness_run.as_deref());
     judged_again(&r);
 }
+
+/// The line of one sample with Python's stored document changed by `sql`
+/// (an UPDATE of `math_main` that must change it), the document restored.
+fn with_document(r: &mut Replay, sql: &str) -> Value {
+    let saved: Value =
+        r.db.su
+            .query_one("SELECT data FROM math_main", &[])
+            .unwrap()
+            .get(0);
+    let changed: bool =
+        r.db.su
+            .query_one(&format!("{sql} RETURNING data <> $1"), &[&saved])
+            .unwrap()
+            .get(0);
+    assert!(changed, "{sql}");
+    let line = sample(r);
+    r.db.su
+        .execute("UPDATE math_main SET data=$1", &[&saved])
+        .unwrap();
+    line
+}
+
+/// Three updates of the straight VW recording, the last one compared.
+fn three_updates(recording: &Recording) -> Replay<'_> {
+    let mut r = Replay::new(recording, &VW);
+    for n in 0..3 {
+        r.update(n);
+    }
+    compared(&sample(&r));
+    r
+}
+
+/// The independent read's case through the observer: a group id of the full
+/// list in Python's stored document shifted by 5e-7 is a difference.
+#[test]
+fn a_shifted_group_id_differs_through_the_observer() {
+    let recording = Recording::read("vw-straight", &VW);
+    let mut r = three_updates(&recording);
+    let line = with_document(
+        &mut r,
+        "UPDATE math_main SET data=jsonb_set(data,'{repness_full,group_repness,0,0,group_id}',
+         to_jsonb((data#>>'{repness_full,group_repness,0,0,group_id}')::numeric + 0.0000005))",
+    );
+    assert_eq!(line["verdict"], "differs", "{line}");
+    assert_eq!(line["rule"], "exact", "{line}");
+    assert_eq!(
+        line["field"], "repness_full.group_repness.*.*.group_id",
+        "{line}"
+    );
+}

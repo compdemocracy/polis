@@ -36,8 +36,14 @@
 //!   centres, each component and each extremity; `1e-6 + 0.0001 |P|`
 //!   ([`STATISTIC`]) for the PCA's centre and the floating statistics of the
 //!   lists (`repness`, `consensus`, `repness_full`); `1e-9` absolute
-//!   ([`CORRELATION`]) for `participant_info`'s group correlations. Two
-//!   integers are never given a bound.
+//!   ([`CORRELATION`]) for `participant_info`'s group correlations. Only
+//!   these carry a bound: a float of a list that is not one of its named
+//!   statistics ([`STATISTICS`]) is exact, as is every other number.
+//! - Ids and counts (comment, participant, group and base cluster ids, every
+//!   count and tally, the moments) are exact and never bounded: two integers
+//!   of one value, or the same integral float on both sides (Python writes
+//!   `repness_full`'s `group_id` so at times, and the Rust's writer copies
+//!   it). A float against an integer is a difference.
 //! - Sets: every list of members and the moderation lists (`in-conv`,
 //!   `mod-out`, `mod-in`, `meta-tids`, `moderation`'s three lists of
 //!   comments).
@@ -967,65 +973,140 @@ fn facts(pd: &Map<String, Value>, rd: &Map<String, Value>, p: &Parts, r: &Parts)
 
 // ---- the fields ----
 
+/// How a number is judged.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// An id or a count: two integers of one value, or two floats of one
+    /// integral value (the form in which Python writes `repness_full`'s
+    /// `group_id` and the Rust's writer copies it). Any other pair, a float
+    /// against an integer among them, is a difference. No bound, ever.
+    Integer,
+    /// A floating value of a family the design bounds: any two numbers,
+    /// integer-valued ones included, by the bound, with the rule it fails;
+    /// the difference is recorded in the family.
+    Bounded(Bound, Rule),
+    /// Any other number: equal by value, two integers exactly.
+    Exact,
+}
+
 /// How the numbers and the other values under a path are judged.
 #[derive(Clone, Copy)]
 struct Class {
-    /// The rule a value other than a bounded float fails.
+    /// The rule a value fails (a bounded number fails its bound's).
     rule: Rule,
-    /// The bound of a float, with the rule it fails.
-    bound: Option<(Bound, Rule)>,
+    kind: Kind,
     family: Option<Family>,
 }
 
 const EXACT: Class = Class {
     rule: Rule::Exact,
-    bound: None,
+    kind: Kind::Exact,
     family: None,
 };
+
+/// The floating statistics of the lists (`repness`, `consensus` and
+/// `repness_full`): the only numbers of a list given a bound.
+pub const STATISTICS: [&str; 14] = [
+    "p-success",
+    "p-test",
+    "repness",
+    "repness-test",
+    "pa",
+    "pd",
+    "pat",
+    "pdt",
+    "ra",
+    "rat",
+    "rd",
+    "rdt",
+    "agree_metric",
+    "disagree_metric",
+];
+
+/// The ids and counts of the lists' entries.
+const LIST_INTEGERS: [&str; 11] = [
+    "tid",
+    "gid",
+    "comment_id",
+    "group_id",
+    "n-agree",
+    "n-success",
+    "n-trials",
+    "n_agree",
+    "na",
+    "nd",
+    "ns",
+];
+
+/// The top-level ids, counts and moments.
+const TOP_INTEGERS: [&str; 10] = [
+    "last_updated",
+    "participant_count",
+    "comment_count",
+    "zid",
+    "lastVoteTimestamp",
+    "lastModTimestamp",
+    "tids",
+    "n",
+    "n-cmts",
+    "user-vote-counts",
+];
 
 fn classify(path: &[String]) -> Class {
     let at = |i: usize| path.get(i).map_or("", String::as_str);
     let last = path.last().map_or("", String::as_str);
-    let statistic = |rule| Class {
+    let integer = |rule| Class {
         rule,
-        bound: Some((STATISTIC, Rule::StatisticBound)),
-        family: Some(Family::ListStatistics),
+        kind: Kind::Integer,
+        family: None,
+    };
+    let bounded = |bound, rule, family| Class {
+        rule: Rule::Exact,
+        kind: Kind::Bounded(bound, rule),
+        family: Some(family),
     };
     match at(0) {
-        "proj" => Class {
-            rule: Rule::Exact,
-            bound: Some((AXIS, Rule::AxisBound)),
-            family: Some(Family::Proj),
-        },
-        "participant_info" if at(2) == "group_correlations" => Class {
-            rule: Rule::Exact,
-            bound: Some((CORRELATION, Rule::CorrelationBound)),
-            family: Some(Family::Correlations),
-        },
-        "participant_info" if at(2) == "group" => Class {
-            rule: Rule::Groups,
-            ..EXACT
-        },
+        "proj" => bounded(AXIS, Rule::AxisBound, Family::Proj),
+        "participant_info" if at(2) == "group_correlations" => {
+            bounded(CORRELATION, Rule::CorrelationBound, Family::Correlations)
+        }
+        "participant_info" if at(2) == "group" => integer(Rule::Groups),
         // A participant on one side only: the correlations no longer align.
         "participant_info" if path.len() <= 2 => Class {
             family: Some(Family::Correlations),
             ..EXACT
         },
-        "repness" if matches!(last, "tid" | "repful-for" | "best-agree") => {
-            statistic(Rule::Repness)
+        "participant_info" if at(2).starts_with("n_") => integer(Rule::Exact),
+        list @ ("repness" | "consensus" | "repness_full") => {
+            let rule = match (list, at(1), last) {
+                ("repness", _, "tid" | "repful-for" | "best-agree") => Rule::Repness,
+                ("consensus", "agree", "tid") => Rule::ConsensusAgree,
+                ("consensus", "disagree", "tid") => Rule::ConsensusDisagree,
+                _ => Rule::Exact,
+            };
+            let kind = if path.len() > 2 && STATISTICS.contains(&last) {
+                Kind::Bounded(STATISTIC, Rule::StatisticBound)
+            } else if LIST_INTEGERS.contains(&last)
+                || (list, at(1)) == ("repness_full", "comment_ids")
+            {
+                Kind::Integer
+            } else {
+                Kind::Exact
+            };
+            Class {
+                rule,
+                kind,
+                family: Some(Family::ListStatistics),
+            }
         }
-        "repness" | "repness_full" => statistic(Rule::Exact),
-        "consensus" if last == "tid" && at(1) == "agree" => statistic(Rule::ConsensusAgree),
-        "consensus" if last == "tid" && at(1) == "disagree" => statistic(Rule::ConsensusDisagree),
-        "consensus" => statistic(Rule::Exact),
-        "votes-base" => Class {
-            rule: Rule::VoteColumns,
-            ..EXACT
-        },
+        "votes-base" => integer(Rule::VoteColumns),
+        "group-votes" => integer(Rule::Exact),
+        "vote_stats" if last.starts_with("n_") => integer(Rule::Exact),
         "group-aware-consensus" => Class {
             family: Some(Family::GroupAwareConsensus),
             ..EXACT
         },
+        top if TOP_INTEGERS.contains(&top) => integer(Rule::Exact),
         _ => EXACT,
     }
 }
@@ -1166,24 +1247,54 @@ impl Walk {
     }
 
     fn number(&mut self, path: &[String], class: Class, r: &Number, p: &Number) {
-        if let (Some(a), Some(b)) = (integer(r), integer(p)) {
-            if a != b {
-                self.fail(class.rule, path);
+        match class.kind {
+            Kind::Integer => {
+                let holds = match (integer(r), integer(p)) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => matches!(
+                        (r.as_f64(), p.as_f64()),
+                        (Some(a), Some(b)) if a == b && a.fract() == 0.0
+                    ),
+                    _ => false,
+                };
+                if !holds {
+                    self.fail(class.rule, path);
+                }
             }
-            return;
-        }
-        let (Some(a), Some(b)) = (r.as_f64(), p.as_f64()) else {
-            self.fail(class.rule, path);
-            self.maxima.lose(class.family);
-            return;
-        };
-        self.maxima.record(class.family, (a - b).abs());
-        let holds = match class.bound {
-            Some((bound, _)) => bound.holds(a, b),
-            None => a == b,
-        };
-        if !holds {
-            self.fail(class.bound.map_or(class.rule, |(_, rule)| rule), path);
+            Kind::Bounded(bound, rule) => {
+                if let (Some(a), Some(b)) = (integer(r), integer(p)) {
+                    if a != b {
+                        self.fail(class.rule, path);
+                    }
+                    return;
+                }
+                let (Some(a), Some(b)) = (r.as_f64(), p.as_f64()) else {
+                    self.fail(rule, path);
+                    self.maxima.lose(class.family);
+                    return;
+                };
+                self.maxima.record(class.family, (a - b).abs());
+                if !bound.holds(a, b) {
+                    self.fail(rule, path);
+                }
+            }
+            Kind::Exact => {
+                if let (Some(a), Some(b)) = (integer(r), integer(p)) {
+                    if a != b {
+                        self.fail(class.rule, path);
+                    }
+                    return;
+                }
+                let (Some(a), Some(b)) = (r.as_f64(), p.as_f64()) else {
+                    self.fail(class.rule, path);
+                    self.maxima.lose(class.family);
+                    return;
+                };
+                self.maxima.record(class.family, (a - b).abs());
+                if a != b {
+                    self.fail(class.rule, path);
+                }
+            }
         }
     }
 
@@ -1200,7 +1311,7 @@ impl Walk {
         let path = [field.to_owned()];
         let class = Class {
             rule: Rule::Exact,
-            bound: Some((bound, rule)),
+            kind: Kind::Bounded(bound, rule),
             family: Some(family),
         };
         match (r.as_number(), p.as_number()) {
