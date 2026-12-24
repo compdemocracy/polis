@@ -30,12 +30,21 @@ def _seed_evoc(seed):
     also build a smaller nearest-neighbour forest (it takes 4 to 8 trees from the
     thread count), so the forest keeps the size this machine's thread count
     gives. Returns the function that puts NumPy's global state, the thread count
-    and the forest size back.
+    and the forest size back, and the list of the forests EVōC's forest builder
+    (evoc.knn_graph.make_forest) returned while seeded, one (tree count, whether
+    the forest holds any leaf) per call that returned. The builder returns an
+    empty forest, not an error, when its trees fail to build (EVōC 0.1.3 catches
+    RuntimeError, RecursionError and SystemError there), and the neighbour
+    search then runs with no forest at all.
     """
     global _numba_seed
     import functools
+    import importlib
     import numba
     from evoc import clustering
+
+    # The module, not the function evoc's package also names knn_graph.
+    knn = importlib.import_module("evoc.knn_graph")
 
     if _numba_seed is None:
         @numba.njit
@@ -45,18 +54,29 @@ def _seed_evoc(seed):
         _numba_seed = seed_numba
     threads = numba.get_num_threads()
     knn_graph = clustering.knn_graph
+    make_forest = knn.make_forest
     state = np.random.get_state()
     np.random.seed(seed)
     _numba_seed(seed)
     clustering.knn_graph = functools.partial(knn_graph, n_trees=max(4, min(8, threads)))
+    forests = []
+
+    def make_forest_noting_trees(*args, **kwargs):
+        forest = make_forest(*args, **kwargs)
+        n_trees = kwargs["n_trees"] if "n_trees" in kwargs else args[2]
+        forests.append((int(n_trees), int(getattr(forest, "size", 0)) > 0))
+        return forest
+
+    knn.make_forest = make_forest_noting_trees
     numba.set_num_threads(1)
 
     def restore():
         numba.set_num_threads(threads)
         clustering.knn_graph = knn_graph
+        knn.make_forest = make_forest
         np.random.set_state(state)
 
-    return restore
+    return restore, forests
 
 
 def project_and_cluster(document_vectors, seed=DEFAULT_SEED):
@@ -112,6 +132,15 @@ def _cluster(document_vectors, seed, facts):
     from polismath import step_log
 
     facts["fallback"] = False
+    # The tree count of the nearest-neighbour forest the stored layers came
+    # from: set below only when EVōC's layers are the ones returned and every
+    # forest its builder returned holds leaves, all with one count. None when
+    # EVōC raised (before or after building a forest; the KMeans layers use no
+    # forest) and when the builder returned an empty forest. In the step's
+    # delphi_step/1 line only (step_log.Facts.line_only): the run's execution
+    # record, and the map document written from it, are what they were.
+    line_only = getattr(facts, "line_only", {})
+    line_only["n_trees"] = None
     step_log.note("clustering", algorithm="evoc", package_version=getattr(evoc, "__version__", None),
                   min_samples=5, seed=seed)
 
@@ -119,7 +148,7 @@ def _cluster(document_vectors, seed, facts):
     # refuses, or a failure to seed it, raises instead of falling back to KMeans.
     logger.info(f"Clustering with EVōC (seed {seed})...")
     clusterer = evoc.EVoC(min_samples=5)  # Set min_samples to avoid empty clusters
-    restore = _seed_evoc(seed)
+    restore, forests = _seed_evoc(seed)
     try:
         cluster_labels = clusterer.fit_predict(document_vectors)
         cluster_layers = clusterer.cluster_layers_
@@ -167,6 +196,10 @@ def _cluster(document_vectors, seed, facts):
         )
     finally:
         restore()
+
+    counts = {n_trees for n_trees, _ in forests}
+    if not facts["fallback"] and forests and all(leaves for _, leaves in forests) and len(counts) == 1:
+        line_only["n_trees"] = counts.pop()
 
     return cluster_layers
 

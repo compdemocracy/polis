@@ -136,6 +136,17 @@ def recorded() -> List[Dict[str, Any]]:
     return json.loads(json.dumps(_record or [], default=str))
 
 
+class Facts(dict):
+    """A step's facts, as step() yields them. What a step puts in
+    ``line_only`` is printed in its delphi_step/1 line and kept out of the
+    run's own record (record()), so every record a run stores is what it was
+    without that fact."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.line_only: Dict[str, Any] = {}
+
+
 def note(name: str, **facts: Any) -> None:
     """Keep a fact about how a step ran (an algorithm's parameters), only while
     recording. Prints nothing."""
@@ -164,8 +175,10 @@ def _recorded_step(name: str, data: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
 @contextmanager
 def step(name: str, **facts: Any) -> Iterator[Dict[str, Any]]:
     """Time a block and record its peak memory. The yielded dict collects the
-    step's facts; it is printed with the line when the block ends."""
-    data: Dict[str, Any] = dict(facts)
+    step's facts; it is printed with the line when the block ends, and kept in
+    the run's record while recording. Its ``line_only`` facts are printed
+    with the line and never recorded (Facts)."""
+    data = Facts(facts)
     if not enabled():
         if _record is None:
             yield data
@@ -195,7 +208,7 @@ def step(name: str, **facts: Any) -> Iterator[Dict[str, Any]]:
             peak, scope = _maxrss_mb(), "process"
         seconds = round(time.monotonic() - start, 3)
         emit(name, status=status, seconds=seconds,
-             peak_rss_mb=round(peak, 1), peak_scope=scope, **data)
+             peak_rss_mb=round(peak, 1), peak_scope=scope, **dict(data, **data.line_only))
         if _record is not None:
             _record.append(dict(data, step=name, status=status, seconds=seconds))
 
