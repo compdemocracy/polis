@@ -1,0 +1,48 @@
+The Python engine's PCA (the rating matrix's columns, the centre, the components
+and the participants' projections) for every short case of the math parity
+harness, the reference the Rust of polis-pca-kmeans is judged against by
+tests/pca.rs in this crate. One file per case: <case id>.json, a
+polis-parity-recording/1 of output "pca" (the crate's README states the
+format), naming its case's id and the SHA-256 of the case file.
+
+The cases: public-vw (delphi/real_data vw export, cuts 2341 and 4683) and
+public-biodiversity (delphi/real_data biodiversity export, 6 equal cuts),
+both read in the exports' declared sign (agree = +1) with nothing
+moderated, as ci/local/polis-math-parity-record.sh --public writes them
+(tests/three_outputs/mod.rs builds the same bytes from the exports and
+checks their SHA-256); and the 19 generated short cases of
+tests/fixtures/generated/ (rows in storage's sign, agree = -1, declared in
+each case). Generated data is made up; no row of it comes from any
+conversation.
+
+Made by the reference runner, delphi/polismath/replay/parity_reference.py
+(it runs the engine as it is, in the poller's order, and changes nothing in
+it), through the record script, from the repository root, with an
+interpreter holding the versions delphi/requirements.lock pins (these were
+made with --image, the Delphi image, in place of --python):
+
+  CASES=(); for f in math-rs/polis-math-parity/tests/fixtures/generated/generated-*.json; do CASES+=(--case "$f"); done
+  ci/local/polis-math-parity-record.sh --out-dir OUT --public "${CASES[@]}" \
+    --output pca --output kmeans --output repness --image IMAGE
+  for o in pca kmeans repness; do for d in OUT/*/; do id=$(basename "$d"); [ "$id" = cases ] && continue
+    cp "$d/$o.json" math-rs/polis-math-parity/tests/fixtures/$o/$id.json; done; done
+
+Binding (in every file): the engine at the runner's commit (the engine's
+files are those of the branch it was made on; only the runner differs),
+Python 3.12.16 in the Delphi image with the lock's numpy, pandas, scipy and
+scikit-learn, platform aarch64-linux-glibc2.41 (Linux aarch64, Debian 13,
+glibc 2.41, in the container VM of an Apple M4 Pro build box; remade
+2026-12-23 so that the reference is Linux with glibc, the C library
+production runs on), BLAS "openblas 0.3.23.dev armv8 + openblas 0.3.29.dev
+neoversen1" (numpy's and scipy's) on one thread (OMP_NUM_THREADS,
+OPENBLAS_NUM_THREADS, MKL_NUM_THREADS = 1). Compared, before they replaced
+them, with the recordings made natively on macOS arm64 (aarch64-darwin,
+Python 3.12.15, openblas 0.3.23.dev armv8): every update equal in every
+value; only the binding differs. An x86_64 Python may differ from these in
+the last bits of the values BLAS touches (the PCA's power step, the k-means
+distances), which the PCA and k-means rule tables' tolerance covers, and in
+the order of exactly tied consensus entries, which the repness rule table
+judges tie-aware.
+
+No database, network or clock is read; no vote is written anywhere.
+SHA256SUMS lists every file here, this one included.

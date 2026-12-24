@@ -1,0 +1,46 @@
+[package]
+name = "polis-math-parity"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "The math parity harness's formats and its one comparer: the case, the recording, the rule table per output and the report (a library; polis-queue-adapter depends on it and calls nothing of it yet)."
+
+[lib]
+name = "polis_math_parity"
+path = "src/lib.rs"
+
+# No features: a feature would be a way to switch something on.
+
+[dependencies]
+# serde and serde_json: the case, recording and rule table formats are JSON. serde_json reads every number back exactly (`float_roundtrip`), as
+# the sibling crates declare it: a recorded float must be the bits written.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+# A case and the public export it came from are held by SHA-256.
+sha2 = "0.10"
+# The vote types (polis_pca_kmeans::votes, polis-contracts' vote module as
+# polis-pca-kmeans compiles it), re-exported as this crate's votes module;
+# and the chain test, which runs the crate's fold, PCA and k-means over the
+# public exports and compares the result with the recorded Python engine
+# through this crate's comparer.
+polis-pca-kmeans = { path = "../polis-pca-kmeans" }
+
+[dev-dependencies]
+# Only tests/from_rust_document.rs: the routing weights job's plans from a
+# Rust-written math document against those from the Python engine's. It runs
+# the document writer and the outputs it reads (polis-math-outputs), the
+# job's capture and decoder (polis-math-routing) and the plan and its draws
+# (polis-routing-plan, polis-routing-draw). Dev-dependencies of this crate,
+# which nothing depends on: none of those crates gains a dependency.
+polis-math-outputs = { path = "../polis-math-outputs" }
+polis-math-routing = { path = "../polis-math-routing" }
+polis-routing-draw = { path = "../polis-routing-draw" }
+polis-routing-plan = { path = "../polis-routing-plan" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"

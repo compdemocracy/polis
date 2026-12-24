@@ -1,0 +1,115 @@
+The whole math_main document as the Python poller stores it, per update, run
+on public fixtures from delphi/real_data and on the generated conversations of
+../degenerate: the reference the document writer (src/document.rs) is compared
+with in tests/document_witness.rs. Public fixtures only; the conversation id
+written in every document (4242) is made up.
+
+Made by make_document_witness.py (in this folder): the engine's own functions,
+unchanged, in the order of the poller's cold path (polismath/poller/service.py,
+_load_or_init): Conversation(zid, last_updated=1) floored to 0; per update
+update_votes (recompute=False) with the update's votes and the watermark
+advance_watermark gives, update_moderation (recompute=False) when the update
+has a moderation poll, and recompute(); then the document as
+MathWriter.write_conv_updates makes it (to_dict(), and for a conversation with
+no vote empty_contract_payloads), through the service's encoder
+(encode_math_blob) and json.loads back. An update whose document json.dumps
+could not write without NaN or Infinity would be recorded as refused; none is.
+Votes are read by the replay package's sign-aware reader (export convention:
+agree = +1); no vote is written anywhere.
+
+Recorded form: an object is {"o": [[key, value], ...]} in the engine's key
+order, a float is {"f": its 16 hex digits of IEEE-754 bits}, everything else
+as it is. Per update also: the moderation poll the update was given (null
+when update_moderation was not called), and the SHA-256 and length of the
+encoded bytes.
+
+The recordings:
+  vw-10.json                       vw, 10 equal cuts, never polled for moderation
+                                   (mod-in and mod-out null throughout)
+  vw-moderation-5.json             vw, 5 equal cuts, polled every update:
+                                   moderated out [], [5, 19], [19], [], []
+                                   (held [], [5, 19], [19], [19], [19]);
+                                   moderated in [], [], [13, 21], [], [];
+                                   meta [], [3, 11], [], [3], [] (3 and 11 share
+                                   a slot of a set of eight)
+  biodiversity-6.json              biodiversity, 6 equal cuts, polled every update
+  battery-vw-single-cut.json       the public battery's vw single cut (4683)
+  battery-vw-every-vote-56.json    the battery's vw every-vote prefix (56 cuts)
+  zero-votes.json                  ../degenerate/zero-votes.csv, cut 0, polled
+  zero-votes-comments-moderated.json
+                                   ../degenerate/zero-votes.csv, cut 0, polled with
+                                   comments named: moderated in [1, 2], out [4],
+                                   meta [3] (comments and no votes; for
+                                   tests/zero_vote_seed.rs)
+  zero-then-two-base-clusters.json ../degenerate/two-base-clusters.csv, cuts 0,
+                                   24, 48, never polled
+  one-participant.json             ../degenerate/one-participant.csv, 4, 9
+  one-comment.json                 ../degenerate/one-comment.csv, 5, 10
+  one-base-cluster.json            ../degenerate/one-base-cluster.csv, 16, 32
+  two-base-clusters.json           ../degenerate/two-base-clusters.csv, 24, 48
+  float-group-id.json, alldisagree-1.json, alldisagree-22.json,
+  allpass-11.json, zeromod-28.json, zerothen-10.json,
+  refused-vote-not-a-choice.json, refused-id-past-i32.json
+                                   ../document-inputs/ (see its PROVENANCE.txt),
+                                   cut as in the commands below
+  set-orders.json                  list(set(xs)) and list(copy.deepcopy(set(xs)))
+                                   for generated id lists (--set-orders)
+(the last four polled every update with nothing moderated).
+
+Engine: delphi/polismath at afce86984 (the engine's files unchanged on this
+branch); the writer module imports the database module (sqlalchemy); no
+database code runs.
+Platform (remade 2026-12-23 under Linux with glibc, the C library production
+runs on): the Delphi image (the test stage of delphi/Dockerfile; its packages
+the versions delphi/requirements.lock pins), Linux aarch64, Debian 13,
+glibc 2.41 (the container VM of an Apple M4 Pro build box), Python 3.12.16,
+numpy 1.26.4, pandas 2.3.3, scipy 1.16.3, scikit-learn 1.7.2, sqlalchemy
+2.0.44; BLAS numpy's OpenBLAS 0.3.23.dev, armv8 kernel (scipy's OpenBLAS
+0.3.29.dev, neoversen1, is loaded too), one thread; no network. Each command
+below was run as
+  docker run --rm --network none -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+    -e MKL_NUM_THREADS=1 -v <checkout>:/repo:ro -v <out>:/out -w /repo <image> \
+    python -I <the command, its --out under /out>
+and the output copied here. Compared, before it replaced it, with the
+recording made natively on macOS arm64 (Python 3.12.15, the same packages,
+OpenBLAS 0.3.23.dev armv8): every value equal but seven
+comment priorities in four recordings, each one unit in the last place
+(largest difference 1.8e-15; macOS's pow against glibc's, as in ../tallies),
+and math_tick (the clock, below) with each encoded document's SHA-256 and,
+in four, its length by one byte; the machine and Python version strings
+differ; nothing else discrete.
+The document's
+math_tick field is the engine's wall clock at recording (25000 + now % 10000).
+
+Regenerate (from the repository root, in a venv of the pinned versions with
+sqlalchemy; the last line checks the bytes, except math_tick, which moves with
+the clock, so a regenerated recording has new checksums):
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  R=math-rs/polis-math-outputs/tests/fixtures/document/make_document_witness.py
+  O=math-rs/polis-math-outputs/tests/fixtures/document
+  G=math-rs/polis-math-outputs/tests/fixtures/degenerate
+  VW=delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv
+  BIO=delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+  python -I $R --delphi delphi --votes-csv $VW --ticks 10 --out $O/vw-10.json
+  python -I $R --delphi delphi --votes-csv $VW --ticks 5 --poll-every --mod-out '2:5,19;3:19' --mod-in '3:13,21' --meta '2:3,11;4:3' --out $O/vw-moderation-5.json
+  python -I $R --delphi delphi --votes-csv $BIO --ticks 6 --poll-every --out $O/biodiversity-6.json
+  python -I $R --delphi delphi --votes-csv $VW --cuts 4683 --poll-every --out $O/battery-vw-single-cut.json
+  python -I $R --delphi delphi --votes-csv $VW --cuts "$(seq -s, 1 56 | sed 's/,$//')" --poll-every --out $O/battery-vw-every-vote-56.json
+  python -I $R --delphi delphi --votes-csv $G/zero-votes.csv --cuts 0 --poll-every --out $O/zero-votes.json
+  python -I $R --delphi delphi --votes-csv $G/zero-votes.csv --cuts 0 --mod-in '1:1,2' --mod-out '1:4' --meta '1:3' --out $O/zero-votes-comments-moderated.json
+  python -I $R --delphi delphi --votes-csv $G/two-base-clusters.csv --cuts 0,24,48 --out $O/zero-then-two-base-clusters.json
+  python -I $R --delphi delphi --votes-csv $G/one-participant.csv --cuts 4,9 --poll-every --out $O/one-participant.json
+  python -I $R --delphi delphi --votes-csv $G/one-comment.csv --cuts 5,10 --poll-every --out $O/one-comment.json
+  python -I $R --delphi delphi --votes-csv $G/one-base-cluster.csv --cuts 16,32 --poll-every --out $O/one-base-cluster.json
+  python -I $R --delphi delphi --votes-csv $G/two-base-clusters.csv --cuts 24,48 --poll-every --out $O/two-base-clusters.json
+  python -I $R --delphi delphi --set-orders --out $O/set-orders.json
+  I=math-rs/polis-math-outputs/tests/fixtures/document-inputs
+  python -I $R --delphi delphi --votes-csv $I/float-group-id.csv --cuts 17 --out $O/float-group-id.json
+  python -I $R --delphi delphi --votes-csv $I/alldisagree-1.csv --cuts 32,67,91 --out $O/alldisagree-1.json
+  python -I $R --delphi delphi --votes-csv $I/alldisagree-22.csv --cuts 3,11,12,13,23,27 --out $O/alldisagree-22.json
+  python -I $R --delphi delphi --votes-csv $I/allpass-11.csv --cuts 37,40,48,68,81,124 --poll-every --out $O/allpass-11.json
+  python -I $R --delphi delphi --votes-csv $I/zeromod-28.csv --cuts 0,149 --poll-every --mod-out '1:1;2:1' --mod-in 1: --out $O/zeromod-28.json
+  python -I $R --delphi delphi --votes-csv $I/zerothen-10.csv --cuts 0,6,48 --out $O/zerothen-10.json
+  python -I $R --delphi delphi --votes-csv $I/refused-vote-not-a-choice.csv --cuts 3 --out $O/refused-vote-not-a-choice.json
+  python -I $R --delphi delphi --votes-csv $I/refused-id-past-i32.csv --cuts 3 --out $O/refused-id-past-i32.json
+  (cd $O && shasum -a 256 -c SHA256SUMS)

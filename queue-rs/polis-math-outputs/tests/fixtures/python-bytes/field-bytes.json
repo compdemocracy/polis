@@ -1,0 +1,1257 @@
+{
+ "python": "3.12.16",
+ "machine": "aarch64",
+ "numpy": "1.26.4",
+ "updates": {
+  "battery-vw-every-vote-56 update 1": {
+   "vote_stats": {
+    "sha256": "18a106eea698cc6785d1ffe78bed709205ec3079420b45b766c2c08d9d627647",
+    "bytes": 245
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "2242340618eadb90f4073acab81f4a48972f9e3786c814824991604816309c32",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 2": {
+   "vote_stats": {
+    "sha256": "19884b294bd46febbd0118a33e4cc0b25234a24e9dee01c504513fa0db497a8f",
+    "bytes": 318
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "5f1c02a956bca401abaed1098a21057fcf4bec7ed21f48adc7de5b4eff9f528b",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 3": {
+   "vote_stats": {
+    "sha256": "9e3b64745c1c423067e47f1ccd1971c4d818cbd63104d4907dd2fbbf985cc419",
+    "bytes": 391
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "d7e7915e2c9a1419cbf0df2bb619d96acca9f2445a2abf572f14912c0b5b1db0",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 4": {
+   "vote_stats": {
+    "sha256": "ab7ac9f956462e5367b9160320e81da0548b43742a49ceadd1c78e0fff2003aa",
+    "bytes": 464
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "22e78334336deeecbc2f1b39dd804e2667e6fdbf5f59fbbcf600cfd97f8cfc57",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 5": {
+   "vote_stats": {
+    "sha256": "9c034ad68e20f1f52c10b7ecbeeb71f8be0e64bb0b3173ef3b9885b5f9a7d0e3",
+    "bytes": 537
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "878c527cecb8e62f8ae23bf4748724cb8f6e6f5d4dbb762970251cac343f916a",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 6": {
+   "vote_stats": {
+    "sha256": "12827f9c2bbdef0a9e5992751b9da3da0a4888ea4f596d5c4ce48d8036b7555e",
+    "bytes": 610
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "77d3afbb019a7d6a6e19f6b57925715e503782162a5b2977e750126f559dbfea",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 7": {
+   "vote_stats": {
+    "sha256": "d8669295ed1b227b59997d1e01fae2cf2b918d4a5d10c310dd055c04aca35951",
+    "bytes": 698
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "5083ded6c516f05a01bac967cc1df70eeacbea29c39bb39daa00ba136b543109",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 8": {
+   "vote_stats": {
+    "sha256": "fc60f3991b4d66ad9d2aa0cfb2b3741a5d67a8f9e1b02549a8585c25c6a8b672",
+    "bytes": 758
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "06bdcc6b7b9085b020ec47c784293cacddf8f89d15ac2b322d81c9735894ef58",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 9": {
+   "vote_stats": {
+    "sha256": "841aee23ca8e6459ce75ee7649577a46105bf5d2ef06c8fe2ca61c15bf5c43c7",
+    "bytes": 844
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "93257795f0b9b2343dfe3926c07c4f1905eddc9d9aafca3a1e40de8def31c8a1",
+    "bytes": 111
+   }
+  },
+  "battery-vw-every-vote-56 update 10": {
+   "vote_stats": {
+    "sha256": "43b7e99705e086d5a5da5aaf954b868a93029d22107cd9a558b772dd93de4f68",
+    "bytes": 904
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "90d7574bc0664389bfffd2b3a7e571b952bb5ec99a1dd1b0e9b33813dd5780fb",
+    "bytes": 112
+   }
+  },
+  "battery-vw-every-vote-56 update 11": {
+   "vote_stats": {
+    "sha256": "d4384479f35c1db3b2449a659db26da01420fb645c8a34539981a67d3fd36415",
+    "bytes": 992
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "864a556b0eefe83e2835d121e8aeb345263850233d41b205000980e28f3ea40f",
+    "bytes": 112
+   }
+  },
+  "battery-vw-every-vote-56 update 12": {
+   "vote_stats": {
+    "sha256": "89a982e50fb1a14321bc408eb13418a4a597a76350ac0f81fb46b1a8b79ac905",
+    "bytes": 1067
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "513ae21d44afb39ee12e4e7dac6b1f51e51befac2279a4cf41d24232fba3c4d6",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 13": {
+   "vote_stats": {
+    "sha256": "063bed2a7789fde64cdb5ab77a920ebecf83d6623d5073ba57332f171de95e26",
+    "bytes": 1140
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "0a17bbc7917b9e354813b6c8fce48c878326378ccb00a9e3133354246041ea8a",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 14": {
+   "vote_stats": {
+    "sha256": "4fd1bf4dd93ad407138d708e5f8bcad7ebe6b61ec3f91a0b6dc0e86fb622c649",
+    "bytes": 1213
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "bdaa50829d60ba4e86a127a5a13317f9aa2a6dfbbd6ee2f48d6a49b5f723402b",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 15": {
+   "vote_stats": {
+    "sha256": "ca0846a17eab35e16cc6188b6f5642afca1a2cca8f08d347e5fb1c2bae3ccd2a",
+    "bytes": 1271
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "67b38ea92ea36747d1776e8837d5a2ef8e9c01d40d281f825b91e0ae6f3788e6",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 16": {
+   "vote_stats": {
+    "sha256": "8de0d8eeb1dd6d5c8f13bcfccff8bbdf29dc82b3cd4a64d12a21bf351a5b88c2",
+    "bytes": 1347
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "09d0b21f35d4a400b2ea745b923f4e74d460ea8898206ef3d825a32a5ac42c61",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 17": {
+   "vote_stats": {
+    "sha256": "9e879dfc45ba99e36e93ae6443db6ceda8c770416884d34b218ffe0ff4d3c37d",
+    "bytes": 1432
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "8d438714afdfa928dee3cb2de7c6bc7297d3ebc4695ccd078c7ba8f90a8bdb0d",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 18": {
+   "vote_stats": {
+    "sha256": "43b91da4500641fbf2be4bf146781b102760d9dd5957b6d7f9769bdd787cd725",
+    "bytes": 1505
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "5773ad09ecf53db21bf57a59b042940a7b67cb5af25c66e88dd14554393969ad",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 19": {
+   "vote_stats": {
+    "sha256": "496c3d3e1189ced8a3a69ead7e77292581c72b527a30ac94fbb7ad5e7e1cc158",
+    "bytes": 1578
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "d9b41a7a56533f4d844de49d283202e296aab09f5322bc442e4e576b0af50bf4",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 20": {
+   "vote_stats": {
+    "sha256": "64b8ba0395e556faa413501ed3f6d5a6777bdb69b7fe3f32509a6aaa66cd44f0",
+    "bytes": 1637
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "cb73396c90178714d7d09d8f9b9889f614937e2380bc4f4de294f4bebf18e8a3",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 21": {
+   "vote_stats": {
+    "sha256": "043cf2cda2295a74e6f0c9cabf96738048007f3ea8a3231b031d3344f71c189f",
+    "bytes": 1724
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "5a2ba791b034852cdb22b068b81878484d6b2ec74de0a9df026fcb46219c93ca",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 22": {
+   "vote_stats": {
+    "sha256": "91d4f190e85a55fe90686f471254ff9adc962a978286a9e04d51202a182443cb",
+    "bytes": 1797
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "b9652b93c958af048e5434d100d20e7fa4f8d79fa0fb89ed9cc4cedb54371d8a",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 23": {
+   "vote_stats": {
+    "sha256": "9001966e095ec13951a79fb3b5ba1f7ff96787635124642b799a6d58a93e7425",
+    "bytes": 1869
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "f422602381fcdbd01cce9242b37e7b51b2d4f65b044cac46da2cba16965ff260",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 24": {
+   "vote_stats": {
+    "sha256": "ec34d55689e4dbdd236aa12d926330bb8ad7fbc401a56d7e37aac529cba36497",
+    "bytes": 1929
+   },
+   "proj": {
+    "sha256": "e28011e2bc5b310838cb639a51549f311eadc885489873760be93dd71ce8b8e4",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "d56350d9b62e8784999c7865f37d399ee332925e0675f5557c68f98f6b156223",
+    "bytes": 113
+   }
+  },
+  "battery-vw-every-vote-56 update 25": {
+   "vote_stats": {
+    "sha256": "0c6868f9dd565319132b0bb00b44bcb40a33f8b4d04f6d4438218118e593ebfc",
+    "bytes": 2002
+   },
+   "proj": {
+    "sha256": "6f45685a22f083d35a73fa4642732dda95b3a6a577bd4388f1532fba286ffae7",
+    "bytes": 49
+   },
+   "participant_info": {
+    "sha256": "532e762a7aec2561d9151ad92f9b641deb474f7bca96031e78f0af9525daa247",
+    "bytes": 245
+   }
+  },
+  "battery-vw-every-vote-56 update 26": {
+   "vote_stats": {
+    "sha256": "624e5f22fecde03dec544636bdb457dbe2448e59b1aab7a3f48083ee88fe36f2",
+    "bytes": 2002
+   },
+   "proj": {
+    "sha256": "37274d79f99f1199df28446fda9e2e2dd6a9ecda9ad5028da90182e0f32ac470",
+    "bytes": 50
+   },
+   "participant_info": {
+    "sha256": "6ef4676cdc5d137314755bf2789bc9d187188a4ed41ee7c3180c7abe3c9d0e40",
+    "bytes": 245
+   }
+  },
+  "battery-vw-every-vote-56 update 27": {
+   "vote_stats": {
+    "sha256": "8449f449190fecd3ced94324c213e63fc22192f33b8c80a52566fd9d7f04710e",
+    "bytes": 2017
+   },
+   "proj": {
+    "sha256": "bb2adafe0e28ac2b17004ff06a38561e000fbee5c37fe8ebc4ed4e688377f31a",
+    "bytes": 50
+   },
+   "participant_info": {
+    "sha256": "78c4ef132af9a8db7e508134db4aa035827f6dd9137154e10b4f2edb77645d80",
+    "bytes": 245
+   }
+  },
+  "battery-vw-every-vote-56 update 28": {
+   "vote_stats": {
+    "sha256": "78e06a3e30e98225c8d8d60dfdaa117d27d9fd9344947ad02935970df7ce842f",
+    "bytes": 2003
+   },
+   "proj": {
+    "sha256": "a5bc8fbf60770acc4a402a862d7aae1836ed40acc49e070596d754ccbdb6e474",
+    "bytes": 49
+   },
+   "participant_info": {
+    "sha256": "c0f577f9aee948975f41b88a5345d7b8f1f783991a3deea1af85ea33afebfa62",
+    "bytes": 245
+   }
+  },
+  "battery-vw-every-vote-56 update 29": {
+   "vote_stats": {
+    "sha256": "00d852deb640a5a800044476838e7590da4523c04c7832ff5ad54dcdc77775e4",
+    "bytes": 2002
+   },
+   "proj": {
+    "sha256": "ba777cc3aef9c3eb5136d54e692d1d5d66e0387d3bcf3c40d95038627721056d",
+    "bytes": 63
+   },
+   "participant_info": {
+    "sha256": "c0f577f9aee948975f41b88a5345d7b8f1f783991a3deea1af85ea33afebfa62",
+    "bytes": 245
+   }
+  },
+  "battery-vw-every-vote-56 update 30": {
+   "vote_stats": {
+    "sha256": "756ab7556dd97c2dff1aaf3c31d788d71f11f31fecfb62b7a2efb8b709bd2a35",
+    "bytes": 2074
+   },
+   "proj": {
+    "sha256": "8bf6b8565d11846fdd852bfc44af2ddec7a6698e3374c3cbba4d3b80eca4c43e",
+    "bytes": 80
+   },
+   "participant_info": {
+    "sha256": "036e76ad20ff3c93a26586f46a4a45a787291c790389256e740e324a178eb156",
+    "bytes": 367
+   }
+  },
+  "battery-vw-every-vote-56 update 31": {
+   "vote_stats": {
+    "sha256": "1cbb8a22a0d0d526638118a29b1d199dd39e8870ec02a08021bcf65901ac5ebc",
+    "bytes": 2089
+   },
+   "proj": {
+    "sha256": "64f7fc7b330ce5bc75d239f6ea1f9c343b2a43e20489fe0f3f5ed4ad1b0668a3",
+    "bytes": 79
+   },
+   "participant_info": {
+    "sha256": "4861480863aa72d1ef0969d29c87ba7c8a2ad976ce91347dd75ab1a4dfdc2015",
+    "bytes": 367
+   }
+  },
+  "battery-vw-every-vote-56 update 32": {
+   "vote_stats": {
+    "sha256": "a0f6ff4f57e43e2a4180b54f905d602a9a663944bbb4fec97ed271327d4d6674",
+    "bytes": 2162
+   },
+   "proj": {
+    "sha256": "7a22107a61f6e752576df8b4a72f408d8b57d9486455b842a9b97d1d9e15a67d",
+    "bytes": 82
+   },
+   "participant_info": {
+    "sha256": "cde533bdefd4295763e1248b181d3ba369332f3cd4cb3043ed6357b3db8389ad",
+    "bytes": 367
+   }
+  },
+  "battery-vw-every-vote-56 update 33": {
+   "vote_stats": {
+    "sha256": "3d083783ceee96ca99f388897af494022e0d942226651ca41042f91fc86683ed",
+    "bytes": 2177
+   },
+   "proj": {
+    "sha256": "63ed6b98314ad68ce5bdd16c4e27725e673ea4db4c3ee184cfaa7b01ef713c28",
+    "bytes": 144
+   },
+   "participant_info": {
+    "sha256": "403e9dcbaebf6908ba9eabd4467babaa3b0026fd2c44af19ea9e1ea565a13a3c",
+    "bytes": 367
+   }
+  },
+  "battery-vw-every-vote-56 update 34": {
+   "vote_stats": {
+    "sha256": "598f8ceb29d434727e73604b76e4a9ee05300c4fc3d682e7915ac8e03c46c169",
+    "bytes": 2264
+   },
+   "proj": {
+    "sha256": "d98d7479b859a6e7ea67ec1240ea82fc3de84a19b34fe9dad64ed4201bbe28eb",
+    "bytes": 190
+   },
+   "participant_info": {
+    "sha256": "f09122e467e268bd91e09abcba5934c4a58d5c3f4a72be96c9b4cb77d01f7736",
+    "bytes": 489
+   }
+  },
+  "battery-vw-every-vote-56 update 35": {
+   "vote_stats": {
+    "sha256": "103210fe5a2d13bc381fe9d2900c592654747d9f32b808d61264a9554d38c2a5",
+    "bytes": 2251
+   },
+   "proj": {
+    "sha256": "6177f8513261cc16d9f4c702a31cd46f6667502ed43d226784ac01388cef0535",
+    "bytes": 193
+   },
+   "participant_info": {
+    "sha256": "f09122e467e268bd91e09abcba5934c4a58d5c3f4a72be96c9b4cb77d01f7736",
+    "bytes": 489
+   }
+  },
+  "battery-vw-every-vote-56 update 36": {
+   "vote_stats": {
+    "sha256": "8c251e9bbfc3a085b6ccfeb5e70f52a8dd0c8ca405a80927ea809c00184ae44c",
+    "bytes": 2309
+   },
+   "proj": {
+    "sha256": "404fb90362635a5241d88333f1de43d3ec2d90242bb1f6a0636e0c1ec8cc484e",
+    "bytes": 241
+   },
+   "participant_info": {
+    "sha256": "14bb4492f6c079514b61107c10e3d6aa32cc480eb04831765ea192c2c83b4ee5",
+    "bytes": 611
+   }
+  },
+  "battery-vw-every-vote-56 update 37": {
+   "vote_stats": {
+    "sha256": "3717dc74760b4aedbf32fc57b662e0bfdf5d1072708a1bb24d461a9817dda528",
+    "bytes": 2308
+   },
+   "proj": {
+    "sha256": "9c4301d20cf0b0ecbb6e8659f3b8aa7cf1a680c925263b5cbd4eea549a3f46a6",
+    "bytes": 233
+   },
+   "participant_info": {
+    "sha256": "2634fa8bbe9531a5b985a50309145b02fa1d89a3da101d13e78f4286b723abac",
+    "bytes": 611
+   }
+  },
+  "battery-vw-every-vote-56 update 38": {
+   "vote_stats": {
+    "sha256": "78ae76df6b338954fda0e00d126908d732684ef1adfb26f26b8fc67bf5837e3f",
+    "bytes": 2321
+   },
+   "proj": {
+    "sha256": "8b1e47c62fbb0e5f01105b4fe500e4ec2a47b0410521829835cc3b4d61b5ca61",
+    "bytes": 239
+   },
+   "participant_info": {
+    "sha256": "dc68bef1eb7164d919254fe6122c56320e5afb6e9b6c791a9938059b89b61921",
+    "bytes": 611
+   }
+  },
+  "battery-vw-every-vote-56 update 39": {
+   "vote_stats": {
+    "sha256": "2a4a7b58ae2f79019a6603445b60b5e73a0218e658beade049fb41b0efe0c486",
+    "bytes": 2321
+   },
+   "proj": {
+    "sha256": "22c5c3cd60d3ae8f912f67e283f42f2337f05e3376d57eb5d9cef3aaeee607c9",
+    "bytes": 239
+   },
+   "participant_info": {
+    "sha256": "ca90626e9b7c74a0fc9a85bf97b16f5f239aed0e4d83d63afd73d8a5bb89085d",
+    "bytes": 611
+   }
+  },
+  "battery-vw-every-vote-56 update 40": {
+   "vote_stats": {
+    "sha256": "0e5557519ab262bebdbded064cf311cb831cec73a42a344fe324785de09b3462",
+    "bytes": 2307
+   },
+   "proj": {
+    "sha256": "56a1869f55aa4508c712617581b510907f7da109d24c5bc60e785dd07a7f1388",
+    "bytes": 240
+   },
+   "participant_info": {
+    "sha256": "e9b177606505cd6a2aec61e50f1fe94005cb02eb2472876640e2bcd81761c122",
+    "bytes": 611
+   }
+  },
+  "battery-vw-every-vote-56 update 41": {
+   "vote_stats": {
+    "sha256": "9c396ea15f00aaedd165b0fc33a0f25aff1db15dc140de6c1db2d1c8f325a1f2",
+    "bytes": 2395
+   },
+   "proj": {
+    "sha256": "4e3d4e8efce6b9ed97a6292bb47cd8be0f20e23773f4b9e1ac9e7a0ee1b0d4a0",
+    "bytes": 286
+   },
+   "participant_info": {
+    "sha256": "6d408e159865a6074783739404f44fd1ea854763c64e66e6d20576b010efc2da",
+    "bytes": 733
+   }
+  },
+  "battery-vw-every-vote-56 update 42": {
+   "vote_stats": {
+    "sha256": "dd18e00b52985dabd963afb4f075ed10a45f629fb3dbe80896110f11459645f9",
+    "bytes": 2395
+   },
+   "proj": {
+    "sha256": "d6e866d0560a84a98994c03175545ed43406a2d0dfcace429f7fe64e198c03d7",
+    "bytes": 288
+   },
+   "participant_info": {
+    "sha256": "653a355e022b1d2e04bfbce300e20640419cf1c15df96c967907764a3304b0a5",
+    "bytes": 733
+   }
+  },
+  "battery-vw-every-vote-56 update 43": {
+   "vote_stats": {
+    "sha256": "54f1f81ae4d1a6081666257700130c133adfbf991d5644c1bcb765c3ac37e591",
+    "bytes": 2483
+   },
+   "proj": {
+    "sha256": "ab0dd5d1cc3a67b89d333891d51b6ccfeb7b1a49c27c3ad6170cd03eb69efb99",
+    "bytes": 288
+   },
+   "participant_info": {
+    "sha256": "5910ef27bda2349d6aa0d57e8e42babafbad385e62dfa25ef8eff9cf422c0506",
+    "bytes": 733
+   }
+  },
+  "battery-vw-every-vote-56 update 44": {
+   "vote_stats": {
+    "sha256": "3bf3121595c85119f24405c89a6f8634abce08d262791cf2445144e93bc87f2c",
+    "bytes": 2555
+   },
+   "proj": {
+    "sha256": "a3944b810898e420855995f0dde34006e92026de7e3380d6c407fe78915cbc5e",
+    "bytes": 329
+   },
+   "participant_info": {
+    "sha256": "972fc38016c56394f8e5a4ac01cbe42461f9a36f3dca661e43672aa4caf46175",
+    "bytes": 855
+   }
+  },
+  "battery-vw-every-vote-56 update 45": {
+   "vote_stats": {
+    "sha256": "6735cf61b0feb7b5612b0d9aeadbee96109a09560b281044aeef063e18a13992",
+    "bytes": 2555
+   },
+   "proj": {
+    "sha256": "71b9f8bacaea938e5493c5f5735646e9f44da587a0bca2754d0aec93c3f85c9e",
+    "bytes": 333
+   },
+   "participant_info": {
+    "sha256": "2fc685e04dc1eb6eef8702259f376fdc8ccfcd2d8aa697bd13e37efb515842e1",
+    "bytes": 855
+   }
+  },
+  "battery-vw-every-vote-56 update 46": {
+   "vote_stats": {
+    "sha256": "6b3822afd7ea46f50e1d16fe73ee9e73802213cbdaa288775d43379eb2286d1e",
+    "bytes": 2628
+   },
+   "proj": {
+    "sha256": "a8afcea5c16e7ec85ed060981826fdd6397fcb58431386931995f8df1d7c22d0",
+    "bytes": 334
+   },
+   "participant_info": {
+    "sha256": "621a39ac30773a0f95b38826d1f1d4779b042e702fce57af5a35486d65d32be6",
+    "bytes": 855
+   }
+  },
+  "battery-vw-every-vote-56 update 47": {
+   "vote_stats": {
+    "sha256": "7ea7b59071b3d46722f6d0fcacac2fdd7cf4626930d31db141e763798b2213f4",
+    "bytes": 2628
+   },
+   "proj": {
+    "sha256": "8162eb3693a4981860809caeae147935ace5acce777f12b555c4e9be3547782d",
+    "bytes": 334
+   },
+   "participant_info": {
+    "sha256": "825d0871d6a59c210d9c41116455d6892d2e50ad2031c2f42bc1573b75e25d0e",
+    "bytes": 855
+   }
+  },
+  "battery-vw-every-vote-56 update 48": {
+   "vote_stats": {
+    "sha256": "5b8e7a126d5994ad677868e908997130d8c9bcaab10ec78310b392171ce2056d",
+    "bytes": 2687
+   },
+   "proj": {
+    "sha256": "bcca2d50afecfeaccd04293591144fe2db7f1f6fa69b78722c84ffa8dcfba1f8",
+    "bytes": 379
+   },
+   "participant_info": {
+    "sha256": "825d0871d6a59c210d9c41116455d6892d2e50ad2031c2f42bc1573b75e25d0e",
+    "bytes": 855
+   }
+  },
+  "battery-vw-every-vote-56 update 49": {
+   "vote_stats": {
+    "sha256": "3e2b1136294355040c1beddd527c782c8d08e805a5dc2a63ebeb3e7676d32813",
+    "bytes": 2687
+   },
+   "proj": {
+    "sha256": "417512a2b17186c922f8fd15045c2de4e7e6b1336aee034b19b307639249a2e2",
+    "bytes": 377
+   },
+   "participant_info": {
+    "sha256": "86becbc571f285d4052e9c02789ff426e278585407cac55c45638b00335ffe66",
+    "bytes": 856
+   }
+  },
+  "battery-vw-every-vote-56 update 50": {
+   "vote_stats": {
+    "sha256": "24d18b472ce6941b906d617766e603ecc93e200bef788a7e9dcd809357fecd03",
+    "bytes": 2688
+   },
+   "proj": {
+    "sha256": "6b7b1caba264b92bc693e1782dca5d02aefbd0a1c7a099bc4c0995c74648e1aa",
+    "bytes": 380
+   },
+   "participant_info": {
+    "sha256": "20a63b8e78afa3eca04febae9039e2e481bfcd74326eb8f7610ef479fc15a625",
+    "bytes": 856
+   }
+  },
+  "battery-vw-every-vote-56 update 51": {
+   "vote_stats": {
+    "sha256": "acb98ecbf930ac7fe403862ee91212f1214e8acefcf84ed491ca3bcdd8959172",
+    "bytes": 2688
+   },
+   "proj": {
+    "sha256": "cacdd891cb7f840e47fb4ec39f161575e32a6cda136bf42774ca5945985d58a6",
+    "bytes": 383
+   },
+   "participant_info": {
+    "sha256": "74ea990e9f86e9cc177ff8cf10110368e0e0e48107d32470e319cb43fdcd12ff",
+    "bytes": 856
+   }
+  },
+  "battery-vw-every-vote-56 update 52": {
+   "vote_stats": {
+    "sha256": "754628c0d4ef859bc0620ae4a70792eb3d05ce806447b32a1cda67efdb9a5295",
+    "bytes": 2688
+   },
+   "proj": {
+    "sha256": "cb5dd193acedfae602b2cf7f70e2ec0828b309c294044e6efb0a7656f3418a9e",
+    "bytes": 376
+   },
+   "participant_info": {
+    "sha256": "72fd793a89403fab720f0908eaeba8b3097503f1fb0c5de59827a38ac880fba5",
+    "bytes": 856
+   }
+  },
+  "battery-vw-every-vote-56 update 53": {
+   "vote_stats": {
+    "sha256": "ee219dd9835ca6bcc95e1878054e37d7880469d15f3b064e6e412a2c58dc9060",
+    "bytes": 2718
+   },
+   "proj": {
+    "sha256": "927319c4b1718a9e461a3fa1d36a1c5429da50ea2907a7d45fb55a10bc6616a8",
+    "bytes": 384
+   },
+   "participant_info": {
+    "sha256": "a414845e03cf12a88f418acc12faea898d315a416a5220000e284e4842e6927d",
+    "bytes": 856
+   }
+  },
+  "battery-vw-every-vote-56 update 54": {
+   "vote_stats": {
+    "sha256": "c8612b3c92d263792f81c39f19d0677f229e25469856fcd26104e936a3b54532",
+    "bytes": 2717
+   },
+   "proj": {
+    "sha256": "6b8f2c6745b2d78f805a52510a4785ce4225a6122f4654e385b80fe2d15654ef",
+    "bytes": 382
+   },
+   "participant_info": {
+    "sha256": "bd9c078df299990b7b2965f67915985d211ce481b5f195b66dd035d745ce2ba4",
+    "bytes": 856
+   }
+  },
+  "battery-vw-every-vote-56 update 55": {
+   "vote_stats": {
+    "sha256": "187b5f1e95bc8f01e6ff1a77d1be3cc39edf4c2def0a46871ddb816f1f08039c",
+    "bytes": 2717
+   },
+   "proj": {
+    "sha256": "3d636074b3f10c2516495f5524a64df8be0a4c9386dc45daec7279254441292e",
+    "bytes": 384
+   },
+   "participant_info": {
+    "sha256": "33fbd4782a05bbd75a219e315b4437f1ff085b82084f1a9c413ea6a204cfdf31",
+    "bytes": 978
+   }
+  },
+  "battery-vw-every-vote-56 update 56": {
+   "vote_stats": {
+    "sha256": "cebe1e24af79ebc5dd8e7abf9c43636f4cf88347ff0504b266601152cea89cbe",
+    "bytes": 2717
+   },
+   "proj": {
+    "sha256": "9e3c28d317de901da2bb7454447e8cf91e7353b63a5673adf1a4280fec7c7ee9",
+    "bytes": 383
+   },
+   "participant_info": {
+    "sha256": "39dcc662ef1aa9bb241ef257cfa68dd793821d76db4279dce7bc12f0098d11e4",
+    "bytes": 978
+   }
+  },
+  "battery-vw-single-cut update 1": {
+   "vote_stats": {
+    "sha256": "c14f20370f9a898c00bad3fe3b2983fec7080e713db209c6a1015084e981a6eb",
+    "bytes": 17065
+   },
+   "proj": {
+    "sha256": "aec85f032ccf7aa703b1c2359370130de767065d1c43a5568947e19fb0be9d31",
+    "bytes": 3331
+   },
+   "participant_info": {
+    "sha256": "814b8b61b98c80dfc401f81100742538a9d8c0ee9b063036d65c7caa2386b920",
+    "bytes": 13192
+   }
+  },
+  "biodiversity-6 update 1": {
+   "vote_stats": {
+    "sha256": "3331e9e995189d765335ff2bba92e22ea8ead6cb341c5618041d795c749d436c",
+    "bytes": 19820
+   },
+   "proj": {
+    "sha256": "b81004cf78a67c36539cc3c9420f45b9aa344cd3608f6ab706202df3822cb232",
+    "bytes": 6355
+   },
+   "participant_info": {
+    "sha256": "40f562e9e3cabace26f59fffecb4190255c507308e86ece263ad11ea1430fc54",
+    "bytes": 20079
+   }
+  },
+  "biodiversity-6 update 2": {
+   "vote_stats": {
+    "sha256": "7a317bc9921f5755e24d718a57356d99c5835627f5f264a2892ccdd3564968d8",
+    "bytes": 34255
+   },
+   "proj": {
+    "sha256": "d76839d2cb5c393c78a71d86eb47e607ea44aa1f92b36ab7ea57e73377ec454e",
+    "bytes": 12263
+   },
+   "participant_info": {
+    "sha256": "5700df7c673561ec7fe2dbc9c55b3544b745bbf25e647e4dec33203e918872d6",
+    "bytes": 38620
+   }
+  },
+  "biodiversity-6 update 3": {
+   "vote_stats": {
+    "sha256": "cddd791ce50d2893dd3124c6d809abf3f51a38ab9ab1e142289f0bf537cacf5d",
+    "bytes": 45403
+   },
+   "proj": {
+    "sha256": "544fc460effa3f3757bbbff74f50b764936b79c2781888115f8ffa741f55cffb",
+    "bytes": 16433
+   },
+   "participant_info": {
+    "sha256": "60d8ca67a643329164d187c32c6b4935cb9779498b58933f582fa40c3f17a8ff",
+    "bytes": 52106
+   }
+  },
+  "biodiversity-6 update 4": {
+   "vote_stats": {
+    "sha256": "795fcbd7c9a3590ae51cde49509bd519c26722a8dce3023c8c683824194857ff",
+    "bytes": 58325
+   },
+   "proj": {
+    "sha256": "91fb22d32952ede23df1cf16937c928d4e1acc2e41a1290839af2e098604c8ae",
+    "bytes": 20117
+   },
+   "participant_info": {
+    "sha256": "4a64b10474935f0045610f009bc11955138eee0ac6ef8bdfbb3701dd853dff0b",
+    "bytes": 64024
+   }
+  },
+  "biodiversity-6 update 5": {
+   "vote_stats": {
+    "sha256": "b183ec87a9c1be34ca3c9e1d87d424ac893ae33bd22aa5619ba69e2c54108395",
+    "bytes": 66859
+   },
+   "proj": {
+    "sha256": "0f154214fbbd618a692e5154b44d5f3a665bc3647f98d1a0e45763d41917551d",
+    "bytes": 22874
+   },
+   "participant_info": {
+    "sha256": "b3a1cc2280e39141e0b127f24c18f2d46b4de02f694350c52a2fe32c73a8a17b",
+    "bytes": 73097
+   }
+  },
+  "biodiversity-6 update 6": {
+   "vote_stats": {
+    "sha256": "fd3b828893c1ea8a7213356e96456f742c0becdf202ccb0905b4fad59d83daab",
+    "bytes": 72598
+   },
+   "proj": {
+    "sha256": "88be2e21b358e4dfa39f85a41ca9733bb82e0b5199a211cc38ed8780dfa86b94",
+    "bytes": 26152
+   },
+   "participant_info": {
+    "sha256": "954144b3fe122ef229251e9d333165455b648d147d8ec68414c78384e16df485",
+    "bytes": 83377
+   }
+  },
+  "one-base-cluster update 1": {
+   "vote_stats": {
+    "sha256": "2101a2d377d41afefe418ac6572259612f9845ea40c5afec98cd9fff12be69b5",
+    "bytes": 677
+   },
+   "proj": {
+    "sha256": "11c9a38efb6531b3327a1e3012b8f294c391fb2d094aa8f6b53209667e39f1d3",
+    "bytes": 68
+   },
+   "participant_info": {
+    "sha256": "424132a04da66c849dbd2042eea4de76d576cd508a5874b4dfe8cd05d5104565",
+    "bytes": 444
+   }
+  },
+  "one-base-cluster update 2": {
+   "vote_stats": {
+    "sha256": "e6804249f4574e46c31f8e72673ff74610cbd4ed9755122eb2502610e44441e4",
+    "bytes": 967
+   },
+   "proj": {
+    "sha256": "11c9a38efb6531b3327a1e3012b8f294c391fb2d094aa8f6b53209667e39f1d3",
+    "bytes": 68
+   },
+   "participant_info": {
+    "sha256": "d445d7f6961f6633adc9856c6b8492e5990868e6c5824ba3a20f0b573f402f98",
+    "bytes": 444
+   }
+  },
+  "one-comment update 1": {
+   "vote_stats": {
+    "sha256": "9bf6e073cdca962d9813656983dfd7669970c246fad603aa8ee1d61a66f8c3dd",
+    "bytes": 532
+   },
+   "proj": {
+    "sha256": "86c0e1917e6f403a2a5d41630a31827231c693e6934bc91345444b4c5e591997",
+    "bytes": 85
+   },
+   "participant_info": {
+    "sha256": "d49e3c0bcfc34a450278d6717010c6c3cd4e68c063859d685c13275875767492",
+    "bytes": 444
+   }
+  },
+  "one-comment update 2": {
+   "vote_stats": {
+    "sha256": "6866d065efe36bf747715fc959eecfa6143eac05b1ab93135790cbdbabc9c7c4",
+    "bytes": 894
+   },
+   "proj": {
+    "sha256": "eb7b2e608e29529901c28b855486c711e1239c725ad2d6c86bc8acc5dfb4bc93",
+    "bytes": 170
+   },
+   "participant_info": {
+    "sha256": "c99ae070fb18d6d74147d4dd14af3de2e1e0a9b9b5fa55d269015b14ce89da6b",
+    "bytes": 888
+   }
+  },
+  "one-participant update 1": {
+   "vote_stats": {
+    "sha256": "78c2f28b059bc5ba70d0fdd66ddf63496afe7ba8f76c57ad15cee10d64e6e1e4",
+    "bytes": 460
+   },
+   "proj": {
+    "sha256": "d7ac25ca0dc192501e0306b3a7703490a628765ebd8c7d20849e6715854238d9",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "c6399fccce7d6e1f73815aadcb961153ab8f032c2756c27d00954082cfea2104",
+    "bytes": 111
+   }
+  },
+  "one-participant update 2": {
+   "vote_stats": {
+    "sha256": "122a823b41e6736e341d72a5d42bbadc1c2145a4e61bbdfb81a4762a3f10762b",
+    "bytes": 835
+   },
+   "proj": {
+    "sha256": "d7ac25ca0dc192501e0306b3a7703490a628765ebd8c7d20849e6715854238d9",
+    "bytes": 17
+   },
+   "participant_info": {
+    "sha256": "6b9351e2055dc09e6f3830af3dbc3aa8d0f7c1a95cfbf262670906348edc91df",
+    "bytes": 111
+   }
+  },
+  "two-base-clusters update 1": {
+   "vote_stats": {
+    "sha256": "9201ce4781fdb507dcf89ff4d1beddae201fb3bc0af3ef85536bfea49d599394",
+    "bytes": 824
+   },
+   "proj": {
+    "sha256": "97aedd3b5a221b5341b0f274d6b79762e9d04b41ce5df43e313341b3a1cd4421",
+    "bytes": 288
+   },
+   "participant_info": {
+    "sha256": "dc699da6223474e2c8d9b1432fe627fbe04ed92dab57a7b6cfb0e3c87806111d",
+    "bytes": 732
+   }
+  },
+  "two-base-clusters update 2": {
+   "vote_stats": {
+    "sha256": "c5160577a2247bf12170b29c73488e72d8df78d4f7e3aa31e91fa81ee6547355",
+    "bytes": 1117
+   },
+   "proj": {
+    "sha256": "e5fc4abbbf0588c7054bb0ef88dd81374d37cfe8323e307b8c1eab11d68676a3",
+    "bytes": 288
+   },
+   "participant_info": {
+    "sha256": "0aba51d091f18af7c6775e1437e0b6a99a2ce9cb66585719fe15188d6f38322b",
+    "bytes": 732
+   }
+  },
+  "vw-10 update 1": {
+   "vote_stats": {
+    "sha256": "eccb78d137d90076fd7cd8c5c5d5f76f12d2aedc6090daef484703dec587e047",
+    "bytes": 7680
+   },
+   "proj": {
+    "sha256": "b17dbe2530c2b0d120f2fbd846f79809540ce22d916ad9a18d43b9999a56b503",
+    "bytes": 1416
+   },
+   "participant_info": {
+    "sha256": "9dfec76b35d7dc29a7eb2bf81b7a4caf879f6bdd99beb1d98775afda8c8b46b8",
+    "bytes": 4370
+   }
+  },
+  "vw-10 update 2": {
+   "vote_stats": {
+    "sha256": "96eb7ba14e275ccb16e970201102a1f1b1c990b77186972b34c4b3161e67c6a3",
+    "bytes": 9816
+   },
+   "proj": {
+    "sha256": "9e0a8f12515d5b1915067b6c9fc54c749cc542d84d8ab33504c47b0953a19daa",
+    "bytes": 1550
+   },
+   "participant_info": {
+    "sha256": "c630452ff2a2f230278bd936b3a3797ecda70f8f989a268238d58c8dec34dcbf",
+    "bytes": 4860
+   }
+  },
+  "vw-10 update 3": {
+   "vote_stats": {
+    "sha256": "d66c878b24866a008f87f5427b4426cdbfbe6fece5a664c7f73cee15c0461b96",
+    "bytes": 10910
+   },
+   "proj": {
+    "sha256": "0a0e67af67ea6fc5e4896f3c2eeb72f8dce9d4bca7442f55882716a3bdc17d8e",
+    "bytes": 1593
+   },
+   "participant_info": {
+    "sha256": "d74ee8d6d5348ea5c7754641b4446bad91649d6e5e588a2803bed87db32d05ba",
+    "bytes": 5174
+   }
+  },
+  "vw-10 update 4": {
+   "vote_stats": {
+    "sha256": "b3e5bb4c7dfa33e7dfe488769e6ab72702f4ac4953a9d04112569a23b8cf77f3",
+    "bytes": 11406
+   },
+   "proj": {
+    "sha256": "bb2850a82a8475c95d638a3f77eabcb3f662982566be8e9c1ebbdefc15fff227",
+    "bytes": 1590
+   },
+   "participant_info": {
+    "sha256": "365deb8f837eaf6efda62a888fe11cfa89f3b311ade6e782dc956c4337051c04",
+    "bytes": 5168
+   }
+  },
+  "vw-10 update 5": {
+   "vote_stats": {
+    "sha256": "6fce374a4a08b4dce6ae4428815ef8e7610cd2eb715361ef353dee16b52d32cb",
+    "bytes": 13687
+   },
+   "proj": {
+    "sha256": "f6adfe6383955e8babf3d54aebac56a1a56e846aae00548b6f7ccfe6798f170e",
+    "bytes": 2742
+   },
+   "participant_info": {
+    "sha256": "1a6f392739da5838cac33d2ebb75d204982639bbef2df23c5286409344aa5168",
+    "bytes": 8792
+   }
+  },
+  "vw-10 update 6": {
+   "vote_stats": {
+    "sha256": "c221eecb6bbf20705d4b86ec60d8e011841ed33efd137eb3b1aad728c2a7b81b",
+    "bytes": 14912
+   },
+   "proj": {
+    "sha256": "6ab70a0ea15a7d5b7fba6d015388e732cb4c33f81f6816a492ef9fc9f0ade249",
+    "bytes": 3310
+   },
+   "participant_info": {
+    "sha256": "d44166a9258b172011c1c35ad98b85c03c6eb0122e5b9563288892689ab85412",
+    "bytes": 11191
+   }
+  },
+  "vw-10 update 7": {
+   "vote_stats": {
+    "sha256": "9668f637408457544ad2ef641e6696e3a13b9a50f6af8976edcecd04506d3338",
+    "bytes": 15679
+   },
+   "proj": {
+    "sha256": "2f87423a80a13f1cf53fb095d2a5b9b75be56d3e0e68b3b6e3fc4ae4f3e884ae",
+    "bytes": 3301
+   },
+   "participant_info": {
+    "sha256": "79fc67d599b8f2a0c87b3b7ad38164d3f37ddbe103727e1681f6a76c81bac758",
+    "bytes": 11204
+   }
+  },
+  "vw-10 update 8": {
+   "vote_stats": {
+    "sha256": "6d3c598a5b93a61ddf2d22b90cfa60f84d66234cc8e09a1c41050047f0e97de1",
+    "bytes": 16693
+   },
+   "proj": {
+    "sha256": "704c7e0edf77862b61c8a4de7866e1aced0fd63fb8b4c54ba362e5214fa04179",
+    "bytes": 3305
+   },
+   "participant_info": {
+    "sha256": "beb4b9bf7217d3b0dd98e9113a52ceb53d07242970edd40231a809384bb809bd",
+    "bytes": 11215
+   }
+  },
+  "vw-10 update 9": {
+   "vote_stats": {
+    "sha256": "fb1309e2e9d27216363af4193db0f22a1f926e0dba921a0006bc3da3d76b6ebd",
+    "bytes": 16843
+   },
+   "proj": {
+    "sha256": "136dc823aabda8c2e5354ab47f0a7f4baecfd2c406578a2945f129952ef80509",
+    "bytes": 3301
+   },
+   "participant_info": {
+    "sha256": "70e68a876017392cde8893786b5d847861a7e81660d39da94fe1d6ed5f852c14",
+    "bytes": 12327
+   }
+  },
+  "vw-10 update 10": {
+   "vote_stats": {
+    "sha256": "c14f20370f9a898c00bad3fe3b2983fec7080e713db209c6a1015084e981a6eb",
+    "bytes": 17065
+   },
+   "proj": {
+    "sha256": "52cbe15e1b1a985f7b55abcd30c463f0f3f28206765f65201ebb2235f9f08b78",
+    "bytes": 3352
+   },
+   "participant_info": {
+    "sha256": "4a9300466adafafa35e2a8008dac8d97bcdc0b26715aa826b1898a121b3eacfb",
+    "bytes": 12516
+   }
+  },
+  "vw-moderation-5 update 1": {
+   "vote_stats": {
+    "sha256": "96eb7ba14e275ccb16e970201102a1f1b1c990b77186972b34c4b3161e67c6a3",
+    "bytes": 9816
+   },
+   "proj": {
+    "sha256": "6cdfd546ddf3621a6e418a686f5c8038a95a7b71632c62ed3e4dde800cb3f6a1",
+    "bytes": 1555
+   },
+   "participant_info": {
+    "sha256": "d065d515ea07c81a11aeda2d8e242832082b2c33337539ce20f30e3bbd61e803",
+    "bytes": 4814
+   }
+  },
+  "vw-moderation-5 update 2": {
+   "vote_stats": {
+    "sha256": "b3e5bb4c7dfa33e7dfe488769e6ab72702f4ac4953a9d04112569a23b8cf77f3",
+    "bytes": 11406
+   },
+   "proj": {
+    "sha256": "42182cd93fa583b49bd4f32d8b93b83f1f3b65e4a224b7f06ffdb5750dc8ddd8",
+    "bytes": 1594
+   },
+   "participant_info": {
+    "sha256": "55882950b0dd6d48452972e43c746af7e6641db76091baf382393bb5e6d84aa6",
+    "bytes": 5176
+   }
+  },
+  "vw-moderation-5 update 3": {
+   "vote_stats": {
+    "sha256": "c221eecb6bbf20705d4b86ec60d8e011841ed33efd137eb3b1aad728c2a7b81b",
+    "bytes": 14912
+   },
+   "proj": {
+    "sha256": "04e75b7f8da5896ea02dbbec2ad69aa5cb2ae115afe78bc559f4f8a9a1735788",
+    "bytes": 3313
+   },
+   "participant_info": {
+    "sha256": "27e7ead883e5006c80e26d578523d37f0064a10398de1d5f9bd2f1d62d2b965b",
+    "bytes": 10530
+   }
+  },
+  "vw-moderation-5 update 4": {
+   "vote_stats": {
+    "sha256": "6d3c598a5b93a61ddf2d22b90cfa60f84d66234cc8e09a1c41050047f0e97de1",
+    "bytes": 16693
+   },
+   "proj": {
+    "sha256": "54db95f1632684e3e578d8ae109f1e4b1e4e23fec0c8b793227cfec88841623c",
+    "bytes": 3294
+   },
+   "participant_info": {
+    "sha256": "812480e0ace3422d86b8a53a1361775ee8d3b8f029e806e58181fbbd88bec761",
+    "bytes": 10519
+   }
+  },
+  "vw-moderation-5 update 5": {
+   "vote_stats": {
+    "sha256": "c14f20370f9a898c00bad3fe3b2983fec7080e713db209c6a1015084e981a6eb",
+    "bytes": 17065
+   },
+   "proj": {
+    "sha256": "1a6d7cd4ff09655eb3226bdcb13b6f1af6efad74806b0c73760ccea0bf23bd6f",
+    "bytes": 3341
+   },
+   "participant_info": {
+    "sha256": "edd2204e8882376ef293e1291b0d3891e5fbaf85c6cb54d17ec242ef98205531",
+    "bytes": 10693
+   }
+  },
+  "zero-then-two-base-clusters update 1": {
+   "vote_stats": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "bytes": 2
+   }
+  },
+  "zero-then-two-base-clusters update 2": {
+   "vote_stats": {
+    "sha256": "9201ce4781fdb507dcf89ff4d1beddae201fb3bc0af3ef85536bfea49d599394",
+    "bytes": 824
+   },
+   "proj": {
+    "sha256": "97aedd3b5a221b5341b0f274d6b79762e9d04b41ce5df43e313341b3a1cd4421",
+    "bytes": 288
+   },
+   "participant_info": {
+    "sha256": "dc699da6223474e2c8d9b1432fe627fbe04ed92dab57a7b6cfb0e3c87806111d",
+    "bytes": 732
+   }
+  },
+  "zero-then-two-base-clusters update 3": {
+   "vote_stats": {
+    "sha256": "c5160577a2247bf12170b29c73488e72d8df78d4f7e3aa31e91fa81ee6547355",
+    "bytes": 1117
+   },
+   "proj": {
+    "sha256": "e5fc4abbbf0588c7054bb0ef88dd81374d37cfe8323e307b8c1eab11d68676a3",
+    "bytes": 288
+   },
+   "participant_info": {
+    "sha256": "0aba51d091f18af7c6775e1437e0b6a99a2ce9cb66585719fe15188d6f38322b",
+    "bytes": 732
+   }
+  },
+  "zero-votes-comments-moderated update 1": {
+   "vote_stats": {
+    "sha256": "eec66d85fcf6b33a3d174d40e38639dafe9ca1fc1fefebce9aa145d7a2ffb834",
+    "bytes": 104
+   }
+  },
+  "zero-votes update 1": {
+   "vote_stats": {
+    "sha256": "eec66d85fcf6b33a3d174d40e38639dafe9ca1fc1fefebce9aa145d7a2ffb834",
+    "bytes": 104
+   }
+  }
+ }
+}

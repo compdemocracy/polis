@@ -1,0 +1,172 @@
+A recording of the Python poller's moderation rule, for the tests of
+math-rs/polis-math-outputs/src/moderation.rs (math-rs/polis-math-outputs/src/moderation/tests.rs).
+
+What made it: the Python engine as it is, unchanged (delphi/polismath at
+afce86984, origin/edge; remade on a tree whose engine files are the same),
+pyyaml 6.0.3 beside the packages below.
+Platform (remade 2026-12-23 under Linux with glibc, the C library production
+runs on): the Delphi image (the test stage of delphi/Dockerfile; its packages
+the versions delphi/requirements.lock pins), Linux aarch64, Debian 13,
+glibc 2.41 (the container VM of an Apple M4 Pro build box), Python 3.12.16,
+numpy 1.26.4, pandas 2.3.3, scipy 1.16.3, scikit-learn 1.7.2, sqlalchemy
+2.0.44; BLAS numpy's OpenBLAS 0.3.23.dev, armv8 kernel (scipy's OpenBLAS
+0.3.29.dev, neoversen1, is loaded too), one thread; no network. Each command
+below was run as
+  docker run --rm --network none -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+    -e MKL_NUM_THREADS=1 -v <checkout>:/repo:ro -v <out>:/out -w /repo <image> \
+    python -I <the command, its --out under /out>
+and the output copied here. Compared, before it replaced it, with the
+recording made natively on macOS arm64 (Python 3.12.15, the same packages,
+OpenBLAS 0.3.23.dev armv8): every value equal; only the
+machine and Python version strings differ.
+Nothing was read from or written to a database.
+
+For each update of each scenario, in the service's order
+(poller/service.py, _compute_and_publish): the engine's own
+PostgresClient.poll_moderation(zid, None) (database/postgres.py), called
+unbound on an object whose query() hands it the update's comment rows (and
+no moderated participant), then Conversation.update_moderation(polled,
+recompute=False), then Conversation.recompute(), whose result the next
+update starts from. Recorded per update: the previous state, the rows, what
+the poll returned, the state after update_moderation, the last moderation
+timestamp after the recompute, and which voted columns of the moderated
+matrix were zeroed. A state is mod_out_tids, mod_in_tids, meta_tids,
+moderation_applied and last_mod_timestamp.
+
+Scenarios:
+  vw-export: the public vw comments export,
+    delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-comments.csv
+    (SHA-256 ffaed9db95e7c9c28cb8595cef9845a262b80c0c787f2a2492ba41c28cf683d2), one row per comment: mod = its
+    "moderated" column, is_meta false (the export does not carry it),
+    modified = its timestamp in milliseconds; a new conversation.
+  vw-sequence: those rows, then comments 5 and 19 moderated out and 7 marked
+    meta; 5 moderated back in and 7 unmarked; 19, the last, moderated back in;
+    no change (the moderated-out lists of
+    polis-pca-kmeans/tests/fixtures/recorded/vw-moderation.json, copied into
+    polis-math-outputs/tests/fixtures/recorded/).
+  small, restored, restored-with-votes, restored-empty: generated rows on
+    comments 0 to 5 (no comment; one comment; each mod value with and
+    without meta; every comment back to 0; one moderated out again), from a
+    new conversation, or from Conversation.from_dict of a document holding
+    mod_out [3] or no set at all, restored-with-votes with 24 generated votes
+    (in the engine's own values, in memory only) so that the recompute runs.
+
+Every id and timestamp in the generated rows is made up.
+
+Regenerate (from a checkout, with a venv of those versions or in the image
+as above; the script is below, saved as record_moderation.py):
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I record_moderation.py \
+    delphi delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-comments.csv \
+    poller-moderation.json
+
+record_moderation.py:
+import csv, json, sys
+sys.path.insert(0, sys.argv[1])
+from polismath.database.postgres import PostgresClient
+from polismath.conversation.conversation import Conversation
+from polismath.utils.vote_convention import SEMANTIC_AGREE, SEMANTIC_DISAGREE, SEMANTIC_PASS
+import numpy, pandas, scipy, sklearn, sqlalchemy, platform
+
+class Table:
+    """The comments table as the poll reads it; no participant is moderated."""
+    def __init__(self, rows): self.rows = rows
+    def query(self, sql, params):
+        if "FROM\n            comments" in sql:
+            return [dict(r) for r in self.rows]
+        return []
+
+def state(c):
+    return {"mod_out": sorted(c.mod_out_tids), "mod_in": sorted(c.mod_in_tids),
+            "meta": sorted(c.meta_tids), "applied": bool(c.moderation_applied),
+            "last_mod_timestamp": c.last_mod_timestamp}
+
+def zeroed(c):
+    """Columns of the moderated matrix that _apply_moderation set to 0 though votes are in them.
+    A raw cell holds a vote that is not a pass; the 0 of the moderated matrix is
+    moderation's, not a vote."""
+    if c.raw_rating_mat.size == 0:
+        return []
+    raw, mat = c.raw_rating_mat, c.rating_mat
+    return sorted(int(t) for t in mat.columns
+                  if raw[t].notna().any() and (raw[t].fillna(SEMANTIC_PASS) != SEMANTIC_PASS).any() and (mat[t] == 0).all())
+
+def run(name, conv, updates, note, votes=None):
+    out = {"name": name, "note": note, "previous": state(conv), "updates": []}
+    if votes:
+        conv = conv.update_votes({"votes": votes, "lastVoteTimestamp": max(v["created"] for v in votes)}, recompute=False)
+        out["votes"] = votes
+    for rows in updates:
+        before = state(conv)
+        polled = PostgresClient.poll_moderation(Table(rows), 1, None)
+        conv = conv.update_moderation(polled, recompute=False)
+        # The service's order (_compute_and_publish): the moderation, then the
+        # recompute, whose result is what the next update starts from.
+        after = conv.recompute()
+        out["updates"].append({"previous": before, "rows": rows,
+            "poll": {k: sorted(polled[k]) for k in ("mod_out_tids", "mod_in_tids", "meta_tids")},
+            "state": state(conv),
+            "after_recompute_last_mod_timestamp": after.last_mod_timestamp,
+            "zeroed": zeroed(conv)})
+        conv = after
+    return out
+
+def row(tid, mod, meta, modified):
+    return {"tid": tid, "modified": modified, "mod": mod, "is_meta": meta}
+
+vw = [row(int(r["comment-id"]), int(r["moderated"]), False, int(r["timestamp"]) * 1000)
+      for r in csv.DictReader(open(sys.argv[2]))]
+vw.sort(key=lambda r: r["tid"])
+
+def edit(rows, at, **changes):
+    out = []
+    for r in rows:
+        r = dict(r)
+        if str(r["tid"]) in changes:
+            mod, meta = changes[str(r["tid"])]
+            r.update(mod=mod, is_meta=meta, modified=at)
+        out.append(r)
+    return out
+
+seq = [vw]
+seq.append(edit(seq[-1], 1800000000001, **{"5": (-1, False), "19": (-1, False), "7": (1, True)}))
+seq.append(edit(seq[-1], 1800000000002, **{"5": (1, False), "7": (1, False)}))
+seq.append(edit(seq[-1], 1800000000003, **{"19": (1, False)}))
+seq.append(seq[-1])
+
+small = [[], [row(0, 0, False, 10)],
+         [row(0, 1, False, 20), row(1, -1, False, 20), row(2, 2, False, 20),
+          row(3, 0, True, 20), row(4, -1, True, 20), row(5, 1, True, 20)]]
+small.append([dict(r, mod=0, is_meta=False, modified=30) for r in small[-1]])
+small.append([dict(r, mod=-1, modified=40) if r["tid"] == 1 else r for r in small[-1]])
+
+restored = Conversation.from_dict({"zid": 1, "lastModTimestamp": 1700000000123,
+    "moderation": {"mod_out_tids": [3], "mod_in_tids": [], "meta_tids": [], "mod_out_ptpts": []}})
+emptied = Conversation.from_dict({"zid": 1, "lastModTimestamp": 1700000000456,
+    "moderation": {"mod_out_tids": [], "mod_in_tids": [], "meta_tids": [], "mod_out_ptpts": []}})
+
+# Generated votes, in the engine's own (semantic) values from the vote
+# convention module, in memory only: participant p on comment t, agree when
+# p + t is even, else disagree.
+votes = [{"pid": p, "tid": t, "vote": SEMANTIC_AGREE if (p + t) % 2 == 0 else SEMANTIC_DISAGREE,
+          "created": 1000 + 6 * p + t}
+         for p in range(4) for t in range(6)]
+restored_votes = Conversation.from_dict({"zid": 1, "lastModTimestamp": 1700000000789,
+    "moderation": {"mod_out_tids": [3], "mod_in_tids": [], "meta_tids": [], "mod_out_ptpts": []}})
+
+doc = {"engine": {"python": platform.python_version(), "machine": platform.machine(),
+    "numpy": numpy.__version__, "pandas": pandas.__version__, "scipy": scipy.__version__,
+    "sklearn": sklearn.__version__, "sqlalchemy": sqlalchemy.__version__},
+  "scenarios": [
+    run("vw-export", Conversation(1), [vw], "the public vw comments export, one poll, a new conversation"),
+    run("vw-sequence", Conversation(1), seq, "vw: 5 and 19 out and 7 meta; 5 back in and 7 not meta; 19, the last, back in; no change"),
+    run("small", Conversation(1), small, "no comments; one comment; each mod value and meta; every comment back to 0; one out again"),
+    run("restored", restored, [small[2], small[3]], "previous restored by from_dict from a document holding mod_out [3]"),
+    run("restored-with-votes", restored_votes, [small[2], small[3], small[4]], "previous restored from a document holding mod_out [3], with generated votes on comments 0 to 5", votes),
+    run("restored-empty", emptied, [[], small[1]], "previous restored by from_dict from a document whose sets are all empty"),
+  ]}
+for s in doc["scenarios"]:
+    for u in s["updates"]:
+        for r in u["rows"]: assert set(r) == {"tid", "modified", "mod", "is_meta"}
+with open(sys.argv[3], "w") as f:
+    json.dump(doc, f, sort_keys=True, separators=(",", ":"))
+    f.write("\n")

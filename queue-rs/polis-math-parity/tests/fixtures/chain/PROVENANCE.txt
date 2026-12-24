@@ -1,0 +1,6 @@
+Copies of polis-pca-kmeans' two k-means recordings (its
+tests/fixtures/kmeans/vw.json and biodiversity.json), byte for byte, for
+tests/chain.rs. What made them is said in that crate.
+
+tests/copies.rs checks that each copy equals its original. SHA256SUMS holds
+each file's SHA-256.

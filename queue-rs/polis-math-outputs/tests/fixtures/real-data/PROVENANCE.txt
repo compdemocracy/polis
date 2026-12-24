@@ -1,0 +1,17 @@
+Copies of public exports the Delphi tree keeps, byte for byte, so that this
+crate's tests read them at run time from inside the crate (never by
+include_str! out of math-rs). Each copy's original, from the repository root:
+
+  2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+      delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+  2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-comments.csv
+      delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-comments.csv
+  r6vbnhffkxbd7ifmfbdrd_math_blob.json
+      delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/r6vbnhffkxbd7ifmfbdrd_math_blob.json
+
+The vw votes export is tests/fixtures/vw/votes.csv (a copy of
+polis-pca-kmeans' tests/fixtures/vw/votes.csv, itself equal to
+delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv).
+
+tests/copies.rs checks that each copy equals its original. SHA256SUMS holds
+each file's SHA-256.

@@ -1,0 +1,31 @@
+Inputs for tests/document_witness.rs: generated conversations, made up for
+the tests (no conversation's data is in this folder), in the export
+convention (as ../degenerate). Python's documents for them are in
+../document (same names, .json), recorded as that folder's PROVENANCE.txt
+says.
+
+Six on which the Python engine writes repness_full's group_id as a float
+(0.0, 1.0): a participant with a vote is in no group, and every group has a
+vote on every voted comment, in ascending order (pandas' dtypes in
+delphi/polismath/pca_kmeans_rep/repness.py, _group_comment_vote_counts):
+  float-group-id.csv     16 participants, 4 comments, 17 disagree votes, one
+                         update: the sixteenth participant is in no group
+                         (nobody has reached the vote threshold)
+  alldisagree-1.csv      46 participants, 4 comments, every vote a disagree
+  alldisagree-22.csv     27 participants, 2 comments, every vote a disagree
+  allpass-11.csv         49 participants, 3 comments, every vote a pass
+  zeromod-28.csv         91 participants, 2 comments; an update with no vote,
+                         then 149 votes with comment 1 moderated out (its
+                         column is 0.0 for every participant, so every
+                         participant has a vote) and two groups
+  zerothen-10.csv        53 participants, 3 comments; no vote, then 6, then 48
+Two the Rust reader refuses by name, where the Python engine writes a
+document:
+  refused-vote-not-a-choice.csv  participant 1's vote on comment 0 is 2
+  refused-id-past-i32.csv        participant 2147483648 (past the schema's
+                                 INTEGER, past i32)
+
+Made by a generator of random conversations, by class and seed (the first
+six: alldisagree 1, alldisagree 22, allpass 11, zeromod 28, zerothen 10,
+and the smallest reduction of a generated conversation that keeps the
+float, float-group-id), and by hand (the two refused).

@@ -1,0 +1,9 @@
+Copies of public exports the Delphi tree keeps, byte for byte, so that this
+crate's tests read them at run time from inside the crate (never by
+include_str! out of math-rs). Each copy's original is
+delphi/real_data/<conversation folder>/<the same file name>, the folder
+r6vbnhffkxbd7ifmfbdrd-vw for the vw files and
+r4tykwac8thvzv35jrn53-biodiversity for the biodiversity files.
+
+tests/copies.rs checks that each copy equals its original. SHA256SUMS holds
+each file's SHA-256.

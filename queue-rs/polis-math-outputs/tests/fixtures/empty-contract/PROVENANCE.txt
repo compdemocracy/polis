@@ -1,0 +1,5 @@
+The Python engine's empty-output contract for a conversation with no vote,
+copied byte for byte from delphi/scripts/schedules/pc-zerovote-01-empty.json
+(SHA-256 d723702835e6a8575200e39cba4085fdeff22ac01ce97041bdff88114e5a81ce
+when copied). Read at run time by tests/document_restore_fixtures.rs. When
+the Delphi file changes, copy it again and update SHA256SUMS.

@@ -1,0 +1,17 @@
+Copies, byte for byte, of the three server fixtures that polis-contracts'
+vote module's own tests read (queue-rs/polis-contracts/src/votes.rs), so that
+this crate's tests/votes.rs runs the same assertions over them, read at run
+time from inside this crate: never by include_str! out of math-rs. Each
+read is checked against SHA256SUMS (this folder), and tests/copies.rs checks
+each copy against its original when the repository is there.
+
+Each copy's original, from the repository root:
+
+  import-declared.csv
+      server/__tests__/fixtures/vote-declaration/import-declared.csv
+  import-mismatch-sign.csv
+      server/__tests__/fixtures/vote-declaration/import-mismatch-sign.csv
+  format.json
+      server/__tests__/fixtures/vote-declaration/format.json
+
+When an original changes, copy it again and update SHA256SUMS.

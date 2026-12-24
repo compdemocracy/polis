@@ -1,0 +1,13 @@
+Four of polis-pca-kmeans' recordings, for this crate's tests
+(tests/comment_geometry.rs reads the three restart recordings;
+src/moderation/tests.rs reads vw-moderation.json). What made them is in
+queue-rs/polis-pca-kmeans/tests/fixtures/recorded/PROVENANCE.txt.
+
+vw-moderation.json and vw-restart-production.json are copies, byte for
+byte, of the files of those names there; tests/copies.rs checks that each
+copy equals its original. vw-restart2-production.json and
+vw-restart3-production.json are this crate's own: they were remade under
+Linux with glibc, and polis-pca-kmeans keeps its earlier versions of them,
+so they are not copies and tests/copies.rs does not compare them.
+
+SHA256SUMS holds each file's SHA-256.

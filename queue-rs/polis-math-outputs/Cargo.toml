@@ -1,0 +1,30 @@
+[package]
+name = "polis-math-outputs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "The math outputs beyond the three math steps: the tallies, comment priorities, companions, the stored document, the comment geometry, the moderation reader and the capture from the atoms, over polis-pca-kmeans (a pure library; polis-queue-adapter depends on it and calls nothing of it yet)."
+
+[lib]
+name = "polis_math_outputs"
+path = "src/lib.rs"
+
+# No features: a feature would be a way to switch something on.
+
+[dependencies]
+# The vote matrix, PCA, k-means and representativeness these outputs are
+# computed from.
+polis-pca-kmeans = { path = "../polis-pca-kmeans" }
+# The same two as polis-pca-kmeans, for the same reasons: the stored document
+# is JSON, and serde_json reads every number back exactly (`float_roundtrip`).
+# The test crate_dependencies_are_the_allowed_list holds this list.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"

@@ -1,0 +1,66 @@
+Python's own bytes and bits, for the comparisons in ../../python_bytes.rs and
+the last test of ../../stored_fields_witness.rs: what the Rust document
+writer's float text and participant_info are held to, with no comparison
+writing the Python side with Rust.
+
+Made by make_python_bytes.py (in this folder):
+  float-repr.json             json.dumps(x), which writes repr(x), for 10,925
+                              floats: chosen ones (the bounds of the
+                              positional form, negative zero, the largest and
+                              smallest normals and subnormals, 0.1 + 0.2 and
+                              the like), every power of two from 2^-1074 to
+                              2^1023, the first 200 multiples of the smallest
+                              subnormal, 400 generated ties (a / 2^k, odd a,
+                              whose exact value is halfway between the two
+                              strings of the shortest length; 598 ties in all
+                              among the cases), count ratios a / d for d
+                              2^17 to 2^20 and up to 200,000, uniform values
+                              in [0, 1) and 4,000 finite bit patterns, from
+                              Python's random.Random(20261223).
+  vote-stats-tie.json         the engine's _compute_vote_stats on one comment
+                              with 65,537 agrees and 65,535 disagrees
+                              (agree_ratio 65,537 / 131,072 =
+                              0.50000762939453125 exactly, which repr writes
+                              0.5000076293945312): the SHA-256 and length of
+                              json.dumps of vote_stats, and its comment entry.
+  participant-info-wide.json  the engine's _compute_participant_info_optimized
+                              on generated conversations (the recorder's
+                              docstring has the rule): 6 participants by
+                              8,193 comments (shift 0), 14 by 16,385 and by
+                              24,577 (shift 11: their groups' means tell
+                              NumPy's 8,192-value reduction blocks from one
+                              pairwise sum of the whole run, from blocks of
+                              4,096 and from blocks of 16,384), and 20 by 461
+                              (shift 0), under threadpoolctl's limit of one
+                              BLAS thread, and for the last also of twelve;
+                              each three times, every run equal; every
+                              correlation by its bits.
+  field-bytes.json            for every update of every recording in
+                              ../document, the SHA-256 and length of
+                              json.dumps of its vote_stats, proj and
+                              participant_info (each document first checked
+                              against its recorded SHA-256 and length).
+The engine's matrix has agree 1.0 and disagree -1.0 (its _compute_vote_stats
+counts abs(v - 1) < 0.001 as agree); no vote is read from or written to any
+database.
+
+Engine: delphi/polismath (the engine's files unchanged on this branch).
+Platform: the Delphi image (the test stage of delphi/Dockerfile; its packages
+the versions delphi/requirements.lock pins), Linux aarch64, Python 3.12.16,
+numpy 1.26.4, pandas 2.3.3; BLAS numpy's OpenBLAS 0.3.23.dev, armv8 kernel
+(scipy's OpenBLAS 0.3.29.dev, neoversen1, is loaded too, and threadpoolctl
+limits both); no network. Each command below was run as
+  docker run --rm --network none -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+    -e MKL_NUM_THREADS=1 -v <checkout>:/repo:ro -v <out>:/out -w /repo <image> \
+    python -I <the command, its --out under /out>
+and the output copied here.
+
+Regenerate (from the repository root; the last line checks the bytes):
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  R=math-rs/polis-math-outputs/tests/fixtures/python-bytes/make_python_bytes.py
+  O=math-rs/polis-math-outputs/tests/fixtures/python-bytes
+  python -I $R --float-repr --out $O/float-repr.json
+  python -I $R --delphi delphi --vote-stats-tie --out $O/vote-stats-tie.json
+  python -I $R --delphi delphi --participant-info --out $O/participant-info-wide.json
+  python -I $R --field-bytes math-rs/polis-math-outputs/tests/fixtures/document --out $O/field-bytes.json
+  (cd $O && shasum -a 256 -c SHA256SUMS)

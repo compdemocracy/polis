@@ -1,0 +1,123 @@
+Tallies as the Python engine computes them, run on public fixtures from
+delphi/real_data: the reference the Rust tallies (src/tallies.rs) are
+certified against, in tests/tallies_witness.rs.
+
+Made by make_tallies_witness.py (in this folder): the engine's own
+functions, unchanged, on the default path of ../recorded/make_recorded_witness.py
+(votes in time order, a stable sort; equal cuts at floor(i * n / N), or the
+cumulative counts --cuts gives; each update warm from the one before;
+per update, in the service's order: Conversation.update_votes
+(recompute=False), update_moderation with the moderation poll's list
+(recompute=False), _compute_pca, _compute_user_vote_counts,
+_compute_clusters, _compute_repness), then per update what to_dict()
+writes for group-votes, group-aware-consensus, votes-base and
+user-vote-counts, and the second copy of the group votes the comment
+priorities read (Conversation._compute_group_votes()), each in the
+engine's own key order, with their inputs: the raw matrix's rows, columns
+and an FNV-1a 64 digest of every cell's bits (row-major, little-endian
+u64s, NaN for no vote), rating_mat's rows and columns, the moderated-out
+set the engine held, the base clusters and the chosen group clusters (ids
+and members) and the groups unfolded to participants. Votes are read by
+the replay package's sign-aware reader (export convention: agree = +1); no
+vote is written anywhere. Public fixture data only.
+
+Engine: delphi/polismath at afce86984 (origin/edge when this folder was
+made; the engine's files are unchanged by it).
+Platform (remade 2026-12-23 under Linux with glibc, the C library production
+runs on): the Delphi image (the test stage of delphi/Dockerfile; its packages
+the versions delphi/requirements.lock pins), Linux aarch64, Debian 13,
+glibc 2.41 (the container VM of an Apple M4 Pro build box), Python 3.12.16,
+numpy 1.26.4, pandas 2.3.3, scipy 1.16.3, scikit-learn 1.7.2, sqlalchemy
+2.0.44; BLAS numpy's OpenBLAS 0.3.23.dev, armv8 kernel (scipy's OpenBLAS
+0.3.29.dev, neoversen1, is loaded too), one thread; no network. Each command
+below was run as
+  docker run --rm --network none -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+    -e MKL_NUM_THREADS=1 -v <checkout>:/repo:ro -v <out>:/out -w /repo <image> \
+    python -I <the command, its --out under /out>
+and the output copied here. Compared, before it replaced it, with the
+recording made natively on macOS arm64 (Python 3.12.15, the same packages,
+OpenBLAS 0.3.23.dev armv8): every value equal but nine comment
+priorities, each one unit in the last place (largest difference 1.8e-15):
+Python's square of the same recorded inner, macOS's pow against glibc's
+(below); the machine and Python version strings differ; nothing discrete.
+The tallies are integer counts and one product per comment, so
+the machine does not change them; the groups they are counted over come
+from the engine's PCA and k-means on this machine.
+
+Sources:
+  vw: delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/
+      2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv
+  biodiversity: delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/
+      2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+Each recording names its source's SHA-256 (votes_csv_sha256).
+
+The recordings (the cuts of ../repness's recordings of the same names):
+  vw-10.json                     vw, 10 equal cuts
+  vw-moderation-5.json           vw, 5 equal cuts, moderated-out lists given
+                                 [], [19, 5], [19], [], [] (held: [], [5, 19],
+                                 [19], [19], [19]); the raw matrix keeps the
+                                 votes cast on 5 and 19
+  biodiversity-6.json            biodiversity, 6 equal cuts
+  battery-vw-single-cut.json     the public battery's vw single cut (all 4683)
+  battery-vw-every-vote-56.json  the battery's vw every-vote prefix (56 cuts);
+                                 its first updates have one participant, one
+                                 comment and one group
+
+With --priorities (every recording here, since the comment priorities
+were added; every other field is what the recorder writes without it, and
+the tallies are unchanged), each update also runs the engine's
+Conversation._compute_comment_priorities where recompute runs it, after
+_compute_repness, given the group votes the engine held before the
+update's steps (recompute's prev_group_votes), and records, for
+tests/priorities_witness.rs:
+  meta_given                   the meta comments given to update_moderation
+  meta_tids                    the meta set the engine held
+  priorities_prev_group_votes  the group votes it read as previous, in the
+                               form of group_votes below
+  priorities_extremity         the extremity it computed from the update's
+                               PCA, in rating_mat's column order
+  comment_priorities           what it wrote, [[tid, float], ...] in its order
+  priorities_terms             per comment [tid, S, 2 ** (-S / 5), inner]:
+                               the seen count summed over the previous groups,
+                               Python's power of it, and the value the engine
+                               squares (checked by the recorder to square to
+                               the engine's priority and to equal
+                               priority_metric's)
+and at the top meta_spec and priorities: true. The priorities' last bit
+depends on the C library: Python's inner ** 2 is its pow(inner, 2.0), and
+these recordings are glibc's. On seven recorded inputs (nine recorded
+priorities) macOS's pow gives the other float next to the exact square:
+on six of them macOS is one unit from the correctly rounded square and
+glibc is it, on the seventh the other way round; see
+tests/priorities_witness.rs, C_LIBRARY_SQUARES and
+python_s_square_depends_on_the_c_library.
+  vw-meta-5.json               vw, 5 equal cuts, the moderated-out lists of
+                               vw-moderation-5, meta comments given
+                               [], [3, 7], [], [3], [] (held: [], [3, 7],
+                               [3, 7], [3], [3])
+
+Per update: tick, n_votes_so_far, moderation_given, mod_out_effective,
+raw {rows, cols, cells_fnv}, rating_rows, rating_cols, base_clusters,
+group_clusters, groups_unfolded, and
+  group_votes             to_dict()['group-votes'] as
+                          [[gid, n-members, [[tid, A, D, S], ...]], ...]
+  group_votes_priorities  _compute_group_votes(), the same form
+  group_aware_consensus   to_dict()['group-aware-consensus'] as
+                          [[tid, {"f64": hex bits, "dec": repr}], ...]
+  votes_base              to_dict()['votes-base'] as [[tid, [A..], [D..], [S..]], ...]
+  user_vote_counts        to_dict()['user-vote-counts'] as [[pid, n], ...]
+each list in the engine's dict order.
+
+Regenerate (from the repository root, in a venv of the pinned versions;
+the last line checks the bytes):
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  T=math-rs/polis-math-outputs/tests/fixtures/tallies
+  VW=delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv
+  BIO=delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+  python -I $T/make_tallies_witness.py --delphi delphi --votes-csv $VW --ticks 10 --priorities --out $T/vw-10.json
+  python -I $T/make_tallies_witness.py --delphi delphi --votes-csv $VW --ticks 5 --moderation '2:19,5;3:19;4:' --priorities --out $T/vw-moderation-5.json
+  python -I $T/make_tallies_witness.py --delphi delphi --votes-csv $VW --ticks 5 --moderation '2:19,5;3:19;4:' --meta '2:3,7;4:3' --priorities --out $T/vw-meta-5.json
+  python -I $T/make_tallies_witness.py --delphi delphi --votes-csv $BIO --ticks 6 --priorities --out $T/biodiversity-6.json
+  python -I $T/make_tallies_witness.py --delphi delphi --votes-csv $VW --cuts 4683 --priorities --out $T/battery-vw-single-cut.json
+  python -I $T/make_tallies_witness.py --delphi delphi --votes-csv $VW --cuts 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56 --priorities --out $T/battery-vw-every-vote-56.json
+  (cd $T && shasum -a 256 -c SHA256SUMS)
