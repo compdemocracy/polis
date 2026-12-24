@@ -285,11 +285,12 @@ reason the caller has: the inputs, the moderation, the size), and returns a
   representative comments with direction and best-agree marker;
   `consensus.agree` and `consensus.disagree` in order; the base clusters'
   id order, member sets and counts, the groups' references to them and the
-  vote columns;
-- `maxima`: the largest absolute difference of each numeric family, a
-  coordinate written as an integer included, null where the ids do not align
-  completely (ids and counts are exact and never bounded; only the families
-  the design names carry a bound);
+  vote columns. Each fact is read from the failures found: false exactly
+  when a failure of its rule is listed, whichever comparison found it;
+- `maxima`: the largest absolute difference of each numeric family over
+  every number compared, integers and floats alike, null where the ids do
+  not align completely or an integer meets a float outside a bounded family
+  (only the families the design names carry a bound);
 - outside the bounded families every value is compared in its exact JSON
   type and value: an integer equals only an integer, a float only a float,
   an id or a count is an integer and a set of ids a list of integers; the

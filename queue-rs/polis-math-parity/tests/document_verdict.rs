@@ -516,7 +516,10 @@ fn base_rules_one_at_a_time() {
     let (p, mut r) = (doc(), doc());
     *at(&mut r, "/votes-base/11/S/2") = json!(2);
     let j = formed(&p, &r);
-    assert_eq!(differs(&j), (Rule::VoteColumns, "votes-base".to_owned()));
+    assert_eq!(
+        differs(&j),
+        (Rule::VoteColumns, "votes-base.*.S.*".to_owned())
+    );
     assert_eq!(j.facts.vote_columns, Some(false));
     assert_eq!(j.facts.base_members, Some(true));
 }
@@ -1771,4 +1774,132 @@ fn outside_the_bounded_families_a_value_equals_only_its_own_type() {
     *at(&mut p, "/repness_full/group_repness/0/0/group_id") = json!(0.0);
     *at(&mut r, "/repness_full/group_repness/0/0/group_id") = json!(0.0);
     assert_eq!(formed(&p, &r).verdict, Verdict::Identical);
+}
+
+/// Every fact is the record of its own comparisons: a comparison that fails
+/// under a fact's rule makes the fact false, whichever part of the judge
+/// makes it, and a fact is false only with a failure of its rule. The
+/// re-read's case: a vote column of 1 against 1.0 failed `vote_columns` and
+/// the fact said true.
+#[test]
+fn every_fact_is_false_exactly_when_a_comparison_of_its_rule_fails() {
+    type Change<'a> = &'a dyn Fn(&mut Value);
+    let cases: [(&str, Change); 14] = [
+        ("vote_columns", &|r: &mut Value| {
+            *at(r, "/votes-base/10/A/0") = json!(1.0)
+        }),
+        ("vote_columns", &|r: &mut Value| {
+            *at(r, "/votes-base/11/S/2") = json!(2)
+        }),
+        ("vote_columns", &|r: &mut Value| {
+            r.as_object_mut().unwrap().remove("votes-base");
+        }),
+        ("groups", &|r: &mut Value| {
+            *at(r, "/participant_info/1/group") = json!(1)
+        }),
+        ("groups", &|r: &mut Value| {
+            *at(r, "/group_clusters/0/members") = json!([0]);
+            *at(r, "/group_clusters/1/members") = json!([1, 2, 3, 4, 5]);
+        }),
+        ("repness", &|r: &mut Value| {
+            *at(r, "/repness/0/1/tid") = json!(12)
+        }),
+        ("repness", &|r: &mut Value| {
+            *at(r, "/repness/1/0/repful-for") = json!("agree")
+        }),
+        ("consensus_agree", &|r: &mut Value| {
+            *at(r, "/consensus/agree/1/tid") = json!(11)
+        }),
+        ("consensus_disagree", &|r: &mut Value| {
+            *at(r, "/consensus/disagree/0/tid") = json!(12);
+        }),
+        ("base_ids", &|r: &mut Value| {
+            *at(r, "/base-clusters/id") = json!([0, 2, 1]);
+            *at(r, "/base-clusters/members") = json!([[0, 1], [4, 5], [2, 3]]);
+            *at(r, "/base-clusters/x") = json!([-1.0, 1.5, 0.5]);
+            *at(r, "/base-clusters/y") = json!([0.25, 0.75, -0.5]);
+        }),
+        ("base_members", &|r: &mut Value| {
+            *at(r, "/base-clusters/members") = json!([[0, 2], [1, 3], [4, 5]]);
+        }),
+        ("base_counts", &|r: &mut Value| {
+            *at(r, "/base-clusters/count/0") = json!(3)
+        }),
+        ("base_references", &|r: &mut Value| {
+            *at(r, "/group-clusters/0/members") = json!([0, 1]);
+            *at(r, "/group-clusters/1/members") = json!([2]);
+        }),
+        ("base_references", &|r: &mut Value| {
+            *at(r, "/group-clusters/1/members") = json!([1.0, 2]);
+        }),
+    ];
+    let mut seen = BTreeSet::new();
+    for (fact, change) in cases {
+        let (p, mut r) = (doc(), doc());
+        change(&mut r);
+        let j = formed(&p, &r);
+        let named = j.facts.named();
+        let (_, holds, rule) = named.iter().find(|(n, _, _)| *n == fact).unwrap();
+        assert_eq!(*holds, Some(false), "{fact}: {:?}", j.failures);
+        assert!(
+            j.failures.iter().any(|f| f.rule == *rule),
+            "{fact}: {:?}",
+            j.failures
+        );
+        // Every fact, in every case: false exactly when a failure of its
+        // rule is listed.
+        for (name, holds, rule) in named {
+            assert_eq!(
+                holds,
+                Some(!j.failures.iter().any(|f| f.rule == rule)),
+                "{fact}: {name} {:?}",
+                j.failures
+            );
+        }
+        seen.insert(fact);
+    }
+    // Every fact has a case.
+    let all: BTreeSet<&str> = doc_facts().into_iter().collect();
+    assert_eq!(seen, all);
+}
+
+fn doc_facts() -> Vec<&'static str> {
+    let d = doc();
+    formed(&d, &d)
+        .facts
+        .named()
+        .iter()
+        .map(|(n, _, _)| *n)
+        .collect()
+}
+
+/// The largest differences are of every number compared, integers too. The
+/// re-read's case: group-informed consensus scores of 0 against 1, both
+/// integers, gave a largest difference of 0.
+#[test]
+fn the_largest_differences_count_integers() {
+    let j = formed(
+        &json!({"group-aware-consensus": {"10": 0}}),
+        &json!({"group-aware-consensus": {"10": 1}}),
+    );
+    assert_eq!(
+        differs(&j),
+        (Rule::Exact, "group-aware-consensus.*".to_owned())
+    );
+    assert_eq!(j.maxima.get(Family::GroupAwareConsensus), Some(1.0));
+    let (mut p, mut r) = (doc(), doc());
+    *at(&mut p, "/group-aware-consensus/11") = json!(3);
+    *at(&mut r, "/group-aware-consensus/11") = json!(5);
+    assert_eq!(
+        formed(&p, &r).maxima.get(Family::GroupAwareConsensus),
+        Some(2.0)
+    );
+    // An integer against a float of a family with no bound is a difference
+    // of type: no largest difference can be given for the family.
+    let (mut p, mut r) = (doc(), doc());
+    *at(&mut p, "/group-aware-consensus/11") = json!(1);
+    *at(&mut r, "/group-aware-consensus/11") = json!(1.0);
+    let j = formed(&p, &r);
+    assert_eq!(differs(&j).0, Rule::Exact);
+    assert_eq!(j.maxima.get(Family::GroupAwareConsensus), None);
 }

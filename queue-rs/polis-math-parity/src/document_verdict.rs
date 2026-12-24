@@ -245,7 +245,10 @@ impl Verdict {
 }
 
 /// The fixed facts: true or false, all null when the pair is not compared.
-/// A failed fact is a failure whose field is the fact's own, and for
+/// Each is read from the failures found (`Facts::held`): false exactly when
+/// a failure of its rule is listed, so no fact can say a comparison held
+/// that failed. A failed fact's own comparison is a failure whose field is
+/// the fact's own, and for
 /// `groups` the field of the copy that failed first (`user-vote-counts`,
 /// `group-clusters.members`, `group_clusters.members` or
 /// `participant_info.*.group`).
@@ -273,6 +276,24 @@ pub struct Facts {
 }
 
 impl Facts {
+    /// The facts the failures found say: each true exactly when no failure
+    /// of its rule is listed, whether the facts' own comparisons or the walk
+    /// of the fields found it.
+    fn held(failures: &[Failure]) -> Self {
+        let holds = |rule: Rule| Some(!failures.iter().any(|f| f.rule == rule));
+        Self {
+            groups: holds(Rule::Groups),
+            repness: holds(Rule::Repness),
+            consensus_agree: holds(Rule::ConsensusAgree),
+            consensus_disagree: holds(Rule::ConsensusDisagree),
+            base_ids: holds(Rule::BaseIds),
+            base_members: holds(Rule::BaseMembers),
+            base_counts: holds(Rule::BaseCounts),
+            base_references: holds(Rule::BaseReferences),
+            vote_columns: holds(Rule::VoteColumns),
+        }
+    }
+
     /// Each fact with its name, in the order the rules check them.
     pub fn named(&self) -> [(&'static str, Option<bool>, Rule); 9] {
         [
@@ -347,10 +368,10 @@ impl Family {
 }
 
 /// The largest absolute difference of each family over the numbers the two
-/// documents' ids align, of which one at least is a float: none where the
+/// documents' ids align, integers and floats alike: none where the
 /// alignment is not complete (another set of ids, another length, another
-/// type, a key on one side only), zero where it is complete and holds no
-/// number.
+/// type, a key on one side only, an integer against a float outside a
+/// bounded family), zero where it is complete and holds no number.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Maxima(pub BTreeMap<Family, Option<f64>>);
 
@@ -534,7 +555,7 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
         return unread(NotCompared::ModerationApplied, Some("mod-out"));
     }
     let rr = Parts::read(r);
-    let (facts, groups_field) = facts(p, r, &pr, &rr);
+    let (checks, groups_field) = facts(p, r, &pr, &rr);
     let mut walk = Walk {
         failures: Vec::new(),
         maxima: Maxima::complete(),
@@ -550,7 +571,7 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
             field: field.to_owned(),
         });
     }
-    for (name, holds, rule) in facts.named() {
+    for (name, holds, rule) in checks.named() {
         if holds == Some(false) {
             // A failed groups fact names the copy that failed.
             let field = if rule == Rule::Groups {
@@ -565,6 +586,9 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
         }
     }
     failures.splice(keys..keys, found);
+    // Each fact is read from the failures found, whichever comparison found
+    // them: false exactly when a failure of its rule is listed.
+    let facts = Facts::held(&failures);
     let verdict = match failures.first() {
         Some(first) => Verdict::Differs {
             first: first.clone(),
@@ -1022,10 +1046,10 @@ fn facts(
         // Python's copies are read before this (`Parts::inconsistent`).
         (None, Ok(_)) => (Some(false), "user-vote-counts"),
     };
-    let columns = match (pd.get("votes-base"), rd.get("votes-base")) {
-        (Some(p), Some(r)) => exactly(p, r),
-        (p, r) => p.is_none() && r.is_none(),
-    };
+    // The columns' presence; their values are compared once, by the walk of
+    // the fields (`votes-base`, every number an integer, rule
+    // `vote_columns`), and the fact is read from what it found.
+    let columns = pd.contains_key("votes-base") == rd.contains_key("votes-base");
     let facts = Facts {
         groups,
         repness: by(&p.repness, &r.repness, Clone::clone),
@@ -1503,25 +1527,21 @@ impl Walk {
                 }
             }
             Kind::Exact => {
-                // An integer against a float is a difference of type, and the
+                // The difference is recorded for integers as for floats; an
+                // integer against a float is a difference of type, and the
                 // family's largest difference is then unknown.
-                let holds = match (integer(r), integer(p)) {
-                    (Some(a), Some(b)) => a == b,
+                let (error, holds) = match (integer(r), integer(p)) {
+                    (Some(a), Some(b)) => (Some((a - b).unsigned_abs() as f64), a == b),
                     (None, None) => match (r.as_f64(), p.as_f64()) {
-                        (Some(a), Some(b)) => {
-                            self.maxima.record(class.family, (a - b).abs());
-                            a == b
-                        }
-                        _ => {
-                            self.maxima.lose(class.family);
-                            false
-                        }
+                        (Some(a), Some(b)) => (Some((a - b).abs()), a == b),
+                        _ => (None, false),
                     },
-                    _ => {
-                        self.maxima.lose(class.family);
-                        false
-                    }
+                    _ => (None, false),
                 };
+                match error {
+                    Some(error) => self.maxima.record(class.family, error),
+                    None => self.maxima.lose(class.family),
+                }
                 if !holds {
                     self.fail(class.rule, path);
                 }

@@ -1209,15 +1209,32 @@ fn with_float_at(r: &mut Replay, pointer: &str) -> Value {
     line
 }
 
-/// The independent re-read's case through the observer: in Python's stored
-/// document, an integer of a moderation set stored as a float was accepted.
-/// It differs.
+/// The independent re-read's cases through the observer: in Python's stored
+/// document, an integer of a moderation set stored as a float was accepted,
+/// and a vote column stored as a float failed `vote_columns` while its fact
+/// said true. Each differs, and the fact is false.
 #[test]
-fn a_float_for_an_integer_in_the_stored_document_differs() {
+fn a_float_for_an_integer_in_the_stored_document_differs_and_its_fact_says_so() {
     let recording = Recording::read("vw-straight", &VW);
     let mut r = three_updates(&recording);
     let line = with_float_at(&mut r, "/moderation/mod_in_tids/0");
     assert_eq!(line["verdict"], "differs", "{line}");
     assert_eq!(line["rule"], "sets", "{line}");
     assert_eq!(line["field"], "moderation.mod_in_tids", "{line}");
+    let saved: Value =
+        r.db.su
+            .query_one("SELECT data FROM math_main", &[])
+            .unwrap()
+            .get(0);
+    let tid = saved["votes-base"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let line = with_float_at(&mut r, &format!("/votes-base/{tid}/A/0"));
+    assert_eq!(line["verdict"], "differs", "{line}");
+    assert_eq!(line["rule"], "vote_columns", "{line}");
+    assert_eq!(line["facts"]["vote_columns"], false, "{line}");
 }
