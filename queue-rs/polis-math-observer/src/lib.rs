@@ -86,7 +86,8 @@ pub struct Bounds {
     /// Participants times comments of the PCA's order, checked before any
     /// vote is read.
     pub cells: usize,
-    /// Vote rows read up to T, checked before each page is kept.
+    /// Vote rows read up to T: a fetch asks for at most one row past it,
+    /// and a page that passes it is refused before it is kept.
     pub votes: usize,
 }
 

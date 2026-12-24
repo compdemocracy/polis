@@ -1238,3 +1238,65 @@ fn a_float_for_an_integer_in_the_stored_document_differs_and_its_fact_says_so() 
     assert_eq!(line["rule"], "vote_columns", "{line}");
     assert_eq!(line["facts"]["vote_columns"], false, "{line}");
 }
+
+/// The independent re-read's case: with the read's limit passed after a
+/// full page of votes was fetched and before the next fetch, the read
+/// fetched one row more and then refused the sample. The limit is asked
+/// before every fetch, so nothing is fetched past it; and past the bound on
+/// rows at most one row more is fetched, the one that shows it is past.
+#[test]
+fn no_vote_is_fetched_past_the_reads_limit() {
+    use polis_queue_adapter::math::votes::PAGE_ROWS;
+    let page = u64::from(PAGE_ROWS.unsigned_abs());
+    let mut db = Db::new();
+    db.store_comments(&[(0, 0)]);
+    let rows: Vec<Vote> = (0..i32::try_from(page).unwrap() + 1)
+        .map(|i| Vote {
+            pid: Pid(i),
+            tid: Tid(0),
+            choice: VoteChoice::Agree,
+            created: 10,
+        })
+        .collect();
+    db.store_votes(&rows);
+    let mut client = Client::connect(&url_for(&db.name, LOGIN), NoTls).unwrap();
+    // The limit passes once the first full page has been asked about.
+    let mut tx = client.build_transaction().read_only(true).start().unwrap();
+    let (mut asked, mut most) = (0, 0);
+    let got = votes::read_in_until(&mut tx, ZID, 12, 1_000_000, |fetched| {
+        most = most.max(fetched);
+        if fetched == page {
+            asked += 1;
+        }
+        asked > 1
+    });
+    assert!(
+        matches!(got, Err(votes::VotesFailure::Deadline)),
+        "{:?}",
+        got.map(|v| v.identity.rows)
+    );
+    assert_eq!(most, page, "a row was fetched past the read's limit");
+    drop(tx);
+    // The bound on rows.
+    for max in [0, 3, page - 1, page] {
+        let mut tx = client.build_transaction().read_only(true).start().unwrap();
+        let mut most = 0;
+        let got = votes::read_in_until(&mut tx, ZID, 12, usize::try_from(max).unwrap(), |f| {
+            most = most.max(f);
+            false
+        });
+        assert!(
+            matches!(got, Err(votes::VotesFailure::TooMany)),
+            "{max}: {:?}",
+            got.map(|v| v.identity.rows)
+        );
+        assert!(most <= max + 1, "{max}: {most} rows fetched");
+    }
+    // Inside both, every row is read.
+    let mut tx = client.build_transaction().read_only(true).start().unwrap();
+    let got = votes::read_in_until(&mut tx, ZID, 12, usize::try_from(page + 1).unwrap(), |_| {
+        false
+    })
+    .unwrap();
+    assert_eq!(got.identity.rows, page + 1);
+}

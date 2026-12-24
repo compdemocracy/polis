@@ -48,14 +48,28 @@ struct Stored {
 }
 
 /// Every vote of `zid` created at or before `t`, on `tx`, refused past
-/// `max` rows or once `deadline` has passed when any of its operations
-/// ends (the prepare, the bind, each page, the last one included).
+/// `max` rows or once `deadline` has passed: the deadline is asked before
+/// every fetch and when each operation ends (the prepare, the bind, each
+/// page, the last one included), so no row is fetched once it has passed;
+/// a fetch asks for at most one row past `max`.
 pub fn read_in(
     tx: &mut Transaction<'_>,
     zid: i32,
     t: i64,
     max: usize,
     deadline: Instant,
+) -> Result<VotesRead, VotesFailure> {
+    read_in_until(tx, zid, t, max, |_| Instant::now() > deadline)
+}
+
+/// [`read_in`] with the read's limit given as `past`: asked, with the
+/// number of rows fetched so far, whether the limit has passed.
+pub fn read_in_until(
+    tx: &mut Transaction<'_>,
+    zid: i32,
+    t: i64,
+    max: usize,
+    mut past: impl FnMut(u64) -> bool,
 ) -> Result<VotesRead, VotesFailure> {
     let convention = StorageConvention::CURRENT;
     let mut hash = Sha256::new();
@@ -64,25 +78,34 @@ pub fn read_in(
     hash.update(format!("storage-agree={}\n", convention.agree).as_bytes());
     // Every operation is held to the deadline when it ends: the prepare,
     // the bind and each page, the last short one among them.
-    let past = || Instant::now() > deadline;
     let statement = tx.prepare(VOTES_SQL)?;
-    if past() {
+    if past(0) {
         return Err(VotesFailure::Deadline);
     }
     let portal = tx.bind(&statement, &[&zid, &t])?;
-    if past() {
+    if past(0) {
         return Err(VotesFailure::Deadline);
     }
     let (mut rows, mut exact_duplicates, mut undecodable) = (0u64, 0u64, 0u64);
     let mut last: Option<Stored> = None;
     let mut votes = Vec::new();
     loop {
-        let page = tx.query_portal(&portal, PAGE_ROWS)?;
-        if past() {
+        // The limit is asked before each fetch, so nothing is fetched past
+        // it; and a fetch asks for at most one row past the bound, the one
+        // that shows the bound is passed.
+        if past(rows) {
             return Err(VotesFailure::Deadline);
         }
+        let room = max.saturating_sub(usize::try_from(rows).unwrap_or(usize::MAX));
+        let ask = i32::try_from(room.saturating_add(1))
+            .unwrap_or(PAGE_ROWS)
+            .min(PAGE_ROWS);
+        let page = tx.query_portal(&portal, ask)?;
         let n = page.len();
-        if n > max.saturating_sub(usize::try_from(rows).unwrap_or(usize::MAX)) {
+        if past(rows + n as u64) {
+            return Err(VotesFailure::Deadline);
+        }
+        if n > room {
             return Err(VotesFailure::TooMany);
         }
         for row in page {
@@ -117,7 +140,7 @@ pub fn read_in(
                 None => undecodable += 1,
             }
         }
-        if n < PAGE_ROWS as usize {
+        if n < usize::try_from(ask).unwrap_or(0) {
             break;
         }
     }
