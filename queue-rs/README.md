@@ -275,7 +275,14 @@ of:
   where nothing differs it says `agrees_in_part` (judged: the fields no reason
   in `window_reasons` covers were compared and equal, the others were not
   judged), or `equal_unjudged` (not judged) when a reason covers every field
-  compared;
+  compared. Two more reasons are read exactly so, and only for k, the groups
+  and their centres, when the chain cannot prove it has no gap behind it:
+  `gap_not_found` (a k-means chain started after its PCA chain's first update,
+  whose PCA root's admission was not found within the bounded read of it, never
+  read as no gap) and `other_code` (a result compared, or one the chain
+  descends from since this build last seeded it, was stored by other code, or a
+  k-means chain's first job was admitted otherwise than this build admits it,
+  until this build seeds the chain again);
 - `differs_in_window`: something differs and `window_reasons` explains each
   difference: the chain was seeded, or seeded again, at most four updates ago;
   its row order was not Python's; it passed over Python updates; and so on. A
