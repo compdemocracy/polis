@@ -76,6 +76,20 @@ fn replay(name: &'static str, export: &Export) {
             },
             "update {n}"
         );
+        if verdict == "not_compared" {
+            // A refused pair carries its reason and nothing else.
+            for key in ["facts", "max_abs_error"] {
+                assert!(
+                    line[key]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .all(serde_json::Value::is_null),
+                    "update {n}: {line}"
+                );
+            }
+            assert!(line["failures"].is_null(), "update {n}: {line}");
+        }
         if verdict == "differs" && !said.is_empty() && said[&says(&line)] == 1 {
             println!("{name} update {n}: {line}");
         }

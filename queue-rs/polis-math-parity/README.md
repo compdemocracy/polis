@@ -275,16 +275,21 @@ reason the caller has: the inputs, the moderation, the size), and returns a
 - `verdict`: `identical` (same keys, types, array order and values, a float
   by its binary64 bits, signed zero included; object key order not read),
   `within_bounds` (not identical, every rule holds), `differs` (the first
-  failing rule and its field) or `not_compared` (no valid pair, with the
-  reason);
-- `facts`: each true, false or null: every participant's group or
+  failing rule and its field, written only in the fixed list of the
+  document's own names, `FIELD_NAMES`, and `*` for every id, position or
+  other key) or `not_compared` (no valid pair, with the reason, and null for
+  every fact, every maximum and the count of failures; a `Refused` pair is
+  not read at all);
+- `facts`: each true or false on a compared pair: every participant's group or
   unassigned status in each copy of the groups; each group's ordered
   representative comments with direction and best-agree marker;
   `consensus.agree` and `consensus.disagree` in order; the base clusters'
   id order, member sets and counts, the groups' references to them and the
   vote columns;
-- `maxima`: the largest absolute difference of each numeric family, null
-  where the ids do not align completely;
+- `maxima`: the largest absolute difference of each numeric family, a
+  coordinate written as an integer included, null where the ids do not align
+  completely (ids and counts are exact and never bounded; only the families
+  the design names carry a bound);
 - `priorities`: `not_compared`, its own result;
 - `to_value()`: all of it as JSON with fixed names and no data.
 

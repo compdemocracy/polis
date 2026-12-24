@@ -103,7 +103,10 @@ pub fn line(
         Outcome::Judged(j, _) => Some(j.as_ref()),
         Outcome::Refused(_) => None,
     };
-    let facts = judged.map_or(Facts::default(), |j| j.facts);
+    // A line that compared nothing carries its reason and nothing else:
+    // every fact, every largest difference and the failures are null.
+    let shown = judged.filter(|_| outcome.compared());
+    let facts = shown.map_or(Facts::default(), |j| j.facts);
     let facts: Map<String, Value> = facts
         .named()
         .iter()
@@ -114,7 +117,7 @@ pub fn line(
         .map(|f| {
             (
                 f.name().to_owned(),
-                number(judged.and_then(|j| j.maxima.get(*f))),
+                number(shown.and_then(|j| j.maxima.get(*f))),
             )
         })
         .collect();
@@ -153,7 +156,7 @@ pub fn line(
         "facts": facts,
         "max_abs_error": maxima,
         "priorities": priorities,
-        "failures": judged.map_or(Value::Null, |j| Value::from(j.failures.len())),
+        "failures": shown.map_or(Value::Null, |j| Value::from(j.failures.len())),
         "read_ms": read_ms,
         "compute_ms": compute_ms,
     });

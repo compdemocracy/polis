@@ -645,28 +645,6 @@ fn what_is_given_is_not_compared() {
 }
 
 #[test]
-fn a_pair_the_caller_refuses_is_not_compared_with_its_facts() {
-    for reason in [
-        NotCompared::Moderation,
-        NotCompared::Inputs,
-        NotCompared::Size,
-    ] {
-        let (p, mut r) = (doc(), doc());
-        *at(&mut r, "/participant_info/1/group") = json!(1);
-        let j = judge(&p, &r, Pairing::Refused(reason));
-        assert_eq!(
-            j.verdict,
-            Verdict::NotCompared {
-                reason,
-                field: None
-            }
-        );
-        assert_eq!(j.facts.groups, Some(false), "the facts are still given");
-        assert!(!j.failures.is_empty());
-    }
-}
-
-#[test]
 fn documents_that_cannot_be_read_are_not_compared() {
     let d = doc();
     let j = formed(&json!([1]), &d);
@@ -1630,4 +1608,69 @@ fn the_field_names_are_the_fixed_list_and_cover_the_replay_documents() {
         .filter(|k| !names.contains(k.as_str()))
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// A pair that is not compared carries its reason and nothing else: every
+/// fact, every largest difference and the count of failures are null.
+#[test]
+fn a_pair_not_compared_carries_its_reason_and_nothing_else() {
+    let nothing = |j: &Judged| {
+        assert_eq!(j.verdict.name(), "not_compared", "{:?}", j.verdict);
+        assert!(
+            j.facts.named().iter().all(|(_, v, _)| v.is_none()),
+            "{:?}",
+            j.facts
+        );
+        assert!(
+            Family::ALL.iter().all(|f| j.maxima.0[f].is_none()),
+            "{:?}",
+            j.maxima
+        );
+        assert!(j.failures.is_empty(), "{:?}", j.failures);
+        let line = j.to_value();
+        assert!(line["failures"].is_null(), "{line}");
+        assert!(
+            line["facts"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(Value::is_null),
+            "{line}"
+        );
+        assert!(
+            line["max_abs_error"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(Value::is_null),
+            "{line}"
+        );
+        assert!(line["reason"].is_string(), "{line}");
+    };
+    for reason in [
+        NotCompared::Moderation,
+        NotCompared::Inputs,
+        NotCompared::Size,
+    ] {
+        // Two equal documents, and two that differ.
+        let (p, mut r) = (doc(), doc());
+        nothing(&judge(&p, &r, Pairing::Refused(reason)));
+        *at(&mut r, "/participant_info/1/group") = json!(1);
+        let j = judge(&p, &r, Pairing::Refused(reason));
+        assert_eq!(
+            j.verdict,
+            Verdict::NotCompared {
+                reason,
+                field: None
+            }
+        );
+        nothing(&j);
+    }
+    // The verdict's own reasons.
+    let (mut p, r) = (doc(), doc());
+    *at(&mut p, "/mod-out") = Value::Null;
+    *at(&mut p, "/mod-in") = Value::Null;
+    nothing(&formed(&p, &r));
+    nothing(&formed(&json!([1]), &doc()));
+    nothing(&formed(&doc(), &Value::Null));
 }

@@ -98,9 +98,10 @@ a manifest, a result, or `capture`: Python's row at the same tick changed),
 `python_absent`, `over_bound` (`document`, `cells`, `votes`), `votes_moved`,
 `votes_unreadable`, `read_timeout`, `read_failed`, `result_unreadable`,
 `python_unreadable`, `rust_document_refused`, `panicked`. Two more,
-`moderation_changed` and `inputs`, are found after the documents are built:
-the pair is given to the verdict as refused, so the line keeps the facts it
-found, and is `not_compared`.
+`moderation_changed` and `inputs`, are found from the inputs before the
+Rust's document is built: nothing is built or judged. Every `not_compared`
+line carries its `reason` (and `reason_field`), and null for every fact,
+every maximum and `failures`.
 
 ## Checks
 

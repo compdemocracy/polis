@@ -59,8 +59,9 @@
 //! result ([`Priorities`]), `not_compared` until the inputs of its formula
 //! are proven to both engines.
 //!
-//! **The facts** ([`Facts`]) are given with every answer, each true, false or
-//! null (null: a document could not be read). **The largest absolute
+//! **The facts** ([`Facts`]) are given with every compared answer, each true
+//! or false. A `not_compared` carries its reason and nothing else: every
+//! fact, every largest difference and the count of failures is null. **The largest absolute
 //! difference** of each numeric family ([`Maxima`]) is given at round-trip
 //! precision, and is null where the two documents' ids do not align
 //! completely in that family. A largest difference of zero does not say the
@@ -158,8 +159,8 @@ impl NotCompared {
 pub enum Pairing {
     /// The two documents are of the same update, from proven inputs.
     Formed,
-    /// There is no valid pair, for this reason. The facts and the largest
-    /// differences are still given when both documents can be read.
+    /// There is no valid pair, for this reason: nothing is read or judged,
+    /// and every fact, every largest difference and the failures are null.
     Refused(NotCompared),
 }
 
@@ -243,7 +244,7 @@ impl Verdict {
     }
 }
 
-/// The fixed facts: true, false, or null when a document could not be read.
+/// The fixed facts: true or false, all null when the pair is not compared.
 /// A failed fact is a failure whose field is the fact's own, and for
 /// `groups` the field of the copy that failed first (`user-vote-counts`,
 /// `group-clusters.members`, `group_clusters.members` or
@@ -453,7 +454,12 @@ impl Judged {
         out.insert("max_abs_error".into(), Value::Object(maxima));
         out.insert("priorities".into(), self.priorities.name().into());
         out.insert("priorities_reason".into(), self.priorities.reason().into());
-        out.insert("failures".into(), self.failures.len().into());
+        // A pair not compared has no count of failures.
+        let failures = match self.verdict {
+            Verdict::NotCompared { .. } => Value::Null,
+            _ => self.failures.len().into(),
+        };
+        out.insert("failures".into(), failures);
         Value::Object(out)
     }
 }
@@ -498,13 +504,11 @@ const SETS: [&str; 4] = ["in-conv", "mod-out", "mod-in", "meta-tids"];
 
 /// Python's stored document and the Rust's document of the same update.
 pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
+    // Not compared: the reason, and null for every fact, every largest
+    // difference and the failures.
     let unread = |reason, field: Option<&str>| Judged {
         verdict: Verdict::NotCompared {
-            // A reason the caller states comes before a reading's.
-            reason: match pairing {
-                Pairing::Refused(stated) => stated,
-                Pairing::Formed => reason,
-            },
+            reason,
             field: field.map(str::to_owned),
         },
         facts: Facts::default(),
@@ -512,6 +516,10 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
         priorities: Priorities::NotCompared,
         failures: Vec::new(),
     };
+    // A reason the caller states comes before any reading: nothing is read.
+    if let Pairing::Refused(reason) = pairing {
+        return unread(reason, None);
+    }
     let Value::Object(p) = python else {
         return unread(NotCompared::PythonRead, None);
     };
@@ -521,6 +529,9 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
     let pr = Parts::read(p);
     if let Some(field) = pr.unreadable().or_else(|| pr.inconsistent()) {
         return unread(NotCompared::PythonRead, Some(field));
+    }
+    if applied(p) != applied(r) {
+        return unread(NotCompared::ModerationApplied, Some("mod-out"));
     }
     let rr = Parts::read(r);
     let (facts, groups_field) = facts(p, r, &pr, &rr);
@@ -554,22 +565,12 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
         }
     }
     failures.splice(keys..keys, found);
-    let verdict = match pairing {
-        Pairing::Refused(reason) => Verdict::NotCompared {
-            reason,
-            field: None,
+    let verdict = match failures.first() {
+        Some(first) => Verdict::Differs {
+            first: first.clone(),
         },
-        Pairing::Formed if applied(p) != applied(r) => Verdict::NotCompared {
-            reason: NotCompared::ModerationApplied,
-            field: Some("mod-out".into()),
-        },
-        Pairing::Formed => match failures.first() {
-            Some(first) => Verdict::Differs {
-                first: first.clone(),
-            },
-            None if identical_document(r, p) => Verdict::Identical,
-            None => Verdict::WithinBounds,
-        },
+        None if identical_document(r, p) => Verdict::Identical,
+        None => Verdict::WithinBounds,
     };
     Judged {
         verdict,

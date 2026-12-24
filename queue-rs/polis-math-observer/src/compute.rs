@@ -9,9 +9,9 @@
 //! moderation sets against the comments' rows of the same snapshot (a set the
 //! rows name no comment of is Python's own, kept as it gives it), and its
 //! counts of its cells (`vote_stats`) against the same counts of the Rust's
-//! matrix. A failed check refuses the pair (`moderation_changed`, `inputs`)
-//! and the documents are still built and given to the verdict as refused, so
-//! the line keeps the facts it found; such a pair is never judged.
+//! matrix. A failed check refuses the pair (`moderation_changed`, `inputs`):
+//! the Rust's document is not built, nothing is judged, and the line carries
+//! the reason alone.
 use crate::read::Read;
 use crate::{Reason, Refusal};
 use polis_math_outputs::comment_geometry::project_comments;
@@ -21,14 +21,14 @@ use polis_math_outputs::priorities::comment_priorities_of;
 use polis_math_outputs::raw::fold_raw;
 use polis_math_outputs::tallies::tallies;
 use polis_math_outputs::vote_stats::{Counts, vote_stats};
-use polis_math_parity::document_verdict::{Judged, NotCompared, Pairing, judge};
+use polis_math_parity::document_verdict::{Judged, Pairing, judge};
 use polis_pca_kmeans::state::{read_kmeans, read_pca, read_repness};
 use polis_pca_kmeans::{Pid, Tid, fold, row_order_agrees};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What the calculation gives: the verdict's result when the documents were
-/// built, and the refusal that kept the pair from being judged, if any.
+/// What the calculation gives: the verdict's result when the pair was judged,
+/// or the refusal that kept it from being judged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Computed {
     pub judged: Option<Judged>,
@@ -120,8 +120,8 @@ pub fn compute(read: &Read) -> Computed {
         return unreadable("math_repness");
     };
     let votes = &read.votes.votes;
-    // The first refusal found is the line's; the checks after it still run
-    // so that the documents can be built.
+    // The first refusal found is the line's; the checks after it still run,
+    // and a pair with a refusal is never built or judged.
     let mut refusal: Option<Refusal> = None;
     let mut refuse = |r: Refusal| {
         refusal.get_or_insert(r);
@@ -223,6 +223,12 @@ pub fn compute(read: &Read) -> Computed {
         Some(_) => {}
     }
 
+    // A refused pair is never built or judged: the line carries its reason
+    // and nothing else.
+    if let Some(refusal) = refusal {
+        return Computed::refused(refusal);
+    }
+
     // The Rust's document.
     let Ok(tallies) = tallies(&raw, &kmeans) else {
         return Computed::refused(Refusal::of(Reason::RustDocumentRefused));
@@ -261,15 +267,8 @@ pub fn compute(read: &Read) -> Computed {
         return Computed::refused(Refusal::of(Reason::RustDocumentRefused));
     };
     let rust = rust.to_value();
-    let pairing = match refusal {
-        None => Pairing::Formed,
-        Some(r) if r.reason == Reason::ModerationChanged => {
-            Pairing::Refused(NotCompared::Moderation)
-        }
-        Some(_) => Pairing::Refused(NotCompared::Inputs),
-    };
     Computed {
-        judged: Some(judge(&python, &rust, pairing)),
-        refusal,
+        judged: Some(judge(&python, &rust, Pairing::Formed)),
+        refusal: None,
     }
 }

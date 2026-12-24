@@ -201,7 +201,7 @@ fn each_refusal_has_its_fixed_reason_and_a_mixed_pair_is_never_judged() {
     assert_eq!(sample(&r)["verdict"], base["verdict"]);
 
     // Moderation changed between: a comment moderated out that Python has
-    // not polled. The documents are still built and given as refused.
+    // not polled. Never built, never judged.
     if !window {
         let row =
             r.db.su
@@ -212,18 +212,7 @@ fn each_refusal_has_its_fixed_reason_and_a_mixed_pair_is_never_judged() {
                 .unwrap();
         let (tid, was): (i32, i32) = (row.get(0), row.get(1));
         r.db.moderate(tid, -1);
-        let line = sample(&r);
-        assert_eq!(line["verdict"], "not_compared", "{line}");
-        assert_eq!(line["reason"], "moderation_changed", "{line}");
-        assert!(line["cells_unverified"].is_null(), "{line}");
-        assert!(
-            line["facts"]
-                .as_object()
-                .unwrap()
-                .values()
-                .all(Value::is_boolean),
-            "{line}"
-        );
+        never_judged(&sample(&r), "moderation_changed", None);
         r.db.moderate(tid, was);
         assert_eq!(sample(&r)["verdict"], base["verdict"]);
     }
@@ -1068,4 +1057,18 @@ fn a_read_past_its_limit_is_refused_at_every_operation() {
     let line: Value = serde_json::from_str(&line).unwrap();
     assert!(line["read_ms"].as_u64().unwrap() > 500, "{line}");
     never_judged(&line, "read_timeout", Some("read_deadline"));
+}
+
+/// The independent read's case through the observer: inputs refused (a
+/// count of the cells in Python's stored document that the votes do not
+/// give) carry their reason and nothing else.
+#[test]
+fn refused_inputs_carry_nothing_through_the_observer() {
+    let recording = Recording::read("vw-straight", &VW);
+    let mut r = three_updates(&recording);
+    let line = with_document(
+        &mut r,
+        "UPDATE math_main SET data=jsonb_set(data,'{vote_stats,n_votes}','999999')",
+    );
+    never_judged(&line, "inputs", Some("cells"));
 }
