@@ -2074,3 +2074,58 @@ fn a_bounded_number_is_compared_by_one_lossless_difference_or_not_at_all() {
     assert!(!CORRELATION.holds(CORRELATION.abs, -tiny));
     assert!(CORRELATION.holds(CORRELATION.abs, tiny));
 }
+
+/// The confirming read's case: one malformed id in the Rust's
+/// `consensus.disagree` (`11.0` for `11`) made `consensus_agree` false too,
+/// with a `consensus.agree` failure listed, though that list was the same
+/// on both sides. Each list is read and judged on its own.
+#[test]
+fn each_consensus_list_is_read_and_judged_on_its_own() {
+    type Change<'a> = &'a dyn Fn(&mut Value);
+    let cases: [(&str, Rule, Rule, Change); 4] = [
+        (
+            "the read's case",
+            Rule::ConsensusDisagree,
+            Rule::ConsensusAgree,
+            &|r: &mut Value| *at(r, "/consensus/disagree/0/tid") = json!(11.0),
+        ),
+        (
+            "an agree id as a float",
+            Rule::ConsensusAgree,
+            Rule::ConsensusDisagree,
+            &|r: &mut Value| *at(r, "/consensus/agree/1/tid") = json!(12.0),
+        ),
+        (
+            "a disagree list that is no list",
+            Rule::ConsensusDisagree,
+            Rule::ConsensusAgree,
+            &|r: &mut Value| *at(r, "/consensus/disagree") = json!("none"),
+        ),
+        (
+            "an agree entry with no id",
+            Rule::ConsensusAgree,
+            Rule::ConsensusDisagree,
+            &|r: &mut Value| {
+                at(r, "/consensus/agree/0")
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tid");
+            },
+        ),
+    ];
+    for (name, broken, kept, change) in cases {
+        let (p, mut r) = (doc(), doc());
+        change(&mut r);
+        let j = formed(&p, &r);
+        let named = j.facts.named();
+        let fact = |rule: Rule| named.iter().find(|(_, _, r)| *r == rule).unwrap().1;
+        assert_eq!(fact(broken), Some(false), "{name}: {:?}", j.failures);
+        assert_eq!(fact(kept), Some(true), "{name}: {:?}", j.failures);
+        assert!(
+            !j.failures.iter().any(|f| f.rule == kept),
+            "{name}: {:?}",
+            j.failures
+        );
+        assert!(matches!(j.verdict, Verdict::Differs { .. }), "{name}");
+    }
+}

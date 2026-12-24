@@ -898,19 +898,20 @@ fn read_repness(v: &Value) -> Option<BTreeMap<String, Vec<Represents>>> {
         .collect()
 }
 
-fn read_consensus(v: &Value) -> Option<[Option<Vec<i64>>; 2]> {
-    let list = |d: &str| -> Option<Option<Vec<i64>>> {
-        match v.as_object()?.get(d) {
-            None => Some(None),
-            Some(l) => Some(Some(
-                l.as_array()?
-                    .iter()
-                    .map(|e| int(e.get("tid")?))
-                    .collect::<Option<_>>()?,
-            )),
-        }
-    };
-    Some([list("agree")?, list("disagree")?])
+/// One of the two group-informed consensus lists (`consensus.agree` or
+/// `consensus.disagree`), on its own: absent from `consensus` (`None`),
+/// or its comments in order. Each list is read and judged apart, so one
+/// list that cannot be read leaves the other's reading as it is.
+fn read_consensus_list(v: &Value, list: &str) -> Option<Option<Vec<i64>>> {
+    match v.as_object()?.get(list) {
+        None => Some(None),
+        Some(l) => Some(Some(
+            l.as_array()?
+                .iter()
+                .map(|e| int(e.get("tid")?))
+                .collect::<Option<_>>()?,
+        )),
+    }
 }
 
 /// The parts of one document the facts and the aligned rules read.
@@ -922,7 +923,8 @@ struct Parts {
     direct: Part<BTreeMap<i64, BTreeSet<i64>>>,
     info: Part<BTreeMap<i64, Option<i64>>>,
     repness: Part<BTreeMap<String, Vec<Represents>>>,
-    consensus: Part<[Option<Vec<i64>>; 2]>,
+    consensus_agree: Part<Option<Vec<i64>>>,
+    consensus_disagree: Part<Option<Vec<i64>>>,
     pca: Part<()>,
 }
 
@@ -942,7 +944,8 @@ impl Parts {
             direct: part(doc, "group_clusters", read_groups),
             info: part(doc, "participant_info", read_info),
             repness: part(doc, "repness", read_repness),
-            consensus: part(doc, "consensus", read_consensus),
+            consensus_agree: part(doc, "consensus", |v| read_consensus_list(v, "agree")),
+            consensus_disagree: part(doc, "consensus", |v| read_consensus_list(v, "disagree")),
         }
     }
 
@@ -957,7 +960,10 @@ impl Parts {
             ("group_clusters", self.direct.is_err()),
             ("participant_info", self.info.is_err()),
             ("repness", self.repness.is_err()),
-            ("consensus", self.consensus.is_err()),
+            (
+                "consensus",
+                self.consensus_agree.is_err() || self.consensus_disagree.is_err(),
+            ),
         ]
         .into_iter()
         .find_map(|(name, bad)| bad.then_some(name))
@@ -1125,8 +1131,8 @@ fn facts(
     let facts = Facts {
         groups,
         repness: by(&p.repness, &r.repness, Clone::clone),
-        consensus_agree: by(&p.consensus, &r.consensus, |c| c[0].clone()),
-        consensus_disagree: by(&p.consensus, &r.consensus, |c| c[1].clone()),
+        consensus_agree: by(&p.consensus_agree, &r.consensus_agree, Clone::clone),
+        consensus_disagree: by(&p.consensus_disagree, &r.consensus_disagree, Clone::clone),
         base_ids: by(&p.base, &r.base, |b| b.ids.clone()),
         base_members: by(&p.base, &r.base, |b| b.members.clone()),
         base_counts: by(&p.base, &r.base, |b| b.count.clone()),
