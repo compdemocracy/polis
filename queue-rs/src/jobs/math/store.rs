@@ -15,7 +15,7 @@
 //! the finish begins only after it returns. These tables are read by no
 //! vote, comment or next-comment request.
 use super::MathKind;
-use super::observe::carried;
+use super::observe::{self, carried};
 use crate::jobs::sha256_hex;
 use anyhow::{Result, anyhow, bail, ensure};
 use postgres::{Client, GenericClient, IsolationLevel, error::SqlState};
@@ -1717,7 +1717,10 @@ pub fn carries(kind: MathKind) -> bool {
 }
 
 /// A PCA or k-means step's facts with the chain's history for the comparison
-/// with Python added under its key (`observe::carried`), and the mark it
+/// with Python added under its key (`observe::carried`), and for a k-means
+/// result of a chain whose first job completed a seed after updates passed
+/// over, `observe::ALTERNATIVES_UNSEEDED` (`carried::alternatives_unseeded`),
+/// and the mark it
 /// carries when that mark is new; any other kind's as they are. `previous` is
 /// the facts of the result the job continued from, as its step bound them
 /// ([`keeping_the_bound`]); none for a chain's first job. In memory: no
@@ -1731,9 +1734,13 @@ pub fn carried_facts(ctx: &JobContext, previous: Option<&Value>, facts: Value) -
         };
     }
     let (history, new_mark) = carried::build(ctx, previous, &facts);
+    let unseeded = carried::alternatives_unseeded(ctx, previous);
     let mut facts = facts;
     if let (Some(object), Ok(value)) = (facts.as_object_mut(), serde_json::to_value(&history)) {
         object.insert(carried::KEY.to_owned(), value);
+        if unseeded {
+            object.insert(observe::ALTERNATIVES_UNSEEDED.to_owned(), Value::Bool(true));
+        }
     }
     CarriedFacts { facts, new_mark }
 }

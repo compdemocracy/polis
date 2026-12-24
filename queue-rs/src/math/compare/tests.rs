@@ -617,7 +617,7 @@ fn each_reason_covers_the_fields_of_the_table_and_no_other() {
     // The reason; by the PCA chain; by the k-means chain; and what each adds
     // while the in-conversation set can move.
     type Row = (Reason, (Vec<Field>, Vec<Field>), bool);
-    let table: [Row; 9] = [
+    let table: [Row; 10] = [
         (Reason::Seeded, seed.clone(), false),
         (Reason::ReseededRebuilt, seed.clone(), false),
         (Reason::ReseededParted, seed, false),
@@ -648,6 +648,11 @@ fn each_reason_covers_the_fields_of_the_table_and_no_other() {
                 and(&[ColumnOrder, RowOrder, PcaComps, InConv]),
                 and(&[InConv]),
             ),
+            false,
+        ),
+        (
+            Reason::AlternativesUnseeded,
+            (vec![], vec![K, Groups, GroupCenters]),
             false,
         ),
     ];

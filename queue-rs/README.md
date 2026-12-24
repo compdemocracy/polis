@@ -264,6 +264,14 @@ of:
 - `agrees_at_seed`: the same at a chain's first update, where most of it was
   given: the chain had just started from Python's document of that same update.
   It is not evidence that the engines agree;
+- `seed`: nothing differs at a seed completed after Python updates the chain
+  passed over: there the PCA and k-means results are Python's document of that
+  update, stored intact, so their being equal is a copy. The chain computes from
+  the next update on, with no window; its k-means lines all name
+  `alternatives_unseeded` (the groupings of the k not chosen and the smoother's
+  count are not in a document), which explains k, the groups and what follows
+  from them and nothing else, so a `differs` in any other field there is still
+  judged;
 - `differs_in_window`: something differs and `window_reasons` explains each
   difference: the chain was seeded, or seeded again, at most four updates ago;
   its row order was not Python's; it passed over Python updates; and so on. A
@@ -382,7 +390,9 @@ chain then has no job for the updates in between, and since Python's k-means
 starts each update from the one before, the admission of the next update
 supersedes the chain as parted and starts a new one from that update's seed
 instead of going on, for a k-means chain that would pass over an update as
-for a PCA chain); a dead or cancelled newest job
+for a PCA chain; that first job stores Python's document of its update as its
+result, computing nothing for it, and the chain computes from the next update);
+a dead or cancelled newest job
 stops the chain and the next tick starts a new one from that update's seed;
 a lower tick supersedes the chain. k-means and representativeness follow the
 newest result under the active upstream chain's root, and their chain keys

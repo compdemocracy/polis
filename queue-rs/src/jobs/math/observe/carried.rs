@@ -38,7 +38,8 @@
 //! is stored (the worker writes it after the finish has committed), and only
 //! where the mark is new: not again for each later result that carries the
 //! same mark along.
-use super::{ChainPast, PastUpdate, WINDOW};
+use super::{ALTERNATIVES_UNSEEDED, ChainPast, PastUpdate, WINDOW};
+use crate::jobs::math::MathKind;
 use crate::jobs::math::admission::Manifest;
 use crate::jobs::math::due;
 use crate::jobs::math::store::JobContext;
@@ -166,6 +167,7 @@ impl Carried {
                 in_conv_at_root: self.in_conv_at_root,
                 started_from_an_older_update: self.root_started_from_an_older_update
                     && self.recent.iter().any(|u| u.root),
+                alternatives_unseeded: false,
                 history_incomplete: false,
             },
             _ => ChainPast {
@@ -230,6 +232,21 @@ impl Carried {
             },
         }
     }
+}
+
+/// Whether the k-means result a job is about to store carries the fact
+/// [`ALTERNATIVES_UNSEEDED`]: its chain's first job completed a seed after
+/// updates passed over (its own manifest, at the chain's first job), or the
+/// result it continued from carries it, as its step bound it. In memory
+/// only: no statement, never an error.
+pub fn alternatives_unseeded(ctx: &JobContext, previous: Option<&Value>) -> bool {
+    if ctx.kind() != MathKind::Kmeans {
+        return false;
+    }
+    if ctx.job_id() == ctx.root_job_id() {
+        return Manifest::parse(ctx.manifest()).is_ok_and(|m| m.completes_a_seed());
+    }
+    previous.is_some_and(|p| p[ALTERNATIVES_UNSEEDED] == true)
 }
 
 /// The carried history of the result a PCA or k-means job is about to store,

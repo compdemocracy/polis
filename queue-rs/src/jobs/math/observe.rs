@@ -33,6 +33,10 @@
 //! **The verdict.** "Agrees" is said only where something was tested.
 //! - `agrees`: every exact value equal and every float within its tolerance,
 //!   at least one update after the younger of the two chains was seeded.
+//! - `seed`: nothing differs at a seed completed after updates passed over
+//!   (`admission::Manifest::completes_a_seed`): the PCA and k-means results
+//!   there are Python's own document of that update, so their being equal is
+//!   a copy, not an agreement.
 //! - `agrees_at_seed`: the same at a chain's first update. There the
 //!   in-conversation set, both orders, the base clusters and the groups all
 //!   started from Python's own document of that same update, so their agreement
@@ -59,7 +63,12 @@
 //!
 //! **A judged update** (`"judged":1`, [`Judged::is_judged`]) is one that can be
 //! counted as evidence: `agrees` or `differs`, at least one update after the
-//! seed, and no reason in `window_reasons`. A conversation whose updates come
+//! seed, and no reason in `window_reasons`, except that a `differs` whose
+//! only reason is `alternatives_unseeded` is judged: that reason explains k,
+//! the groups and what follows from them, and whatever else differs (the PCA,
+//! the base clusters) is unexplained by it. The reason is the k-means
+//! results' own fact ([`ALTERNATIVES_UNSEEDED`]), carried from result to
+//! result beside the history. A conversation whose updates come
 //! faster than its chains follow is seeded again and again and may never have
 //! one. It then appears as many short chains, so the line also names the
 //! conversation by an id that says nothing about it and outlives a new seed:
@@ -194,13 +203,27 @@ impl From<postgres::Error> for NotCompared {
 }
 
 /// The verdict's names, in the order of the module's notes.
-pub const VERDICTS: [&str; 5] = [
+pub const VERDICTS: [&str; 6] = [
     "agrees",
     "agrees_at_seed",
     "differs_in_window",
     "differs",
     "not_compared",
+    "seed",
 ];
+
+/// The key of the k-means results' fact that their chain's first job
+/// completed a seed after updates passed over (`Manifest::completes_a_seed`):
+/// `true` on every result of such a chain, absent on every other. Outside
+/// the carried history, so a build that does not know it reads every
+/// history as before.
+pub const ALTERNATIVES_UNSEEDED: &str = "alternatives_unseeded";
+
+/// A chain's first result that completed a seed after updates passed over:
+/// its own update's entry, by the facts its step wrote.
+pub fn completed_a_seed(u: &PastUpdate) -> bool {
+    u.root && u.reseed.is_some() && u.skipped > 0
+}
 
 /// One of a chain's last results, as its facts tell it. Also the form an
 /// entry of the carried history takes in a result's facts ([`carried`]).
@@ -250,6 +273,10 @@ pub struct ChainPast {
     /// PCA: the chain began in the window and its first job's start vectors
     /// are older than the update before it (`Manifest::pca_start`).
     pub started_from_an_older_update: bool,
+    /// k-means: the chain's first job completed a seed after updates passed
+    /// over, at any update of the chain (the result's
+    /// [`ALTERNATIVES_UNSEEDED`] fact).
+    pub alternatives_unseeded: bool,
     /// The carried history could not be built whole (`carried::Incomplete`):
     /// the counts since the seed and the root's facts are not known, and
     /// `recent` holds only the updates since. The chain is then read as
@@ -265,20 +292,34 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     let mut hold = |reason: Reason, covered: BTreeSet<Field>| {
         held.entry(reason).or_default().extend(covered);
     };
+    // A seed completed after updates passed over is Python's own result of
+    // its update: it explains nothing after that update, so its entry counts
+    // only at its own (the newest entry).
+    let counted = |past: &ChainPast| -> Vec<PastUpdate> {
+        past.recent
+            .iter()
+            .enumerate()
+            .filter(|(i, u)| *i == 0 || !completed_a_seed(u))
+            .map(|(_, u)| u.clone())
+            .collect()
+    };
+    let (pca_recent, kmeans_recent) = (counted(pca), counted(kmeans));
     // A k-means chain admitted after its PCA chain's first update carries no
     // class of its own; the PCA chain's is the one that counts then.
-    let class = pca
-        .recent
+    let class = pca_recent
         .iter()
-        .chain(&kmeans.recent)
+        .chain(&kmeans_recent)
         .find_map(|u| u.reseed);
     let seeded = match class {
         None => Reason::Seeded,
         Some(Reseed::Rebuilt) => Reason::ReseededRebuilt,
         Some(Reseed::Parted) => Reason::ReseededParted,
     };
-    for (chain, past) in [(Chain::Pca, pca), (Chain::Kmeans, kmeans)] {
-        let any = |fact: fn(&PastUpdate) -> bool| past.recent.iter().any(fact);
+    for (chain, past, recent) in [
+        (Chain::Pca, pca, &pca_recent),
+        (Chain::Kmeans, kmeans, &kmeans_recent),
+    ] {
+        let any = |fact: fn(&PastUpdate) -> bool| recent.iter().any(fact);
         for (holds, reason) in [
             (any(|u| u.root), seeded),
             (any(|u| u.row_order_differs), Reason::RowOrder),
@@ -292,8 +333,7 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     }
     let floor = i64::try_from(IN_CONV_GREEDY_N).unwrap_or(i64::MAX);
     if class == Some(Reseed::Rebuilt)
-        && kmeans
-            .recent
+        && kmeans_recent
             .iter()
             .any(|u| u.root && u.in_conv.is_some_and(|n| n <= floor))
     {
@@ -305,6 +345,10 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
             let reason = Reason::HistoryIncomplete;
             hold(reason, reason.covers(chain, can_move));
         }
+    }
+    if kmeans.alternatives_unseeded {
+        let reason = Reason::AlternativesUnseeded;
+        hold(reason, reason.covers(Chain::Kmeans, can_move));
     }
     if pca.started_from_an_older_update {
         // Only where the new chain's power iteration began: what a seed of the
@@ -434,9 +478,12 @@ impl Reading<'_, '_> {
             skipped_since_seed: (tick - root_tick - updates_since_seed).max(0),
             ..ChainPast::default()
         };
-        for row in &rows {
+        for (i, row) in rows.iter().enumerate() {
             let (job, digest, facts): (Uuid, Option<String>, Value) =
                 (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+            if i == 0 {
+                past.alternatives_unseeded = facts[ALTERNATIVES_UNSEEDED] == true;
+            }
             let update = PastUpdate::of_facts(job == root, &facts);
             if update.root && update.reseed.is_some() {
                 let record = self.run_record(digest.as_deref())?;
@@ -458,7 +505,13 @@ impl Reading<'_, '_> {
 /// one the row carries, from the row alone. A row that carries none (stored
 /// before histories were carried) or one that does not parse is a history not
 /// known: read as incomplete, never counted from older rows.
-fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
+pub fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
+    let mut past = carried_past(row, tick);
+    past.alternatives_unseeded = row.facts[ALTERNATIVES_UNSEEDED] == true;
+    past
+}
+
+fn carried_past(row: &ResultRow, tick: i64) -> ChainPast {
     match carried::Stored::of(&row.facts) {
         carried::Stored::Present(c) => c.past(tick),
         stored => {
@@ -615,12 +668,21 @@ pub struct Judged {
     /// Either chain's carried history is incomplete: the two counts since
     /// the seed are not known, and the line says null for them.
     pub history_incomplete: bool,
+    /// The update is a seed completed after updates passed over, of the
+    /// younger chain: its results are Python's own (`completed_a_seed`).
+    pub at_completed_seed: bool,
 }
 
 impl Judged {
     pub fn verdict(&self) -> &'static str {
         if self.compared.differing().is_empty() {
-            VERDICTS[usize::from(self.updates_since_seed == 0)]
+            if self.updates_since_seed != 0 {
+                VERDICTS[0]
+            } else if self.at_completed_seed {
+                VERDICTS[5]
+            } else {
+                VERDICTS[1]
+            }
         } else if self.unexplained.is_empty() {
             VERDICTS[2]
         } else {
@@ -630,11 +692,19 @@ impl Judged {
 
     /// Whether this update says something about the engines that no seed and no
     /// other reason had a part in: `agrees` or `differs`, at least one update
-    /// after the seed, and no reason at all.
+    /// after the seed, and no reason, except that a `differs` stays judged
+    /// when the only reason is `alternatives_unseeded`: it explains k, the
+    /// groups and what follows from them and nothing else, so what still
+    /// differs is unexplained by it.
     pub fn is_judged(&self) -> bool {
-        [VERDICTS[0], VERDICTS[3]].contains(&self.verdict())
+        let verdict = self.verdict();
+        let only_unseeded = self
+            .reasons
+            .keys()
+            .all(|r| *r == Reason::AlternativesUnseeded);
+        [VERDICTS[0], VERDICTS[3]].contains(&verdict)
             && self.updates_since_seed >= 1
-            && self.reasons.is_empty()
+            && (self.reasons.is_empty() || (verdict == VERDICTS[3] && only_unseeded))
     }
 }
 
@@ -665,16 +735,21 @@ pub fn judge(m: &Material) -> Result<Judged, NotCompared> {
         reasons.insert(tie, tie.covers(Chain::Pca, false));
     }
     let just_before = |past: &ChainPast| past.recent.first().map_or(0, |u| u.skipped);
+    let updates_since_seed = pca.updates_since_seed.min(kmeans.updates_since_seed);
+    let at_completed_seed = [pca, kmeans].iter().any(|p| {
+        p.updates_since_seed == updates_since_seed && p.recent.first().is_some_and(completed_a_seed)
+    });
     Ok(Judged {
         unexplained: unexplained(&differing, &reasons, compared.repness_tie),
         compared,
         reasons,
         chain: m.pca.root_job_id,
         code_digest: m.repness.code_digest.clone(),
-        updates_since_seed: pca.updates_since_seed.min(kmeans.updates_since_seed),
+        updates_since_seed,
         skipped_updates: just_before(pca).max(just_before(kmeans)),
         skipped_since_seed: pca.skipped_since_seed.max(kmeans.skipped_since_seed),
         history_incomplete: pca.history_incomplete || kmeans.history_incomplete,
+        at_completed_seed,
     })
 }
 

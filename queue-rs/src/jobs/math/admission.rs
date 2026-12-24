@@ -87,10 +87,24 @@
 //! on than the update after its own newest job's does the same for the
 //! k-means chain alone, under its key, and binds the class itself. The
 //! representativeness keeps nothing from one update to the next and goes on.
-//! The new chain's manifest counts no update passed over
-//! (`skipped_updates` 0): it starts from Python's document of its own
-//! update. What is not in a document is still lost at such a seed, as at any
-//! "parted" one (the groupings of the k not chosen, a pending switch of k).
+//!
+//! **A seed after a gap is Python's finished result.** Python's document of
+//! an update is the state its next update starts from; it cannot say what
+//! Python computed for that update from a state the chain never held. So
+//! the first job of a chain seeded again after updates passed over counts
+//! them (`skipped_updates`, above 0 only on such a first job:
+//! [`Manifest::completes_a_seed`]), binds no `pca_start`, and its step
+//! stores the document's PCA (centre and components), base clusters and
+//! grouping at Python's k as its result, intact: it computes nothing for
+//! that update, and the chain's first computed update is the next one. A
+//! k-means chain's first job at the first job of such a PCA chain counts
+//! the same updates (from that result's facts), so it completes the same
+//! update. What is not in a document is still missing (the groupings of the
+//! k not chosen, the smoother's count, a pending switch of k), for the life
+//! of the k-means chain: the comparison names it (`alternatives_unseeded`,
+//! `math::compare`). A seed with no update passed over (a chain's very
+//! first job, the orders parting at the next update) runs its update as
+//! before.
 //!
 //! What no check here sees: a Python restart that loses no in-conversation
 //! participant and leaves the order the chain carries (a quiet conversation
@@ -287,6 +301,15 @@ impl Reseed {
 }
 
 impl Manifest {
+    /// A PCA or k-means chain's first job seeded again after updates passed
+    /// over (`skipped_updates` above 0 on a seed, which no other first job
+    /// has): its step stores Python's document of its update as its result,
+    /// intact, and computes nothing for it; the chain's first computed update
+    /// is the next one (the module's notes).
+    pub fn completes_a_seed(&self) -> bool {
+        self.seed.is_some() && self.reseed.is_some() && self.skipped_updates > 0
+    }
+
     /// The canonical bytes stored and named by the queue run's input digest.
     pub fn bytes(&self) -> Result<Vec<u8>> {
         Ok(canonical_json(&serde_json::to_value(self)?))
@@ -994,6 +1017,9 @@ fn admit_pca(
         let mut start = start.clone();
         let mut reseeded = None;
         let mut pca_start = None;
+        // Updates passed over just before a new seed: the seed then completes
+        // its update instead of running it again (the module's notes).
+        let mut passed = 0;
         let mut bound_results: Vec<(Uuid, String)> = Vec::new();
         if let Start::After(p) = &start {
             let rows = match carried_rows(&mut tx, &settings.env, p)? {
@@ -1058,9 +1084,14 @@ fn admit_pca(
                     class,
                     reason,
                 });
-                // The result `carried_rows` read and checked against its
-                // digest: the new chain's PCA iteration starts from it.
-                pca_start = previous_ref(&start).map(|(r, _)| r);
+                // After a gap the seed is Python's finished result and no
+                // iteration runs: nothing is bound. Else the result
+                // `carried_rows` read and checked against its digest: the new
+                // chain's PCA iteration starts from it.
+                passed = (tick - p.tick - 1).max(0);
+                if passed == 0 {
+                    pca_start = previous_ref(&start).map(|(r, _)| r);
+                }
                 start = Start::Root;
             }
         }
@@ -1076,7 +1107,7 @@ fn admit_pca(
         let previous = previous_ref(start);
         let seed = previous.is_none().then(|| seed_bytes(&capture));
         let skipped = match start {
-            Start::Root => 0,
+            Start::Root => passed,
             Start::After(p) => (tick - p.tick - 1).max(0),
         };
         let manifest = Manifest {
@@ -1275,20 +1306,29 @@ fn admit_downstream(
                 "its upstream is no longer the newest".into(),
             ));
         }
-        // The upstream result, its run-record digest, and any reseed class.
-        let read: Option<(String, Option<String>, Option<String>)> = tx
+        // The upstream result, its run-record digest, any reseed class and
+        // the updates its job passed over.
+        // Output digest, reseed class, run-record digest, updates passed over.
+        type Upstream = (String, Option<String>, Option<String>, Option<String>);
+        let read: Option<Upstream> = tx
             .query_opt(
-                "SELECT output_sha256, facts->>'reseed', input_digest \
+                "SELECT output_sha256, facts->>'reseed', input_digest, \
+                 facts->>'skipped_updates' \
                  FROM public.math_job_results WHERE env=$1 AND job_id=$2",
                 &[&env, &up.job_id],
             )?
             .map(|r| -> Result<_, postgres::Error> {
-                Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?))
+                Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?))
             })
             .transpose()?;
-        let (output, upstream_reseed, up_input_digest) = match read {
-            Some((o, r, d)) => (Some(o), r.as_deref().and_then(Reseed::parse), d),
-            None => (None, None, None),
+        let (output, upstream_reseed, up_input_digest, up_passed) = match read {
+            Some((o, r, d, s)) => (
+                Some(o),
+                r.as_deref().and_then(Reseed::parse),
+                d,
+                s.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0).max(0),
+            ),
+            None => (None, None, None, 0),
         };
         if output.as_deref() != Some(up.output_sha256.as_str()) {
             tx.rollback()?;
@@ -1379,6 +1419,7 @@ fn admit_downstream(
         // seed, in the same transaction, as a PCA chain does.
         let mut start = start.clone();
         let mut reseeded = None;
+        let mut passed = 0;
         if view.kind == MathKind::Kmeans
             && let Start::After(p) = &start
             && let Some(why) = passed_over(tick, p)
@@ -1394,12 +1435,18 @@ fn admit_downstream(
                 class,
                 reason,
             });
+            passed = (tick - p.tick - 1).max(0);
             start = Start::Root;
         }
         let start = &start;
-        let skipped = match start {
-            Start::Root => 0,
-            Start::After(_) => skipped,
+        // A k-means chain's first job counts the updates passed over just
+        // before its seed: its own, or, at the first job of a PCA chain seeded
+        // again after a gap, that job's (so both complete the same update).
+        let skipped = match (view.kind, start) {
+            (MathKind::Kmeans, Start::Root) if reseeded.is_some() => passed,
+            (MathKind::Kmeans, Start::Root) if upstream_reseed.is_some() => up_passed,
+            (_, Start::Root) => 0,
+            (_, Start::After(_)) => skipped,
         };
         let previous = previous_ref(start);
         let seed = previous.is_none().then(|| seed_bytes(&capture));
@@ -1809,6 +1856,54 @@ mod tests {
         let mut kmeans = first.clone();
         kmeans.kind = MathKind::Kmeans.name().into();
         assert!(Manifest::parse(&kmeans.bytes().unwrap()).is_err());
+    }
+
+    /// A seed completed after updates passed over is told by fields every
+    /// manifest has (a seed, a class, `skipped_updates` above 0), so its bytes
+    /// hold no key a manifest written before it lacks; a seed with no update
+    /// passed over, or a job that continues, never completes one.
+    #[test]
+    fn a_completed_seed_is_told_by_the_fields_every_manifest_has() {
+        let mut m = manifest(true);
+        m.reseed = Some(Reseed::Parted);
+        m.skipped_updates = 2;
+        assert!(m.completes_a_seed());
+        let bytes = m.bytes().unwrap();
+        assert_eq!(Manifest::parse(&bytes).unwrap(), m);
+        let keys: Vec<String> =
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+        assert_eq!(
+            keys,
+            [
+                "capture",
+                "chain_key",
+                "kind",
+                "math_env",
+                "previous",
+                "reseed",
+                "schema",
+                "seed",
+                "skipped_updates",
+                "storage_agree",
+                "upstream",
+                "zid"
+            ]
+        );
+        m.kind = MathKind::Kmeans.name().into();
+        assert!(m.completes_a_seed());
+        let mut no_gap = m.clone();
+        no_gap.skipped_updates = 0;
+        assert!(!no_gap.completes_a_seed());
+        let mut no_class = m.clone();
+        no_class.reseed = None;
+        assert!(!no_class.completes_a_seed());
+        let mut later = manifest(false);
+        later.skipped_updates = 2;
+        assert!(!later.completes_a_seed());
     }
 
     #[test]

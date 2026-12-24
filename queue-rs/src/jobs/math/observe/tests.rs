@@ -221,6 +221,111 @@ fn a_chains_first_update_agrees_at_seed_and_is_not_judged() {
     );
 }
 
+/// A seed completed after updates passed over (its first entry: the root, a
+/// class, updates passed over): at its own update the reasons are those of a
+/// seed, and a line where nothing differs says `seed`; once it is not the
+/// newest entry it explains nothing. `alternatives_unseeded` on the k-means
+/// chain holds on every update and explains k, the groups and what follows
+/// from them; a `differs` it does not explain stays judged, agreement is not.
+#[test]
+fn a_seed_completed_after_a_gap_is_a_seed_at_its_update_and_no_window_after_it() {
+    let of = |pca: &ChainPast, kmeans: &ChainPast| -> Vec<&'static str> {
+        reasons(pca, kmeans).keys().map(|r| r.name()).collect()
+    };
+    let completed = |age: usize, since: i64| ChainPast {
+        updates_since_seed: since,
+        ..with(age, |u| {
+            u.root = true;
+            u.reseed = Some(Reseed::Parted);
+            u.skipped = 1;
+        })
+    };
+    assert!(completed_a_seed(&completed(0, 0).recent[0]));
+    let unseeded = |past: ChainPast| ChainPast {
+        alternatives_unseeded: true,
+        ..past
+    };
+    // At its own update: the seed's reasons, and the k-means chain's own.
+    assert_eq!(
+        of(&completed(0, 0), &unseeded(completed(0, 0))),
+        [
+            "reseeded_parted",
+            "skipped_updates",
+            "alternatives_unseeded"
+        ]
+    );
+    // After it: only the k-means chain's, for as long as the chain lives.
+    for age in 1..=WINDOW {
+        let since = age as i64;
+        assert_eq!(
+            of(&completed(age, since), &unseeded(completed(age, since))),
+            ["alternatives_unseeded"],
+            "{age}"
+        );
+    }
+    assert_eq!(of(&quiet(), &unseeded(quiet())), ["alternatives_unseeded"]);
+    // A seed with no update passed over still has its window.
+    let ordinary = with(2, |u| {
+        u.root = true;
+        u.reseed = Some(Reseed::Parted);
+    });
+    assert!(!completed_a_seed(&ordinary.recent[2]));
+    assert_eq!(of(&ordinary, &quiet()), ["reseeded_parted"]);
+
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (j.verdict(), j.is_judged())
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    // The seed's own line: a copy, never an agreement.
+    assert_eq!(
+        verdict(same, completed(0, 0), unseeded(completed(0, 0))),
+        ("seed", false)
+    );
+    assert_eq!(
+        verdict(center, completed(0, 0), unseeded(completed(0, 0))),
+        ("differs", false)
+    );
+    // The k-means chain alone completed a seed: its line says so too.
+    assert_eq!(
+        verdict(same, quiet(), unseeded(completed(0, 0))),
+        ("seed", false)
+    );
+    // An ordinary first update still agrees at seed.
+    let first = ChainPast {
+        updates_since_seed: 0,
+        recent: vec![PastUpdate {
+            root: true,
+            ..PastUpdate::default()
+        }],
+        ..quiet()
+    };
+    assert_eq!(
+        verdict(same, first.clone(), first),
+        ("agrees_at_seed", false)
+    );
+    // After it: what the groups explain is not judged; the PCA is.
+    let next = || completed(1, 1);
+    assert_eq!(
+        verdict(groups, next(), unseeded(next())),
+        ("differs_in_window", false)
+    );
+    assert_eq!(verdict(center, next(), unseeded(next())), ("differs", true));
+    assert_eq!(verdict(same, next(), unseeded(next())), ("agrees", false));
+    // Another reason beside it takes the judgment away, as any reason does.
+    let window = with(1, |u| u.row_order_differs = true);
+    assert_eq!(
+        verdict(center, window, unseeded(next())),
+        ("differs", false)
+    );
+    // Without the reason, a chain past its seed is judged as before.
+    assert_eq!(verdict(groups, next(), next()), ("differs", true));
+}
+
 /// Python's in-conversation set one participant short (and so its clusters),
 /// with one update passed over long ago or just now: excused only when the
 /// conversation was small at the chain's first update.

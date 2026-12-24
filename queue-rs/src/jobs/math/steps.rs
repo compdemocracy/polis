@@ -17,6 +17,14 @@
 //! come through the one votes reader (`crate::math::votes`), decoded by the
 //! storage convention; nothing here states a vote's sign.
 //!
+//! **A seed after a gap is stored, not run.** The first PCA and k-means jobs
+//! of a chain seeded again after updates passed over
+//! (`Manifest::completes_a_seed`) store the seed itself as their result:
+//! the document's centre and components over the fold's order (refused,
+//! `math_seed_columns_differ`, when the fold's columns are not the
+//! document's), and its base clusters and grouping at Python's k. Nothing is
+//! computed for that update; the chain's next job computes the next one.
+//!
 //! **Refuses a different multiset of votes.** A late vote with `created`
 //! at or below T can commit between two steps' reads. A k-means or
 //! representativeness step whose votes identity (T, the convention, the
@@ -300,6 +308,9 @@ struct Bound {
     /// A chain's first job after Python's state parted from the chain it
     /// replaces: the class the admission bound (`Manifest::reseed`).
     reseed: Option<Reseed>,
+    /// A chain's first job seeded again after updates passed over
+    /// (`Manifest::completes_a_seed`): the seed is stored as the result.
+    completes: bool,
     /// A PCA chain's first job seeded again: the superseded chain's newest
     /// PCA output (`Manifest::pca_start`), whose components start the
     /// power iteration.
@@ -522,6 +533,7 @@ impl MathStep {
             moderated_out: capture.moderated_out().clone(),
             python_in_conv: capture.in_conv_order().to_vec(),
             reseed: m.reseed,
+            completes: m.completes_a_seed(),
             pca_start,
             votes,
             start,
@@ -591,10 +603,21 @@ impl MathStep {
                     Start::Nothing => return Err(permanent("math_manifest_mismatch")),
                 };
                 let matrix = fold(&previous.order, votes, &b.moderated_out);
-                // After a re-seed the iteration starts where Python's did:
-                // from the components the superseded chain last stored,
-                // aligned from that chain's column order to this matrix's.
+                // A seed after a gap is Python's finished result: its centre
+                // and components are stored as they are, over the matrix's
+                // order, and no iteration runs. Its columns must be the
+                // document's; else the document is not of these votes.
+                // After any other re-seed the iteration starts where
+                // Python's did: from the components the superseded chain last
+                // stored, aligned from that chain's column order to this
+                // matrix's.
                 let this = match &b.pca_start {
+                    _ if b.completes => {
+                        if matrix.cols() != previous.order.cols.as_slice() {
+                            return Err(permanent("math_seed_columns_differ"));
+                        }
+                        previous.pca
+                    }
                     Some(bytes) => {
                         let from =
                             read_pca(bytes).map_err(|_| permanent("math_pca_start_unreadable"))?;
@@ -633,13 +656,27 @@ impl MathStep {
                     // parting, a pending switch the document cannot show
                     // is lost (polis_pca_kmeans::seed, the module's notes).
                     Start::Seed(_, seed) => match b.reseed {
-                        Some(Reseed::Rebuilt) => seed.after_rebuild().kmeans,
+                        Some(Reseed::Rebuilt) if !b.completes => seed.after_rebuild().kmeans,
                         _ => seed.kmeans,
                     },
                     Start::Nothing => return Err(permanent("math_manifest_mismatch")),
                 };
                 if let Some(class) = b.reseed {
                     facts["reseed"] = json!(class.name());
+                }
+                // A seed after a gap is Python's finished result: its base
+                // clusters and its grouping at Python's k, stored as they
+                // are; nothing is computed for its update.
+                if b.completes {
+                    facts["chosen_k"] = json!(previous.chosen_k);
+                    facts["in_conv"] = json!(previous.state.in_conv.len());
+                    facts["groups"] = json!(previous.group_clusters.len());
+                    return Ok(Output {
+                        output: write_kmeans(&previous).map_err(stored)?,
+                        input: Some(record.bytes()),
+                        facts,
+                        code_digest: code_digest().into(),
+                    });
                 }
                 let proj: Vec<(Pid, Point)> = matrix
                     .rows()
@@ -869,6 +906,7 @@ mod tests {
             moderated_out: BTreeSet::new(),
             python_in_conv: (0..6).map(Pid).collect(),
             reseed: Some(Reseed::Rebuilt),
+            completes: false,
             pca_start: Some(pca_start),
             votes: test_votes_read(votes),
             start: Start::Seed("b".repeat(64), Box::new(seed)),
@@ -881,6 +919,68 @@ mod tests {
             Ok(parsed) => Ok(parsed),
             Err(e) => panic!("step output must parse as PcaOutput: {e}"),
         }
+    }
+
+    /// A PCA chain's first job seeded again after two updates passed over,
+    /// from a document over `seed_cols`: what it stored, and the seed.
+    fn completed_pca_step(
+        seed_cols: &[i32],
+        votes: Vec<Vote>,
+    ) -> (Result<PcaOutput, StepFailure>, Seed) {
+        let n = seed_cols.len();
+        let seed_doc = json!({
+            "tids": seed_cols,
+            "pca": {
+                "center": (0..n).map(|i| 0.125 * i as f64 - 0.25).collect::<Vec<_>>(),
+                "comps": [
+                    (0..n).map(|i| 0.5 - 0.0625 * i as f64).collect::<Vec<_>>(),
+                    (0..n).map(|i| if i % 2 == 0 { 0.5 } else { -0.5 }).collect::<Vec<_>>(),
+                ],
+            },
+            "in-conv": [0, 1, 2, 3, 4, 5],
+        });
+        let Ok(seed) = seed_from_document(&seed_doc) else {
+            panic!("the test seed document must parse");
+        };
+        let bound = Bound {
+            manifest_sha256: "a".repeat(64),
+            skipped_updates: 2,
+            moderated_out: BTreeSet::new(),
+            python_in_conv: (0..6).map(Pid).collect(),
+            reseed: Some(Reseed::Parted),
+            completes: true,
+            pca_start: None,
+            votes: test_votes_read(votes),
+            start: Start::Seed("b".repeat(64), Box::new(seed.clone())),
+            upstream: None,
+            folded_in: None,
+        };
+        let step = MathStep::new(MathKind::Pca, ReadLimits::default());
+        let got = step.compute(bound).map(|out| match read_pca(&out.output) {
+            Ok(parsed) => parsed,
+            Err(e) => panic!("step output must parse as PcaOutput: {e}"),
+        });
+        (got, seed)
+    }
+
+    #[test]
+    fn a_seed_completed_after_a_gap_stores_the_documents_pca_as_it_is() {
+        let (got, seed) = completed_pca_step(&[2, 3, 0, 1], matrix_votes(false));
+        let Ok(got) = got else {
+            panic!("a completed seed must be stored");
+        };
+        // The document's centre and components, bit for bit: no iteration ran.
+        assert_eq!(got.pca, seed.pca.pca);
+        assert_eq!(comp_bits(&got.pca.comps), comp_bits(&seed.pca.pca.comps));
+        // Over the fold's order: the document's columns, and every row.
+        assert_eq!(got.order.cols, vec![Tid(2), Tid(3), Tid(0), Tid(1)]);
+        assert_eq!(got.order.rows, (0..6).map(Pid).collect::<Vec<_>>());
+        // A comment voted on that the document does not hold: refused.
+        let (got, _) = completed_pca_step(&[2, 3, 0, 1], matrix_votes(true));
+        let Err(e) = got else {
+            panic!("a fold with a column the document lacks must be refused");
+        };
+        assert_eq!(e, permanent("math_seed_columns_differ"));
     }
 
     fn comp_bits(comps: &[Vec<f64>]) -> Vec<Vec<u64>> {

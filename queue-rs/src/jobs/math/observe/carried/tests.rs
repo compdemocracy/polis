@@ -62,6 +62,69 @@ fn reseeded(kind: MathKind, tick: i64, class: Reseed, start: Option<i64>) -> Vec
     .unwrap()
 }
 
+/// A k-means job's context with its manifest.
+fn kmeans_ctx(job: Uuid, manifest: Vec<u8>) -> JobContext {
+    JobContext::for_unit_test(
+        "test".into(),
+        job,
+        1,
+        MathKind::Kmeans,
+        ROOT,
+        ChainKey::of(b"key"),
+        format!("tick:7;capture:{}", "e".repeat(64)),
+        7,
+        (job != ROOT).then_some(JOB),
+        manifest,
+    )
+}
+
+/// A chain's first k-means job seeded again after `passed` updates passed
+/// over.
+fn kmeans_reseeded(passed: i64) -> Vec<u8> {
+    let mut m = Manifest::parse(&reseeded(MathKind::Kmeans, 7, Reseed::Parted, None)).unwrap();
+    m.skipped_updates = passed;
+    m.bytes().unwrap()
+}
+
+#[test]
+fn a_kmeans_chain_whose_first_job_completed_a_seed_carries_the_fact_for_its_life() {
+    // Its first job: from its own manifest.
+    assert!(alternatives_unseeded(
+        &kmeans_ctx(ROOT, kmeans_reseeded(1)),
+        None
+    ));
+    assert!(!alternatives_unseeded(
+        &kmeans_ctx(ROOT, kmeans_reseeded(0)),
+        None
+    ));
+    assert!(!alternatives_unseeded(
+        &kmeans_ctx(ROOT, b"not a manifest".to_vec()),
+        None
+    ));
+    // Later jobs: from the result they continued from, whatever their own
+    // manifest says.
+    let carrying = json!({ ALTERNATIVES_UNSEEDED: true });
+    let not = json!({ "chosen_k": 2 });
+    assert!(alternatives_unseeded(
+        &kmeans_ctx(JOB, vec![]),
+        Some(&carrying)
+    ));
+    assert!(!alternatives_unseeded(&kmeans_ctx(JOB, vec![]), Some(&not)));
+    assert!(!alternatives_unseeded(&kmeans_ctx(JOB, vec![]), None));
+    // Never on a PCA result.
+    let pca = reseeded(MathKind::Pca, 7, Reseed::Parted, None);
+    let mut m = Manifest::parse(&pca).unwrap();
+    m.skipped_updates = 1;
+    assert!(!alternatives_unseeded(
+        &ctx(ROOT, 7, m.bytes().unwrap()),
+        None
+    ));
+    assert!(!alternatives_unseeded(
+        &ctx(JOB, 7, vec![]),
+        Some(&carrying)
+    ));
+}
+
 fn entry(skipped: i64) -> PastUpdate {
     PastUpdate::of_facts(false, &json!({"skipped_updates": skipped, "in_conv": 30}))
 }
@@ -81,6 +144,7 @@ fn a_chains_first_result_carries_its_own_facts_and_tick() {
             comments_at_root: Some(12),
             in_conv_at_root: Some(40),
             started_from_an_older_update: false,
+            alternatives_unseeded: false,
             history_incomplete: false,
         }
     );

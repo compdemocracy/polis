@@ -21,20 +21,25 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use polis_pca_kmeans::state::{read_kmeans, read_pca};
 use polis_pca_kmeans::votes::{SOURCE_AGREE_EXPORT, StorageConvention};
-use polis_pca_kmeans::{Pid, Tid, Vote};
+use polis_pca_kmeans::{Pid, Tid, Vote, seed_from_document};
 use polis_queue_adapter::{
     jobs::{
-        config::{self, Load},
+        config::{self, KeepResults, Load},
         math::{
             self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
+            admission::{Manifest, Reseed},
             due::{self, MathSettings},
             observe::PastUpdate,
             observe::{
                 self, MAX_LINE_BYTES, WINDOW,
                 carried::{Carried, Incomplete, Stored},
             },
+            pace::Pace,
+            retention::exec::{PassPolicy, RetentionState, run_pass_paced},
             steps::MathStep,
+            steps::RunRecord,
             store::{self, JobContext, Output},
         },
     },
@@ -46,6 +51,7 @@ use std::{
     collections::HashMap,
     io::{Read as _, Write as _},
     net::{Shutdown, TcpListener, TcpStream},
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -299,6 +305,20 @@ impl Db {
             .get(0);
         store::result(&mut self.su, ENV, job).unwrap().unwrap()
     }
+
+    /// The admission manifest and the run record of the stored result of one
+    /// kind at one update.
+    fn bound(&mut self, kind: MathKind, tick: i64) -> (Manifest, RunRecord) {
+        let r = self.result(kind, tick);
+        let mut read = |digest: &str| {
+            store::input(&mut self.su, ENV, ZID, digest)
+                .unwrap()
+                .unwrap()
+        };
+        let record = RunRecord::parse(&read(r.input_digest.as_deref().unwrap())).unwrap();
+        let manifest = Manifest::parse(&read(&record.manifest_sha256)).unwrap();
+        (manifest, record)
+    }
 }
 
 impl Drop for Db {
@@ -322,12 +342,28 @@ fn settings(zids: &[i32]) -> MathSettings {
 }
 
 /// Admission passes and worker passes until nothing is admitted and nothing
-/// is ready; every job must succeed. Returns how many jobs ran.
-fn drive(w: &mut math::Worker, s: &MathSettings) -> usize {
+/// is ready; every job must succeed, and exactly `due` jobs must run. A pass
+/// that met the database's own failure (a statement out of its time, a lost
+/// connection) admits less than is due and then looks like a chain with
+/// nothing to do: it fails here, naming the failure, and so does any other
+/// count, naming what the passes skipped.
+fn drive(w: &mut math::Worker, s: &MathSettings, due: usize) {
     let mut ran = 0;
+    let mut skipped = vec![];
     loop {
         let report = w.admit(s).unwrap();
         assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(
+            report.database.is_none(),
+            "an admission pass met the database's failure {:?} with {ran} of {due} jobs run; \
+             skipped: {skipped:?}",
+            report.database
+        );
+        for a in &report.acted {
+            if let math::admission::Outcome::Skipped(why) = &a.outcome {
+                skipped.push(format!("{} of {}: {why}", a.kind.name(), a.zid));
+            }
+        }
         let mut any = false;
         while let Pass::Ran { outcome, job_id } = w.pass().unwrap() {
             assert_eq!(outcome, Outcome::Succeeded, "job {job_id}");
@@ -335,7 +371,8 @@ fn drive(w: &mut math::Worker, s: &MathSettings) -> usize {
             ran += 1;
         }
         if report.admitted().is_empty() && !any {
-            return ran;
+            assert_eq!(ran, due, "jobs run; skipped: {skipped:?}");
+            return;
         }
     }
 }
@@ -470,8 +507,9 @@ impl Replay {
                 r.order_key,
             )
             .unwrap();
+            assert_eq!(carried.past(r.order_key).recent, counted.past.recent);
             assert_eq!(
-                carried.past(r.order_key),
+                observe::chain_past(&r, r.order_key),
                 counted.past,
                 "tick {}: {}",
                 r.order_key,
@@ -495,7 +533,7 @@ impl Replay {
     fn update(&mut self, tick: usize, change: impl FnOnce(&mut Value)) -> Value {
         self.python_writes(tick, change);
         let before = self.lines.lock().unwrap().len();
-        assert_eq!(drive(&mut self.w, &settings(&[ZID])), 3, "update {tick}");
+        drive(&mut self.w, &settings(&[ZID]), 3);
         let lines = self.lines.lock().unwrap();
         assert_eq!(lines.len(), before + 1, "one line per update: {tick}");
         let text = lines.last().unwrap();
@@ -686,7 +724,7 @@ impl Replay {
     fn follow(&mut self, u: usize) -> Value {
         self.engine_writes(u);
         let before = self.lines.lock().unwrap().len();
-        assert_eq!(drive(&mut self.w, &settings(&[ZID])), 3, "update {u}");
+        drive(&mut self.w, &settings(&[ZID]), 3);
         let lines = self.lines.lock().unwrap();
         assert_eq!(lines.len(), before + 1, "one line per update: {u}");
         let line: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
@@ -937,27 +975,70 @@ fn a_changed_document_in_the_window_differs_in_window_when_the_reason_explains_t
     seeded(&r.update(5, swap_two_columns), "differs", &["column_order"]);
 }
 
+/// The fields the reason `alternatives_unseeded` explains, by itself or
+/// through the groups.
+const BY_THE_GROUPS: [&str; 4] = ["k", "groups", "group_centers", "repness"];
+
+/// A line of a chain seeded after updates passed over, after its seed: only
+/// `alternatives_unseeded` holds. A difference it explains (k, the groups,
+/// their centres, the representativeness through them) is `differs_in_window`
+/// and not judged; any other difference (the PCA, the base clusters, the
+/// in-conversation set) is `differs` and judged; agreement is not judged.
+fn after_a_completed_seed(line: &Value) {
+    assert_eq!(
+        names(line, "window_reasons"),
+        ["alternatives_unseeded"],
+        "{line}"
+    );
+    assert_ne!(line["updates_since_seed"], 0, "{line}");
+    let unexplained = names(line, "unexplained");
+    if names(line, "differing").is_empty() {
+        assert_eq!(line["verdict"], "agrees", "{line}");
+        assert_eq!(line["judged"], 0, "{line}");
+    } else if unexplained.is_empty() {
+        assert_eq!(line["verdict"], "differs_in_window", "{line}");
+        assert_eq!(line["judged"], 0, "{line}");
+    } else {
+        assert_eq!(line["verdict"], "differs", "{line}");
+        assert_eq!(line["judged"], 1, "{line}");
+        assert!(
+            unexplained
+                .iter()
+                .all(|f| !BY_THE_GROUPS[..3].contains(&f.as_str())),
+            "{line}"
+        );
+    }
+}
+
 /// Python's update 3 is written and passed over (a surge: update 4 is there
 /// when the worker looks). Python's k-means stepped there and the chain's did
 /// not, so the chain does not go on: it is superseded as parted, and update 4
-/// is a new chain's first, from Python's document of update 4. Its line and
-/// those of the four after it say so; no update is counted as passed over by
-/// a chain, because none goes on past one; and past the window nothing is
-/// excused.
+/// is a new chain's first: Python's document of update 4, stored intact as the
+/// PCA and k-means results (nothing is computed for it, and no older
+/// component is bound). Its line says `seed`, never agreement. The chain
+/// computes from update 5 on, from exactly Python's state of update 4 for the
+/// PCA and the base clusters, so no window follows the seed; what the
+/// document does not hold (the groupings of the k not chosen, the smoother's
+/// count) is named on every line of the k-means chain.
 #[test]
-fn an_update_passed_over_seeds_the_chains_again_and_is_a_reason_for_their_window_only() {
+fn an_update_passed_over_seeds_the_chains_again_from_pythons_finished_result() {
     let mut r = Replay::new(KSWITCH);
     let before = r.run(1, 2);
     r.python_writes(3, |_| {});
     let line = r.update(4, |_| {});
-    assert_eq!(line["skipped_updates"], 0);
+    assert_eq!(line["skipped_updates"], 1, "{line}");
     assert_eq!(line["skipped_since_seed"], 0);
     assert_eq!(line["updates_since_seed"], 0);
     assert_eq!(
         names(&line, "window_reasons"),
-        ["reseeded_parted", "skipped_updates"]
+        [
+            "reseeded_parted",
+            "skipped_updates",
+            "alternatives_unseeded"
+        ]
     );
-    assert_eq!(line["verdict"], "agrees_at_seed", "{line}");
+    assert_eq!(line["verdict"], "seed", "{line}");
+    assert_eq!(line["judged"], 0, "{line}");
     assert_ne!(line["chain"], before[0]["chain"], "a new chain: {line}");
     assert_eq!(line["first_chain"], before[0]["chain"], "{line}");
     let old: Uuid = before[0]["chain"].as_str().unwrap().parse().unwrap();
@@ -971,36 +1052,49 @@ fn an_update_passed_over_seeds_the_chains_again_and_is_a_reason_for_their_window
             )
         )
     );
-    // The new chain follows Python's column order from its seed on.
-    let window = r.run(5, 8);
-    window.iter().for_each(unequal_is_expected);
-    for line in &window {
-        assert_eq!(line["chain"], window[0]["chain"], "{line}");
+    // What is stored at the seed: Python's document of update 4, intact, in
+    // the stored forms every result has, with the facts every result has.
+    let seed = seed_from_document(&r.documents[3]).unwrap();
+    for kind in [MathKind::Pca, MathKind::Kmeans] {
+        let (m, record) = r.db.bound(kind, 4);
+        assert!(m.completes_a_seed(), "{kind:?}");
+        assert_eq!((m.skipped_updates, m.reseed), (1, Some(Reseed::Parted)));
+        assert_eq!(m.pca_start, None, "{kind:?}");
+        assert!(record.seed_sha256.is_some() && record.previous.is_none());
+    }
+    let (m, _) = r.db.bound(MathKind::Repness, 4);
+    assert!(!m.completes_a_seed());
+    let pca = r.db.result(MathKind::Pca, 4);
+    assert_eq!(read_pca(&pca.output).unwrap().pca, seed.pca.pca);
+    assert_eq!(pca.facts["skipped_updates"], 1);
+    assert_eq!(pca.facts["reseed"], "parted");
+    assert_eq!(pca.facts.get(observe::ALTERNATIVES_UNSEEDED), None);
+    let kmeans = r.db.result(MathKind::Kmeans, 4);
+    assert_eq!(read_kmeans(&kmeans.output).unwrap(), seed.kmeans);
+    assert_eq!(kmeans.facts[observe::ALTERNATIVES_UNSEEDED], true);
+    // The chain computes from update 5 on: no window, the reason on every line.
+    let after = r.run(5, 10);
+    for line in &after {
+        assert_eq!(line["chain"], after[0]["chain"], "{line}");
         assert_eq!(line["skipped_since_seed"], 0, "{line}");
+        after_a_completed_seed(line);
+        let kmeans =
+            r.db.result(MathKind::Kmeans, line["math_tick"].as_i64().unwrap());
+        assert_eq!(kmeans.facts[observe::ALTERNATIVES_UNSEEDED], true);
+    }
+    for line in &after[..4] {
         assert_eq!(line["column_order_equal"], true, "{line}");
         assert_eq!(line["base_clusters_equal"], true, "{line}");
+        assert_eq!(line["pca_comps_equal"], true, "{line}");
     }
-    // What a seed cannot take from a document, pinned as it is: Python
-    // chooses k = 3 from update 6, from a grouping for k = 3 it has carried
-    // since its first update. A document holds only the groups of the chosen
-    // k, so the new chain's grouping for k = 3 began at update 4, and it still
-    // chooses 2 one update past its window, where nothing excuses it. (The
-    // chain that went on past update 3 took the new k one update after
-    // Python and agreed from there.)
-    let line = r.update(9, |_| {});
-    assert_eq!(names(&line, "window_reasons"), Vec::<String>::new());
-    assert_eq!((&line["k_python"], &line["k_rust"]), (&json!(3), &json!(2)));
-    assert_eq!(line["verdict"], "differs", "{line}");
-    assert_eq!(names(&line, "unexplained"), ["k", "groups", "repness"]);
-    assert_eq!(line["judged"], 1, "{line}");
 }
 
 /// A conversation that Python updates faster than its chains follow: every
 /// second update is written and passed over. The next admission seeds again
 /// (an update was passed over; at 5, 7 and 9 the row order had parted too),
-/// so no chain gets past its first update: each line starts from Python's
-/// own document, never says `agrees` and is never judged, and the
-/// conversation is many chains under one `first_chain`.
+/// so no chain gets past its first update: each line is Python's own
+/// document of its update, stored intact, says `seed` and is never judged,
+/// and the conversation is many chains under one `first_chain`.
 #[test]
 fn a_conversation_updated_in_bursts_is_never_judged_and_is_one_conversation_in_the_lines() {
     let mut r = Replay::new(KSWITCH);
@@ -1012,15 +1106,18 @@ fn a_conversation_updated_in_bursts_is_never_judged_and_is_one_conversation_in_t
         r.python_writes(tick - 1, |_| {});
         let line = r.update(tick, |_| {});
         assert_eq!(line["updates_since_seed"], 0, "{line}");
-        assert_eq!(line["skipped_updates"], 0, "{line}");
-        // The new chain's start vectors are two updates old.
+        assert_eq!(line["skipped_updates"], 1, "{line}");
         assert_eq!(
             names(&line, "window_reasons"),
-            ["reseeded_parted", "skipped_updates"],
+            [
+                "reseeded_parted",
+                "skipped_updates",
+                "alternatives_unseeded"
+            ],
             "{line}"
         );
-        // Everything is equal, and everything it is equal to was given.
-        assert_eq!(line["verdict"], "agrees_at_seed", "{line}");
+        // Everything is equal, and everything it is equal to is a copy.
+        assert_eq!(line["verdict"], "seed", "{line}");
         assert_eq!(line["judged"], 0, "{line}");
         assert_eq!(line["first_chain"], conversation, "{line}");
         assert!(!chains.contains(&line["chain"]), "a new chain: {line}");
@@ -1054,8 +1151,11 @@ fn leave_out(doc: &mut Value, pid: &Value) {
 
 /// An update passed over cannot change who is in conversation once there were
 /// seven comments and fifteen participants in at the chain's first update, as
-/// here: Python's set one participant short after one is a difference, and
-/// neither the update passed over nor the new seed after it excuses it.
+/// here. The seed after it is Python's document as written, one participant
+/// short (so the seed's own line agrees on the set: it is a copy); at the next
+/// update Python's set is still one short where the chain's, computed from
+/// the votes, is not: a difference that neither the update passed over nor
+/// the reason the seed leaves (`alternatives_unseeded`) explains, judged.
 #[test]
 fn an_update_passed_over_does_not_excuse_the_in_conversation_set_here() {
     let mut r = Replay::new(KSWITCH);
@@ -1076,12 +1176,23 @@ fn an_update_passed_over_does_not_excuse_the_in_conversation_set_here() {
     assert_eq!(line["updates_since_seed"], 0, "seeded again: {line}");
     assert_eq!(
         names(&line, "window_reasons"),
-        ["reseeded_parted", "skipped_updates"],
+        [
+            "reseeded_parted",
+            "skipped_updates",
+            "alternatives_unseeded"
+        ],
         "{line}"
     );
+    assert_eq!(
+        line["in_conv_equal"], true,
+        "the seed is the document: {line}"
+    );
+    let line = r.update(4, |doc| leave_out(doc, &new));
     assert_eq!(line["participants_in_one_in_conv_only"], 1, "{line}");
     assert_eq!(line["verdict"], "differs", "{line}");
     assert!(names(&line, "unexplained").contains(&"in_conv".to_owned()));
+    assert_eq!(names(&line, "window_reasons"), ["alternatives_unseeded"]);
+    assert_eq!(line["judged"], 1, "{line}");
 }
 
 /// Stands between the worker and the database, passing everything on. Once
@@ -1530,7 +1641,7 @@ fn carried_chain_past_equals_the_counted_one_with_pca_ahead_of_representativenes
     assert_eq!(r.db.count(&of("math_pca")), 5);
     assert_eq!(r.db.count(&of("math_repness")), 2);
     let before = r.lines.lock().unwrap().len();
-    drive(&mut r.w, &s);
+    drive(&mut r.w, &s, 5);
     let lines: Vec<Value> = r.lines.lock().unwrap()[before..]
         .iter()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -1659,7 +1770,7 @@ fn a_representativeness_job_reading_a_pca_result_of_a_replaced_chain_selects_tha
     ));
     assert_eq!(active, 0, "the PCA chain of update 5 was replaced");
     let before = r.lines.lock().unwrap().len();
-    drive(&mut r.w, &s);
+    drive(&mut r.w, &s, 3);
     let lines: Vec<Value> = r.lines.lock().unwrap()[before..]
         .iter()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -2269,8 +2380,8 @@ fn a_kmeans_chain_alone_without_a_whole_history_is_seeded_again_under_its_key() 
 /// The PCA of updates 4 and 5 runs before the k-means of update 4 is
 /// admitted, so the k-means chain has no job for update 4. It does not go on
 /// from update 3 to update 5: it alone is seeded again at update 5, as
-/// parted, under the same key, from Python's document of update 5; the PCA
-/// chain, which passed over nothing, continues.
+/// parted, under the same key: its result is Python's document of update 5,
+/// stored intact. The PCA chain, which passed over nothing, continues.
 #[test]
 fn a_kmeans_chain_that_would_pass_over_an_update_is_seeded_again_under_its_key() {
     let mut r = Replay::new(KSWITCH);
@@ -2305,11 +2416,8 @@ fn a_kmeans_chain_that_would_pass_over_an_update_is_seeded_again_under_its_key()
         );
     }
     let before = r.lines.lock().unwrap().len();
-    assert_eq!(
-        drive(&mut r.w, &s),
-        2,
-        "the k-means of update 5 and its representativeness"
-    );
+    // The k-means of update 5 and its representativeness.
+    drive(&mut r.w, &s, 2);
     let lines: Vec<Value> = r.lines.lock().unwrap()[before..]
         .iter()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -2318,9 +2426,18 @@ fn a_kmeans_chain_that_would_pass_over_an_update_is_seeded_again_under_its_key()
     let line = &lines[0];
     assert_eq!(line["math_tick"], 5, "{line}");
     unequal_is_expected(line);
-    assert_eq!(names(line, "window_reasons"), ["reseeded_parted"], "{line}");
+    assert_eq!(
+        names(line, "window_reasons"),
+        [
+            "reseeded_parted",
+            "skipped_updates",
+            "alternatives_unseeded"
+        ],
+        "{line}"
+    );
+    assert_eq!(line["verdict"], "seed", "{line}");
     assert_eq!(line["updates_since_seed"], 0, "{line}");
-    assert_eq!(line["skipped_updates"], 0, "{line}");
+    assert_eq!(line["skipped_updates"], 1, "{line}");
     assert_eq!(line["skipped_since_seed"], 0, "{line}");
     let pca_5 = r.db.result(MathKind::Pca, 5);
     assert_eq!(pca_5.root_job_id, pca.root_job_id);
@@ -2329,7 +2446,14 @@ fn a_kmeans_chain_that_would_pass_over_an_update_is_seeded_again_under_its_key()
     assert_ne!(kmeans_5.root_job_id, kmeans.root_job_id);
     assert_eq!(kmeans_5.chain_key, kmeans.chain_key, "the same key");
     assert_eq!(kmeans_5.facts["reseed"], "parted");
-    assert_eq!(kmeans_5.facts["skipped_updates"], 0);
+    assert_eq!(kmeans_5.facts["skipped_updates"], 1);
+    assert_eq!(kmeans_5.facts[observe::ALTERNATIVES_UNSEEDED], true);
+    assert_eq!(
+        read_kmeans(&kmeans_5.output).unwrap(),
+        seed_from_document(&r.documents[4]).unwrap().kmeans
+    );
+    let (m, _) = r.db.bound(MathKind::Kmeans, 5);
+    assert!(m.completes_a_seed());
     assert_eq!(
         chain_state(&mut r.db, kmeans.root_job_id),
         (
@@ -2349,6 +2473,376 @@ fn a_kmeans_chain_that_would_pass_over_an_update_is_seeded_again_under_its_key()
     let line = r.update(6, |_| {});
     assert_eq!(line["updates_since_seed"], 1, "{line}");
     assert_eq!(line["chain"], lines[0]["chain"], "{line}");
+    after_a_completed_seed(&line);
+}
+
+/// Update `tick`'s PCA alone, through a worker of its own, so that no pass
+/// admits a k-means or representativeness job on its way.
+fn pca_alone(r: &mut Replay, tick: usize) {
+    pca_alone_by(r, tick, |r, t| r.python_writes(t, |_| {}));
+}
+
+/// The same, with Python writing update `tick` by `write`.
+fn pca_alone_by(r: &mut Replay, tick: usize, write: fn(&mut Replay, usize)) {
+    let s = settings(&[ZID]);
+    let mut login = r.db.login();
+    let mut ahead = r.db.worker_with("math_pca", Steps::built());
+    write(r, tick);
+    let pca_due = due::due(&mut login, &s)
+        .unwrap()
+        .due
+        .into_iter()
+        .find(|d| d.view.kind == MathKind::Pca)
+        .unwrap();
+    math::admission::act(&mut login, &s, &pca_due).unwrap();
+    assert!(
+        matches!(
+            ahead.pass().unwrap(),
+            Pass::Ran {
+                outcome: Outcome::Succeeded,
+                ..
+            }
+        ),
+        "PCA of update {tick}"
+    );
+}
+
+/// Python writes update `at` - 1 while the k-means job of update `at` - 2 is
+/// claimed and not finished, and the chains are seeded again at `at` (the
+/// update `at` - 1 passed over): update `at` - 2's PCA runs alone, its
+/// k-means is claimed by a second worker, update `at`'s PCA runs alone (a new
+/// chain), its k-means is admitted and claimed, then the first k-means job
+/// finishes, then the new one, then the representativeness of `at`. Python
+/// writes each update by `write`.
+fn a_seed_after_a_gap_with_a_kmeans_job_in_flight(
+    r: &mut Replay,
+    at: usize,
+    write: fn(&mut Replay, usize),
+) {
+    let s = settings(&[ZID]);
+    pca_alone_by(r, at - 2, write);
+    assert_eq!(r.w.admit(&s).unwrap().admitted().len(), 1);
+    let mut second = r.db.worker_with("math_kmeans", Steps::built());
+    let lease = second.claim().unwrap().unwrap();
+    write(r, at - 1);
+    pca_alone_by(r, at, write);
+    assert_eq!(r.w.admit(&s).unwrap().admitted().len(), 1);
+    let last = r.w.claim().unwrap().unwrap();
+    assert_eq!(second.run_claimed(&lease).unwrap(), Outcome::Succeeded);
+    assert_eq!(r.w.run_claimed(&last).unwrap(), Outcome::Succeeded);
+    drive(&mut r.w, &s, 1);
+    for kind in [MathKind::Pca, MathKind::Kmeans] {
+        let (m, _) = r.db.bound(kind, at as i64);
+        assert!(m.completes_a_seed(), "{kind:?} at {at}");
+    }
+}
+
+/// The k-means result of update `tick`: its silhouettes and smoother.
+fn kmeans_state_at(r: &mut Replay, tick: i64) -> polis_pca_kmeans::kmeans::KmeansOutput {
+    polis_pca_kmeans::state::read_kmeans(&r.db.result(MathKind::Kmeans, tick).output).unwrap()
+}
+
+/// A k-means job of update 2 in flight when update 3 is passed over and the
+/// chains are seeded again at update 4 (the public vw export): update 4's
+/// PCA and k-means results are Python's document of update 4, which holds
+/// neither the smoother's count nor the groupings of the k not chosen.
+/// Python, and the chain that followed every update, choose k = 3 from
+/// update 6. What the seeded chain chooses after that, and that its
+/// difference lasts past any window, is pinned here as it is; whatever it
+/// is, each line after the seed names `alternatives_unseeded`, a difference
+/// in k and the groups is not judged, and a difference in any other field
+/// (the PCA, the base clusters) is judged `differs` (on the build that ran
+/// this update again from older components, the PCA's components differed
+/// at update 10 and that line was not judged).
+#[test]
+fn a_seed_after_a_gap_with_a_kmeans_job_in_flight_judges_what_the_groups_do_not_explain() {
+    let mut straight = Replay::new(KSWITCH);
+    for tick in 1..=10 {
+        straight.update(tick, |_| {});
+    }
+    let mut r = Replay::new(KSWITCH);
+    r.update(1, |_| {});
+    r.cut = true;
+    let before = r.lines.lock().unwrap().len();
+    a_seed_after_a_gap_with_a_kmeans_job_in_flight(&mut r, 4, |r, t| r.python_writes(t, |_| {}));
+    let line: Value = serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap();
+    assert_eq!(line["math_tick"], 4, "{line}");
+    assert_eq!(line["verdict"], "seed", "{line}");
+    let seeded = kmeans_state_at(&mut r, 4);
+    assert_eq!(seeded, seed_from_document(&r.documents[3]).unwrap().kmeans);
+    for tick in 5..=10 {
+        let line = r.update(tick, |_| {});
+        let (seeded, warm) = (
+            kmeans_state_at(&mut r, tick as i64),
+            kmeans_state_at(&mut straight, tick as i64),
+        );
+        println!(
+            "update {tick}: k rust {:?} python {} warm {:?}; best {:?}/{:?}; {} {} judged {}",
+            seeded.chosen_k,
+            line["k_python"],
+            warm.chosen_k,
+            seeded.state.smoother.last_k,
+            warm.state.smoother.last_k,
+            line["verdict"],
+            line["differing"],
+            line["judged"]
+        );
+        after_a_completed_seed(&line);
+    }
+}
+
+/// The stepped biodiversity recording followed from update 34, with update
+/// 36's k-means job in flight when update 37 is passed over, so the chains
+/// are seeded again at 38 from Python's document of update 38. On the build
+/// that ran update 38 again, one participant sat in another base cluster at
+/// updates 43 and 44 and those lines were not judged; here each line of the
+/// seeded chain is held to the rule: a difference in the base clusters, if
+/// any, is `differs` and judged.
+#[test]
+fn a_stepped_seed_after_a_gap_with_a_kmeans_job_in_flight_judges_the_base_clusters() {
+    let mut r = Replay::stepped();
+    r.follow(34);
+    r.follow(35);
+    r.cut = true;
+    let before = r.lines.lock().unwrap().len();
+    a_seed_after_a_gap_with_a_kmeans_job_in_flight(&mut r, 38, |r, u| r.engine_writes(u));
+    let seed: Value = serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap();
+    assert_eq!(seed["math_tick"], 38, "{seed}");
+    assert_eq!(seed["verdict"], "seed", "{seed}");
+    for u in 39..=50 {
+        let line = r.follow(u);
+        println!(
+            "update {u}: {} judged {} reasons {} differing {} unexplained {}",
+            line["verdict"],
+            line["judged"],
+            line["window_reasons"],
+            line["differing"],
+            line["unexplained"]
+        );
+        if line["chain"] != seed["chain"] {
+            // Seeded again (the orders part, no update passed over): an
+            // ordinary seed and its window, as before.
+            assert_ne!(line["verdict"], "seed", "{line}");
+            continue;
+        }
+        after_a_completed_seed(&line);
+    }
+}
+
+/// Keep-one retention passes until they have nothing more to do; the
+/// results then held, as (kind, update).
+fn keep_one(login: &mut Client, su: &mut Client, state: &mut RetentionState) -> Vec<(String, i64)> {
+    let policy = PassPolicy::new(KeepResults::Newest(NonZeroUsize::new(1).unwrap()));
+    let mut pace = Pace::none();
+    for _ in 0..8 {
+        let (rep, _) = run_pass_paced(login, ENV, LABEL, ZID, policy, state, &mut pace).unwrap();
+        if !rep.more_work() {
+            break;
+        }
+    }
+    su.query(
+        "SELECT c.kind, r.order_key FROM math_job_results r JOIN math_job_chains c
+         ON c.env=r.env AND c.root_job_id=r.root_job_id
+         WHERE r.env=$1 AND r.zid=$2 ORDER BY 1, 2",
+        &[&ENV, &ZID],
+    )
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect()
+}
+
+fn held(kinds: &[(&str, i64)]) -> Vec<(String, i64)> {
+    kinds.iter().map(|(k, t)| ((*k).to_owned(), *t)).collect()
+}
+
+/// A k-means job claimed and not finished when Python writes an update the
+/// chains pass over: the PCA chain is seeded again at the update after it,
+/// and the k-means chain under it replaces the chain whose job is in flight.
+/// The new chain's first jobs store Python's document of that update; keep-one
+/// holds one result per kind, the in-flight job's once it finishes, and no
+/// older one of the replaced chain.
+#[test]
+fn a_kmeans_job_in_flight_when_its_chain_is_replaced_leaves_one_result_per_kind() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 3);
+    r.cut = true;
+    let s = settings(&[ZID]);
+    pca_alone(&mut r, 4);
+    assert_eq!(r.w.admit(&s).unwrap().admitted().len(), 1);
+    let mut second = r.db.worker_with("math_kmeans", Steps::built());
+    let lease = second.claim().unwrap().unwrap();
+    let middle = store::job_context(&mut r.db.login(), &lease)
+        .unwrap()
+        .unwrap()
+        .root_job_id();
+    r.python_writes(5, |_| {});
+    pca_alone(&mut r, 6);
+    let report = r.w.admit(&s).unwrap();
+    assert_eq!(report.admitted().len(), 1, "{report:?}");
+    assert_eq!(chain_state(&mut r.db, middle).0, "superseded");
+    let last = r.w.claim().unwrap().unwrap();
+    let m = Manifest::parse(
+        store::job_context(&mut r.db.login(), &last)
+            .unwrap()
+            .unwrap()
+            .manifest(),
+    )
+    .unwrap();
+    assert!(m.completes_a_seed());
+    assert_eq!(second.run_claimed(&lease).unwrap(), Outcome::Succeeded);
+    let mut login = r.db.login();
+    let mut state = RetentionState::default();
+    assert_eq!(
+        keep_one(&mut login, &mut r.db.su, &mut state),
+        held(&[("math_kmeans", 4), ("math_pca", 6), ("math_repness", 3)]),
+        "one result per kind with update 6's k-means pending"
+    );
+    assert_eq!(r.w.run_claimed(&last).unwrap(), Outcome::Succeeded);
+    assert_eq!(
+        keep_one(&mut login, &mut r.db.su, &mut state),
+        held(&[("math_kmeans", 6), ("math_pca", 6), ("math_repness", 3)])
+    );
+    drive(&mut r.w, &s, 1);
+    assert_eq!(
+        keep_one(&mut login, &mut r.db.su, &mut state),
+        held(&[("math_kmeans", 6), ("math_pca", 6), ("math_repness", 6)])
+    );
+}
+
+/// The replay's driver, when an admission pass meets the database's own
+/// failure: every k-means admission is refused with SQLSTATE 57014 (a
+/// statement cancelled, made up here by a trigger), so the pass admits the
+/// PCA and nothing after it. The driver fails, naming the failure, instead of
+/// returning one job where three are due; without the failure the two left
+/// run.
+#[test]
+fn a_pass_that_meets_the_databases_failure_fails_the_replays_driver() {
+    let mut r = Replay::new(KSWITCH);
+    let s = settings(&[ZID]);
+    r.db.su
+        .batch_execute(
+            "CREATE FUNCTION made_up_cancel() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+               IF EXISTS (SELECT 1 FROM math_job_chains WHERE env=NEW.env
+                 AND root_job_id=NEW.root_job_id AND kind='math_kmeans')
+               THEN RAISE EXCEPTION 'made up' USING ERRCODE='57014'; END IF;
+               RETURN NEW; END $$;
+             CREATE TRIGGER made_up_cancel BEFORE INSERT ON math_job_admissions
+               FOR EACH ROW EXECUTE FUNCTION made_up_cancel();",
+        )
+        .unwrap();
+    r.python_writes(1, |_| {});
+    let w = &mut r.w;
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(w, &s, 3)))
+        .expect_err("one job of three ran and the driver went on");
+    let said = failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(said.contains("57014"), "{said}");
+    r.db.su
+        .batch_execute("DROP TRIGGER made_up_cancel ON math_job_admissions")
+        .unwrap();
+    drive(&mut r.w, &s, 2);
+}
+
+/// Keep-one retention after every admission and every job, over the first 70
+/// stepped biodiversity updates with every seventh passed over (each a new
+/// seed whose first jobs store Python's document, binding no older result):
+/// every job succeeds, and the results held for the conversation are one per
+/// kind for the active chains, and the newest result of a kind's superseded
+/// chain only until the chain replacing it has stored one (four at most at
+/// any moment of this replay). Once each update is done, the three active
+/// chains' newest results are all that is left.
+#[test]
+fn keep_one_retention_over_70_updates_with_new_seeds_holds_one_result_per_kind() {
+    let mut r = Replay::stepped();
+    let s = settings(&[ZID]);
+    let mut login = r.db.login();
+    let mut state = RetentionState::default();
+    let policy = PassPolicy::new(KeepResults::Newest(NonZeroUsize::new(1).unwrap()));
+    let mut retain = |login: &mut Client, su: &mut Client| -> i64 {
+        let mut pace = Pace::none();
+        for _ in 0..8 {
+            let (rep, _) =
+                run_pass_paced(login, ENV, LABEL, ZID, policy, &mut state, &mut pace).unwrap();
+            if !rep.more_work() {
+                break;
+            }
+        }
+        su.query_one(
+            "SELECT count(*) FROM math_job_results WHERE env=$1 AND zid=$2",
+            &[&ENV, &ZID],
+        )
+        .unwrap()
+        .get(0)
+    };
+    let (mut most, mut seeds) = (0, 0);
+    for u in 0..70 {
+        if u % 7 == 6 {
+            r.engine_writes(u);
+            continue;
+        }
+        r.engine_writes(u);
+        loop {
+            let report = r.w.admit(&s).unwrap();
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            most = most.max(retain(&mut login, &mut r.db.su));
+            let mut any = false;
+            while let Pass::Ran { outcome, job_id } = r.w.pass().unwrap() {
+                assert_eq!(outcome, Outcome::Succeeded, "update {u}: job {job_id}");
+                any = true;
+                most = most.max(retain(&mut login, &mut r.db.su));
+            }
+            if report.admitted().is_empty() && !any {
+                break;
+            }
+        }
+        let held = retain(&mut login, &mut r.db.su);
+        assert_eq!(held, 3, "update {u}: one result per kind");
+        if u > 0 && u % 7 == 0 {
+            for kind in [MathKind::Pca, MathKind::Kmeans] {
+                let (m, _) = r.db.bound(kind, u as i64);
+                assert!(m.reseed.is_some(), "update {u}");
+                assert!(m.completes_a_seed(), "update {u}");
+                assert_eq!(m.pca_start, None, "update {u}");
+            }
+            seeds += 1;
+        }
+    }
+    assert_eq!(seeds, 9);
+    assert!(most <= 4, "at most {most} results held at once");
+    println!("most results held at once: {most}");
+}
+
+/// The stepped biodiversity recording followed from update 36, every update
+/// taken: the row orders part at 38 and the chains are seeded again there as
+/// "parted" with no update passed over. That seed is not one completed after
+/// a gap: it runs its update as before (its PCA starts from the superseded
+/// chain's components), counts no update passed over, and its k-means chain
+/// carries no `alternatives_unseeded`.
+#[test]
+fn a_seed_where_the_row_orders_part_with_no_update_passed_over_runs_its_update() {
+    let mut r = Replay::stepped();
+    for u in 36..=45 {
+        r.follow(u);
+    }
+    let pca = r.db.bound(MathKind::Pca, 38).0;
+    assert_eq!(pca.reseed, Some(Reseed::Parted), "the orders part at 38");
+    assert!(pca.pca_start.is_some());
+    assert_eq!(pca.skipped_updates, 0);
+    assert!(!pca.completes_a_seed());
+    let kmeans = r.db.bound(MathKind::Kmeans, 38).0;
+    assert_eq!(kmeans.reseed, Some(Reseed::Parted));
+    assert!(!kmeans.completes_a_seed());
+    for u in 36..=45 {
+        let facts = r.db.result(MathKind::Kmeans, u).facts;
+        assert_eq!(
+            facts.get(observe::ALTERNATIVES_UNSEEDED),
+            None,
+            "update {u}"
+        );
+    }
 }
 
 /// Two workers read the same newest result without a whole history and both
@@ -2399,7 +2893,7 @@ fn two_workers_seeding_the_same_chain_again_admit_one_root() {
     ));
     assert_eq!(roots, 1);
     assert_eq!(chain_state(&mut r.db, old).0, "superseded");
-    drive(&mut r.w, &s);
+    drive(&mut r.w, &s, 3);
     let new = r.db.result(MathKind::Pca, 4).root_job_id;
     assert_ne!(new, old);
     r.update(5, |_| {});
@@ -2442,10 +2936,11 @@ fn told(passed_over: &[usize], lines: &[Value]) -> String {
     let judged = lines.iter().filter(|l| l["judged"] == 1).count();
     format!(
         "passed over {passed_over:?}: {} lines, {judged} judged, {} agrees, {} agrees_at_seed, \
-         {} differs_in_window, differs at {:?}, of them judged {:?}",
+         {} seed, {} differs_in_window, differs at {:?}, of them judged {:?}",
         lines.len(),
         count("agrees"),
         count("agrees_at_seed"),
+        count("seed"),
         count("differs_in_window"),
         differs_at(lines, false),
         differs_at(lines, true),
@@ -2492,100 +2987,118 @@ fn each_single_update_passed_over() -> Vec<(usize, Vec<Value>)> {
     done
 }
 
-/// Update 26 is passed over and every other update is followed. Python's
-/// k-means took a step there that the chains did not (a 100th base cluster,
-/// split off with no new participant), so the chains do not go on from their
-/// own state: at update 27 they are seeded again from Python's document of
-/// that update, as "parted". No line differs; the window after the new seed
-/// says why it is not counted; past it every line agrees and is counted.
-/// Before chains were seeded again there, the base clusters were other than
-/// Python's at every update from 27 to 104, and the 73 lines from 32 on said
-/// `differs` and were counted.
-#[test]
-fn update_26_passed_over_seeds_the_chains_again_at_27_and_no_line_differs() {
-    let lines = stepped_with(&[26]);
-    println!("{}", told(&[26], &lines));
-    for line in lines.iter().filter(|l| l["judged"] != 1) {
-        println!(
-            "update {}: {} {} differing {} since seed {}",
-            line["math_tick"],
-            line["verdict"],
-            line["window_reasons"],
-            line["differing"],
-            line["updates_since_seed"],
-        );
-    }
-    assert_eq!(lines.len(), 104);
-    assert_eq!(differs_at(&lines, false), Vec::<i64>::new());
-    // The seed at 27 lists the participants in conversation; the places it
-    // gives the others part from Python's at update 45, where the rule
-    // that was already there seeds the chains once more, for the order.
-    let seeds = [0, 27, 45];
-    for line in &lines {
-        let u = line["math_tick"].as_i64().unwrap();
-        let seed = *seeds.iter().rfind(|s| **s <= u).unwrap();
-        let at = |update: i64| &lines[(update - i64::from(update > 26)) as usize];
-        assert_eq!(line["first_chain"], lines[0]["chain"], "{line}");
-        for other in seeds {
-            assert_eq!(line["chain"] == at(other)["chain"], other == seed, "{line}");
-        }
-        assert_eq!(line["updates_since_seed"], u - seed, "{line}");
-        // No chain goes on past an update it has no job for.
-        assert_eq!(line["skipped_updates"], 0, "{line}");
-        assert_eq!(line["skipped_since_seed"], 0, "{line}");
-        let reasons = names(line, "window_reasons");
-        if u - seed > WINDOW as i64 {
-            assert_eq!(line["verdict"], "agrees", "update {u}: {line}");
-            assert_eq!(line["judged"], 1, "update {u}: {line}");
-            continue;
-        }
-        assert_eq!(line["judged"], 0, "update {u}: {line}");
-        match seed {
-            0 => assert_eq!(reasons, ["seeded"], "update {u}"),
-            // The new PCA chain's start vectors are two updates old.
-            27 => assert_eq!(
-                reasons,
-                ["reseeded_parted", "skipped_updates"],
-                "update {u}"
-            ),
-            _ => assert_eq!(reasons, ["reseeded_parted"], "update {u}"),
-        }
-        // Equal, the seed's own update included, but for the base clusters
-        // at the seed for the order.
-        assert_eq!(
-            line["differing"],
-            if u == 45 { "base_clusters" } else { "none" },
-            "{line}"
-        );
-    }
-    assert_eq!(lines[26]["math_tick"], 27);
-    assert_eq!(lines[26]["verdict"], "agrees_at_seed", "{}", lines[26]);
+/// The PCA and base-cluster fields of a line.
+const PCA_AND_BASES: [&str; 8] = [
+    "comments",
+    "column_order",
+    "row_order",
+    "in_conv",
+    "pca_center",
+    "pca_comps",
+    "base_clusters",
+    "base_centers",
+];
+
+/// The lines of the chain seeded at the first update after `passed_over`
+/// (its seed's line first), and the lines after it of other chains.
+fn of_the_chain_seeded_after(passed_over: usize, lines: &[Value]) -> (Vec<&Value>, Vec<&Value>) {
+    let at = lines
+        .iter()
+        .position(|l| l["math_tick"].as_i64().unwrap() > passed_over as i64)
+        .unwrap();
+    let chain = &lines[at]["chain"];
+    lines[at..].iter().partition(|l| l["chain"] == *chain)
 }
 
-/// Each single update from 1 to 104 passed over, every other one followed,
-/// pinned as it is. Before chains were seeded again after an update passed
-/// over, 20 of the 104 left lines that said `differs` and were counted, 600
-/// lines in all, and for 19 of the 20 they ran to the last update. Now 7 of
-/// the 104 do, 28 lines in all, and none runs on: passing over update 2, 3,
-/// 4 or 5 leaves them from six updates later up to update 14 (Python chooses
-/// k = 3 until then and k = 2 from update 15), and passing over update 35,
-/// 36 or 37 leaves them at updates 43 and 44 (the chains are seeded once
-/// more at 45, for the row order). So a new seed does not yet give every
-/// conversation Python's results after its window: what remains is not
-/// established here. 104 replays of 104 updates, so it is run by hand:
-/// `cargo test --release --features jobs-integration --test math_observation -- --ignored each_single_update --nocapture`.
+/// One update of the stepped biodiversity recording passed over (26, where
+/// Python's k-means took a step the chains did not, a 100th base cluster
+/// split off with no new participant, and 35, 36, 37), every other one
+/// followed. At the update after it the chains are seeded again from Python's
+/// finished result of that update: its line says `seed`. On every later line
+/// of that chain no PCA or base-cluster field differs, only
+/// `alternatives_unseeded` holds, and the lines say what the module's rule
+/// says (`after_a_completed_seed`). Every line is printed.
+#[test]
+fn single_updates_passed_over_leave_the_pca_and_base_clusters_pythons_after_the_seed() {
+    let omissions = [26, 35, 36, 37];
+    let done = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for u in omissions {
+            let done = &done;
+            s.spawn(move || {
+                let lines = stepped_with(&[u]);
+                done.lock().unwrap().push((u, lines));
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(u, _)| *u);
+    for (u, lines) in &done {
+        println!("{}", told(&[*u], lines));
+        for line in lines.iter().filter(|l| l["verdict"] != "agrees") {
+            println!(
+                "  update {}: {} judged {} reasons {} differing {} unexplained {} since seed {} k {}/{}",
+                line["math_tick"],
+                line["verdict"],
+                line["judged"],
+                line["window_reasons"],
+                line["differing"],
+                line["unexplained"],
+                line["updates_since_seed"],
+                line["k_rust"],
+                line["k_python"],
+            );
+        }
+        assert_eq!(lines.len(), 104, "update {u}");
+        let (seeded, _) = of_the_chain_seeded_after(*u, lines);
+        let seed = seeded[0];
+        assert_eq!(seed["math_tick"], *u as i64 + 1, "{seed}");
+        assert_eq!(seed["updates_since_seed"], 0, "{seed}");
+        assert_eq!(seed["skipped_updates"], 1, "{seed}");
+        assert_eq!(seed["verdict"], "seed", "{seed}");
+        for line in &seeded[1..] {
+            after_a_completed_seed(line);
+            let differing = names(line, "differing");
+            assert!(
+                differing
+                    .iter()
+                    .all(|f| !PCA_AND_BASES.contains(&f.as_str())),
+                "update {u} passed over: {line}"
+            );
+        }
+    }
+}
+
+/// Each single update from 1 to 104 passed over, every other one followed.
+/// Before chains were seeded again after an update passed over, 20 of the 104
+/// left lines that said `differs` and were counted, 600 lines in all, and for
+/// 19 of the 20 they ran to the last update. Now the update after each is a
+/// seed completed from Python's finished result, and on every line of that
+/// chain after it no PCA or base-cluster field differs and the lines follow
+/// the rule (`after_a_completed_seed`); the table of each replay is printed.
+/// 104 replays of 104 updates, so it is run by hand:
+/// `cargo test --release --features jobs-integration,graph-test-models --test math_observation -- --ignored each_single_update --nocapture`.
 #[test]
 #[ignore = "104 replays of 104 updates"]
-fn each_single_update_passed_over_leaves_no_line_that_differs_from_update_45_on() {
-    let mut differ = vec![];
+fn each_single_update_passed_over_leaves_the_pca_and_base_clusters_pythons_after_the_seed() {
+    let mut judged = vec![];
     for (u, lines) in each_single_update_passed_over() {
         println!("{}", told(&[u], &lines));
         assert_eq!(lines.len(), 104, "update {u}");
-        let at = differs_at(&lines, false);
-        assert!(at.iter().all(|t| *t < 45), "update {u}: {at:?}");
-        if !at.is_empty() {
-            differ.push(u);
+        let (seeded, _) = of_the_chain_seeded_after(u, &lines);
+        assert_eq!(seeded[0]["skipped_updates"], 1, "update {u}: {}", seeded[0]);
+        for line in &seeded[1..] {
+            after_a_completed_seed(line);
+            assert!(
+                names(line, "differing")
+                    .iter()
+                    .all(|f| !PCA_AND_BASES.contains(&f.as_str())),
+                "update {u} passed over: {line}"
+            );
+        }
+        if !differs_at(&lines, true).is_empty() {
+            judged.push(u);
         }
     }
-    assert_eq!(differ, [2, 3, 4, 5, 35, 36, 37]);
+    println!("judged differs after: {judged:?}");
 }
