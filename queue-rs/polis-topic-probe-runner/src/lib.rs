@@ -8,11 +8,15 @@
 //! a fixed `not_compared` reason, to its own standard output.
 //!
 //! It has no database client and reads no connection string, keeps no
-//! checkpoint and writes no file. See the README.
+//! checkpoint and writes no file; it takes a request directory only inside
+//! the reader's scratch, and removes it after its run whatever happened
+//! (`scratch`). See the README.
 
+pub mod interrupt;
 pub mod isolation;
 pub mod line;
 pub mod output;
 pub mod request;
 pub mod run;
+pub mod scratch;
 pub mod strict;

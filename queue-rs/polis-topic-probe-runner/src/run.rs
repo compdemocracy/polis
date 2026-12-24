@@ -8,6 +8,7 @@
 //! its scratch, when it has any) is removed by its name whatever happened,
 //! and the runner then asks the runtime whether the name is gone.
 
+use crate::interrupt;
 use crate::isolation::{self, Plan};
 use crate::line::{self, Identity};
 use crate::output::Report;
@@ -207,6 +208,7 @@ enum Ended {
     TimeLimit,
     Stdout,
     Stderr,
+    Interrupted,
 }
 
 /// Runs the program for `identity`'s request as `plan` says, and reports.
@@ -219,6 +221,9 @@ pub fn run(plan: &Plan, identity: &Identity) -> Report {
 
 fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
     let refused = |reason, detail| Report::not_compared(identity, &plan.name, reason, detail);
+    if interrupt::raised() {
+        return refused("interrupted", None);
+    }
 
     // The image's own environment: all the container may hold.
     let Some(image) = inspect(plan, "image", &plan.image) else {
@@ -261,6 +266,12 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
     });
     if let Some(setting) = setting {
         let mut report = refused("isolation_unavailable", Some(setting));
+        report.removed = container.remove();
+        return report;
+    }
+
+    if interrupt::raised() {
+        let mut report = refused("interrupted", None);
         report.removed = container.remove();
         return report;
     }
@@ -310,6 +321,8 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
             ended = Some(Ended::Stdout);
         } else if stderr_over.load(Ordering::SeqCst) {
             ended = Some(Ended::Stderr);
+        } else if interrupt::raised() {
+            ended = Some(Ended::Interrupted);
         } else if Instant::now() >= deadline {
             ended = Some(Ended::TimeLimit);
         }
@@ -361,6 +374,7 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         Some(Ended::TimeLimit) => (Some("time_limit"), None),
         Some(Ended::Stdout) => (Some("output_over_bound"), Some("stdout")),
         Some(Ended::Stderr) => (Some("output_over_bound"), Some("stderr")),
+        Some(Ended::Interrupted) => (Some("interrupted"), None),
         None if state.is_none() => (Some("runtime_failed"), Some("state")),
         // The attached client ended and the program had not.
         None if still_running => (Some("runtime_failed"), Some("attach")),

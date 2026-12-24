@@ -17,7 +17,7 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   cargo test --locked -p polis-topic-probe-reader
   export POLIS_JOBS_TEST_DATABASE_URL
   export POLIS_JOBS_TEST_PYTHON="${POLIS_JOBS_TEST_PYTHON:-python3}"
-  cargo test --locked -p polis-topic-probe-reader --features db-tests --test from_rows -- --test-threads 2
+  cargo test --locked -p polis-topic-probe-reader --features db-tests --test from_rows --test scratch -- --test-threads 2
 
   cargo metadata --format-version 1 --locked --all-features | python3 -I -c '
 import json, sys

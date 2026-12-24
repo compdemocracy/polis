@@ -28,7 +28,10 @@ string: its only dependencies are `serde` and `serde_json`
 1. Reads the request directory's `topic-compare-request.json` (strict JSON:
    a key twice in any object refuses it) for the run's identity: `env`,
    `job_id`, `run_id`, `attempt_id`. Nothing else of the directory is read
-   here; the program reads and checks it all.
+   here; the program reads and checks it all. The directory must be directly
+   inside the reader's scratch (an owner-only directory holding the mark
+   `.polis-topic-probe-scratch`); any other is misuse, and nothing is
+   touched.
 2. Asks the runtime for the image's own environment (`image inspect`). An
    image not on the host is `image_unavailable`: nothing is pulled.
 3. Creates the container (`create`) with every setting below, then reads back
@@ -44,12 +47,20 @@ string: its only dependencies are `serde` and `serde_json`
 5. Removes the container by its name whatever happened, and asks the runtime
    whether the name is gone (`removed`).
 6. Checks the line (below) and writes its own line.
+7. Removes the request directory, whatever happened (`request_cleared`),
+   and the reader's scratch with it once it holds nothing else: after the
+   last request of a reader's run, nothing of it is left on disk.
+
+A hang-up, interrupt or terminate signal at any step ends the run there: the
+container, if one was made, is removed, the request directory too, and the
+line says `interrupted`.
 
 It keeps nothing: no checkpoint, no file, no log. The line and the counts are
 held in memory; the container and its scratch go with it. Exit status 0 when
 its line is written, whatever the line says; 2 for its own misuse (an
-argument it cannot take, a directory without a readable request), with one
-line on standard error and nothing on standard output.
+argument it cannot take, a directory without a readable request, a
+directory outside the reader's scratch), with one line on standard error,
+nothing on standard output, and nothing touched.
 
 ## The container
 
@@ -112,7 +123,7 @@ One JSON object on one line, `observation` last:
 
 | Key | |
 |---|---|
-| `schema` | `polis-topic-probe-runner.line/1` |
+| `schema` | `polis-topic-probe-runner.line/2` |
 | `env`, `job_id`, `run_id`, `attempt_id` | the request's |
 | `container` | the container's name |
 | `verdict` | the program's line's, when it is relayed; else `not_compared` |
@@ -121,6 +132,7 @@ One JSON object on one line, `observation` last:
 | `exit_code`, `oom_killed` | the runtime's record of the program's end, or null |
 | `stdout_bytes`, `stderr_bytes` | what the program wrote, counted |
 | `removed` | the container is gone, by its name |
+| `request_cleared` | the request directory was removed after the run |
 | `dur_ms` | from start to the line |
 | `observation` | the program's line, byte for byte without its newline, when it is relayed; else null |
 
@@ -129,6 +141,13 @@ One JSON object on one line, `observation` last:
 ```
 cargo test --locked -p polis-topic-probe-runner
 ```
+
+`tests/simulated.rs` runs the binary against a stand-in runtime (a shell
+script that answers the runtime's command line from files and keeps a trace
+of every command), so the runner's own decisions are tested with no
+container runtime: the request directory and the scratch gone after every
+exit path that writes a line, a signal mid-run, and a directory outside the
+reader's scratch refused and left as it was.
 
 The checks of the line (the contract fixture's line, an all-`equal` line,
 `equal` beside a `measured` stage, another run's identity, a duplicate key at

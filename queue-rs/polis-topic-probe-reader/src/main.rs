@@ -2,6 +2,7 @@
 
 use polis_queue_adapter::jobs::config::TransportKind;
 use polis_queue_adapter::jobs::transport::Connector;
+use polis_topic_probe_reader::shared::{interrupt, scratch};
 use polis_topic_probe_reader::{access, run};
 use postgres::{Client, IsolationLevel, Transaction};
 use serde_json::{Value, json};
@@ -27,10 +28,11 @@ const USAGE: &str = "usage: polis-topic-probe-reader --max-comments <1..5000> --
     [--embedding-model <name>...]";
 
 /// Exit statuses: usage, a refusal before anything is read, a failure while
-/// reading.
+/// reading, a hang-up, interrupt or terminate signal.
 const EXIT_USAGE: u8 = 2;
 const EXIT_REFUSED: u8 = 3;
 const EXIT_FAILED: u8 = 4;
+const EXIT_INTERRUPTED: u8 = 5;
 
 struct Args {
     max_comments: Option<usize>,
@@ -128,15 +130,37 @@ fn line(v: &Value) {
     println!("{v}");
 }
 
+/// The scratch (`--out`), cleared when it goes out of scope, on every exit
+/// path, unless its requests were handed over to the runner.
+struct Scratch {
+    path: PathBuf,
+    handed_over: bool,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.handed_over {
+            let _ = scratch::clear(&self.path);
+        }
+    }
+}
+
+fn interrupted() -> ExitCode {
+    eprintln!("polis-topic-probe-reader: interrupted: the scratch directory is removed");
+    ExitCode::from(EXIT_INTERRUPTED)
+}
+
 /// Writes a run's directory whole, or not at all: into a hidden directory
-/// beside it, renamed once every file is written.
+/// beside it, renamed once every file is written. The directories and files
+/// are readable by the container's user (through its one mount); nobody
+/// else can enter the scratch.
 fn write_dir(out: &Path, name: &str, files: &[(String, Vec<u8>)]) -> std::io::Result<()> {
     let partial = out.join(format!(".{name}.partial"));
-    std::fs::create_dir(&partial)?;
+    scratch::make_dir(&partial, scratch::DIR_MODE)?;
     let result = (|| {
-        std::fs::create_dir(partial.join("inputs"))?;
+        scratch::make_dir(&partial.join("inputs"), scratch::DIR_MODE)?;
         for (path, bytes) in files {
-            std::fs::write(partial.join(path), bytes)?;
+            scratch::write_file(&partial.join(path), bytes, scratch::FILE_MODE)?;
         }
         std::fs::rename(&partial, out.join(name))
     })();
@@ -147,6 +171,9 @@ fn write_dir(out: &Path, name: &str, files: &[(String, Vec<u8>)]) -> std::io::Re
 }
 
 fn main() -> ExitCode {
+    // A hang-up, interrupt or terminate signal from here on ends the run
+    // with the scratch removed.
+    interrupt::catch();
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
@@ -173,17 +200,25 @@ fn main() -> ExitCode {
     } else {
         args.models.clone()
     };
-    if out.exists() {
-        eprintln!(
-            "polis-topic-probe-reader: {} already exists; give a new directory",
-            out.display()
-        );
-        return ExitCode::from(EXIT_USAGE);
-    }
     if get(QUEUE_URL).is_some() && get(QUEUE_URL) == get(TEXT_URL) {
         eprintln!("polis-topic-probe-reader: {QUEUE_URL} and {TEXT_URL} must name two logins");
         return ExitCode::from(EXIT_REFUSED);
     }
+    // The one scratch: owner-only, in a parent of the same user that nobody
+    // else may write in, and cleared on every exit from here that hands no
+    // request over.
+    if let Err(refusal) = scratch::create(&out) {
+        eprintln!(
+            "polis-topic-probe-reader: {}: {}",
+            out.display(),
+            refusal.as_str()
+        );
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let mut held = Scratch {
+        path: out.clone(),
+        handed_over: false,
+    };
     let (mut queue_client, mut text_client) = match (
         connect(QUEUE_URL, QUEUE_PASSWORD_FILE),
         connect(TEXT_URL, TEXT_PASSWORD_FILE),
@@ -208,6 +243,9 @@ fn main() -> ExitCode {
         eprintln!("polis-topic-probe-reader: refused: {refusal}");
         return ExitCode::from(EXIT_REFUSED);
     }
+    if interrupt::raised() {
+        return interrupted();
+    }
     let selected = match run::select(&mut queue, &env, &args.conversations) {
         Ok(s) => s,
         Err(e) => {
@@ -215,10 +253,6 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_FAILED);
         }
     };
-    if let Err(e) = std::fs::create_dir(&out) {
-        eprintln!("polis-topic-probe-reader: {}: {e}", out.display());
-        return ExitCode::from(EXIT_FAILED);
-    }
     let mut requests = 0usize;
     let mut reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
     for selected_run in &selected {
@@ -237,6 +271,9 @@ fn main() -> ExitCode {
             "zid": selected_run.zid,
         });
         let mut record = base.clone();
+        if interrupt::raised() {
+            return interrupted();
+        }
         match result {
             Err(e) => {
                 eprintln!(
@@ -265,6 +302,9 @@ fn main() -> ExitCode {
         }
         line(&record);
     }
+    if interrupt::raised() {
+        return interrupted();
+    }
     line(&json!({
         "schema": "polis-topic-probe-reader.summary/1",
         "env": env,
@@ -274,6 +314,9 @@ fn main() -> ExitCode {
     }));
     let _ = queue.rollback();
     let _ = text.rollback();
+    // The requests are the runner's now: it clears each request directory,
+    // and the scratch with the last. With none, the scratch goes now.
+    held.handed_over = requests > 0;
     ExitCode::SUCCESS
 }
 

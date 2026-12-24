@@ -7,7 +7,9 @@
 //! comparison program `polis-topic-compare` reads, every input held to a
 //! digest the job system recorded; or it says, for that run, the one fixed
 //! reason it is not compared. It writes nothing to the database, keeps no
-//! record between runs and starts no other program. See README.md.
+//! record between runs and starts no other program; its scratch directory
+//! is owner-only and cleared on every exit that hands no request over to
+//! the runner (`shared::scratch`). See README.md.
 
 pub mod access;
 pub mod run;

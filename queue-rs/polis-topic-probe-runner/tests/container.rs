@@ -13,8 +13,11 @@
 //! `cargo test -p polis-topic-probe-runner --test container -- --ignored`
 //!
 //! Every test names its container, and every test that ends the program
-//! early asks the runtime afterwards whether that name is gone.
+//! early asks the runtime afterwards whether that name is gone. Each test's
+//! directory is a scratch as the reader makes one (owner-only, marked), and
+//! every run is followed by a look at it: the request directory is gone.
 
+use polis_topic_probe_runner::scratch;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -53,9 +56,10 @@ fn host() -> Host {
     }
 }
 
-/// A test's own directory, removed when dropped: `request` inside it is the
-/// request directory, with the contract's request and the line the
-/// stand-in prints; a file beside `request` is outside the mount.
+/// A test's own directory, removed when dropped, made as the reader makes its
+/// scratch: `request` inside it is the request directory, with the
+/// contract's request and the line the stand-in prints; a file beside
+/// `request` is outside the mount.
 struct Case {
     root: PathBuf,
     name: String,
@@ -66,7 +70,9 @@ impl Case {
         let name = format!("{}-{test}", host.prefix);
         let root = host.scratch.join(&name);
         let _ = std::fs::remove_dir_all(&root);
-        ok(std::fs::create_dir_all(root.join("request")));
+        ok(std::fs::create_dir_all(&host.scratch));
+        assert_eq!(scratch::create(&root), Ok(()));
+        ok(scratch::make_dir(&root.join("request"), scratch::DIR_MODE));
         ok(std::fs::write(
             root.join("request").join(REQUEST_FILE),
             REQUEST,
@@ -128,9 +134,12 @@ fn runner(
         "{text}"
     );
     let line: Value = ok(serde_json::from_str(&text));
-    assert_eq!(line["schema"], "polis-topic-probe-runner.line/1");
+    assert_eq!(line["schema"], "polis-topic-probe-runner.line/2");
     assert_eq!(line["container"], case.name.as_str());
     assert_eq!(line["attempt_id"], "00000000-0000-4000-8000-000000000003");
+    // Whatever the run said, its request directory is gone.
+    assert_eq!(line["request_cleared"], true, "{line}");
+    assert!(!case.request().exists(), "the request directory was left");
     (line, out)
 }
 
@@ -517,4 +526,5 @@ fn an_image_not_on_the_host_is_not_pulled() {
     let line: Value = ok(serde_json::from_slice(&out.stdout));
     assert_eq!(line["reason"], "image_unavailable", "{line}");
     assert!(gone(&host, &case.name));
+    assert!(!case.request().exists(), "the request directory was left");
 }

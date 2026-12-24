@@ -42,6 +42,16 @@ What the probe never does: write to the database, keep a checkpoint or any
 record between runs, or change the job daemon (no package of the workspace
 depends on either program, and no image builds them).
 
+What it leaves: nothing. The reader's `--out` is the probe's one scratch
+directory, owner-only (`0700`), marked (`.polis-topic-probe-scratch`), in a
+parent of the same user that nobody else may write in (never `/tmp` itself
+or another shared directory). The reader clears it on every exit that hands
+no request over: a refusal, every run declined, a failure part way, a
+hang-up, interrupt or terminate signal (exit 5). The runner takes only a
+request directory inside it, removes that directory after its run whatever
+happened, and removes the scratch with the last one. The shared code is
+`src/shared.rs` (`scratch` and `interrupt`, compiled in from the runner).
+
 `make check-topic-comparison` runs both programs' tests and the end-to-end
 tests (`tests/end_to_end.rs`); see `docs/local-checks.md`.
 
@@ -85,8 +95,13 @@ polis-topic-probe-reader --max-comments 1000 --env <env> --out <new directory> \
   `TOPIC_PROBE_QUEUE_PASSWORD_FILE` and `TOPIC_PROBE_TEXT_PASSWORD_FILE`.
 - `--embedding-model` names the models a run's embedding set is looked for
   under; by default the two the release seeds (migrations 000038 and 000046).
-- `--out` must not exist. Each request directory is `<out>/<job id>/`,
-  written whole or not at all.
+- `--out` must not exist, and its parent must be a directory of the same
+  user that nobody else may write in. It is made owner-only with its mark;
+  each request directory is `<out>/<job id>/`, written whole or not at all,
+  readable by the container's user and by nobody else on the host, who
+  cannot enter `<out>`. It is kept only when at least one run is a request
+  (for the runner, which removes each request directory and `<out>` with
+  the last); otherwise it is removed before the reader exits.
 
 On standard output, one JSON line per selected run
 (`polis-topic-probe-reader.run/1`: the job, its conversation, `outcome`
@@ -95,10 +110,12 @@ On standard output, one JSON line per selected run
 (`polis-topic-probe-reader.summary/1`). No text, vector or log line is
 printed.
 
-Exit status: 0 done (whatever each run's outcome), 2 a usage error, 3 refused
-before anything is read (a connection setting, or the login check), 4 a
-failure of the database or of a write part way (the directory being written
-is removed).
+Exit status: 0 done (whatever each run's outcome), 2 a usage error (an
+`--out` that exists or whose parent others may write in among them), 3
+refused before anything is read (a connection setting, or the login check),
+4 a failure of the database or of a write part way, 5 a hang-up, interrupt
+or terminate signal. On every status but 0 with a request, `--out` is
+removed.
 
 ## The login check
 
@@ -161,4 +178,5 @@ number with a fraction, which cannot be written again as Python wrote it),
 throwaway PostgreSQL 17 on a loopback address, and `python3`): formatting,
 Clippy, the unit tests, the database tests (`tests/from_rows.rs`: runs stored
 through the release's functions and the job daemon's own staging, then read
-back), and that no package depends on the reader and no Dockerfile names it.
+back; `tests/scratch.rs`: the scratch after each exit path), and that no
+package depends on the reader and no Dockerfile names it.

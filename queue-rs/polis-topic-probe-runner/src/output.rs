@@ -7,11 +7,11 @@ use crate::line::Identity;
 use serde_json::{Map, Value, json};
 
 /// The schema of the runner's line.
-pub const SCHEMA: &str = "polis-topic-probe-runner.line/1";
+pub const SCHEMA: &str = "polis-topic-probe-runner.line/2";
 
 /// Every reason the runner writes beside `not_compared` when the program's
 /// line is not relayed.
-pub const REASONS: [&str; 8] = [
+pub const REASONS: [&str; 9] = [
     // The runtime refused a setting, warned it dropped one, or made another:
     // the program did not run. `detail` names the setting.
     "isolation_unavailable",
@@ -31,6 +31,9 @@ pub const REASONS: [&str; 8] = [
     "program_failed",
     // The line failed a check. `detail` names the first check.
     "line_inconsistent",
+    // A hang-up, interrupt or terminate signal arrived: the container, if
+    // one was made, was removed.
+    "interrupted",
 ];
 
 /// One run's report.
@@ -53,6 +56,9 @@ pub struct Report {
     /// The container is gone: removed by its name, and the runtime no
     /// longer knows the name.
     pub removed: bool,
+    /// The request directory, and the scratch once it held nothing else,
+    /// were removed after the run.
+    pub request_cleared: bool,
     pub dur_ms: u64,
     /// The program's line, without its newline, when it is relayed.
     pub observation: Option<Vec<u8>>,
@@ -77,6 +83,7 @@ impl Report {
             stdout_bytes: 0,
             stderr_bytes: 0,
             removed: false,
+            request_cleared: false,
             dur_ms: 0,
             observation: None,
         }
@@ -99,6 +106,7 @@ impl Report {
         fields.insert("stdout_bytes".to_owned(), json!(self.stdout_bytes));
         fields.insert("stderr_bytes".to_owned(), json!(self.stderr_bytes));
         fields.insert("removed".to_owned(), json!(self.removed));
+        fields.insert("request_cleared".to_owned(), json!(self.request_cleared));
         fields.insert("dur_ms".to_owned(), json!(self.dur_ms));
         let head = Value::Object(fields).to_string();
         let observation = match &self.observation {

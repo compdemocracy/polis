@@ -12,7 +12,8 @@
 //!
 //! A run the reader does not compare has no directory: the runner is never
 //! started on it, and the reader's own line, with its reason, is that run's
-//! result.
+//! result. Once the runner has run every request, the reader's scratch is
+//! gone: nothing of the run is left on disk.
 //!
 //! Needs `--features db-tests` and what `from_rows.rs` needs, and, because
 //! the tests are ignored unless asked for (`-- --ignored`):
@@ -132,7 +133,8 @@ fn join(host: &Host, r: &Reader) -> Vec<(String, Value)> {
 /// The runner's line for a stored run says that run's identity, unchanged,
 /// and so does the program's line it relays.
 fn says_its_run(line: &Value, stored: &Stored) {
-    assert_eq!(line["schema"], "polis-topic-probe-runner.line/1", "{line}");
+    assert_eq!(line["schema"], "polis-topic-probe-runner.line/2", "{line}");
+    assert_eq!(line["request_cleared"], true, "{line}");
     assert_eq!(line["reason"], Value::Null, "{line}");
     assert_eq!(line["verdict"], "measured", "{line}");
     assert_eq!(line["exit_code"], 0, "{line}");
@@ -166,6 +168,7 @@ fn a_stored_run_s_identity_flows_from_its_rows_through_the_reader_and_the_runner
     assert_eq!(job, &stored.job.to_string());
     says_its_run(line, &stored);
     assert_eq!(db.counts(), before, "the probe wrote to the database");
+    assert!(!r.out.exists(), "the scratch outlived its last request");
 }
 
 #[test]
@@ -197,6 +200,7 @@ fn a_run_with_a_step_line_of_another_attempt_is_not_compared_with_the_reader_s_r
             .unwrap()
     };
     says_its_run(&of(&straight), &straight);
+    assert!(!r.out.exists(), "the scratch outlived its last request");
     let refused = of(&foreign);
     assert_eq!(
         refused["schema"], "polis-topic-probe-reader.run/1",

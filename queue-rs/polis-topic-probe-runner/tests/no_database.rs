@@ -9,14 +9,16 @@ use polis_topic_probe_runner::run::PASSED_TO_RUNTIME;
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
 const LOCKFILE: &str = include_str!("../../Cargo.lock");
-const SOURCES: [(&str, &str); 8] = [
+const SOURCES: [(&str, &str); 10] = [
     ("main.rs", include_str!("../src/main.rs")),
     ("lib.rs", include_str!("../src/lib.rs")),
+    ("interrupt.rs", include_str!("../src/interrupt.rs")),
     ("isolation.rs", include_str!("../src/isolation.rs")),
     ("line.rs", include_str!("../src/line.rs")),
     ("output.rs", include_str!("../src/output.rs")),
     ("request.rs", include_str!("../src/request.rs")),
     ("run.rs", include_str!("../src/run.rs")),
+    ("scratch.rs", include_str!("../src/scratch.rs")),
     ("strict.rs", include_str!("../src/strict.rs")),
 ];
 

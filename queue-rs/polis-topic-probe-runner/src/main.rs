@@ -2,11 +2,16 @@
 //!
 //! Exit status 0 when its one line is written (whatever the line says); 2
 //! for its own misuse (an argument it cannot take, a request directory
-//! without a readable request), with one line on standard error naming it
-//! and nothing on standard output.
+//! without a readable request, or one that is not directly inside the
+//! reader's scratch), with one line on standard error naming it and nothing
+//! on standard output, and nothing touched.
+//!
+//! Once the request is read, the request directory is the runner's: it is
+//! removed after the run whatever happened, and the scratch with it once it
+//! holds nothing else ([`scratch::clear_request`]).
 
 use polis_topic_probe_runner::isolation::{Limits, Plan};
-use polis_topic_probe_runner::{request, run};
+use polis_topic_probe_runner::{interrupt, request, run, scratch};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -151,6 +156,9 @@ fn plan(arguments: &[String]) -> Plan {
 }
 
 fn main() {
+    // A hang-up, interrupt or terminate signal from here on ends the run
+    // with its container and its request directory removed.
+    interrupt::catch();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
@@ -164,7 +172,14 @@ fn main() {
             request::REQUEST_FILE
         )),
     };
-    let report = run::run(&plan, &identity);
+    if !scratch::holds_request(&plan.dir) {
+        misuse(&format!(
+            "--request-dir must be a directory directly inside the reader's scratch (an owner-only directory holding {})",
+            scratch::MARK
+        ));
+    }
+    let mut report = run::run(&plan, &identity);
+    report.request_cleared = scratch::clear_request(&plan.dir);
     let mut text = report.render();
     text.push('\n');
     let mut out = std::io::stdout().lock();
