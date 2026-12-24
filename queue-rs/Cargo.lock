@@ -1644,6 +1644,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-topic-probe-runner"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "polis-vote-factors"
 version = "0.1.0"
 dependencies = [
