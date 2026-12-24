@@ -26,11 +26,19 @@ def _seed_evoc(seed):
     label-propagation start, the node embedding's start and per-epoch draws) and
     from Numba's own generator (label-propagation tie breaks), and its
     node-embedding epochs update shared rows from parallel threads. So it runs
-    with both generators seeded and on one Numba thread. On one thread EVōC would
-    also build a smaller nearest-neighbour forest (it takes 4 to 8 trees from the
-    thread count), so the forest keeps the size this machine's thread count
-    gives. Returns the function that puts NumPy's global state, the thread count
-    and the forest size back.
+    with both generators seeded and on one Numba thread. Numba keeps one
+    generator per thread, and the tie breaks are drawn inside a parallel loop
+    (evoc.label_propagation.label_prop_iteration): on one thread under the
+    OpenMP threading layer that loop runs on the calling thread, but under the
+    workqueue layer (the one Numba loads where no system libgomp is installed)
+    it runs on the first thread of Numba's own pool, whose generator nothing
+    seeds. So the generator is seeded on the calling thread and, once the
+    thread count is one, by a one-iteration parallel loop on the pool thread
+    that runs EVōC's parallel loops; under OpenMP both are the calling thread.
+    On one thread EVōC would also build a smaller nearest-neighbour forest (it
+    takes 4 to 8 trees from the thread count), so the forest keeps the size
+    this machine's thread count gives. Returns the function that puts NumPy's
+    global state, the thread count and the forest size back.
     """
     global _numba_seed
     import functools
@@ -42,12 +50,20 @@ def _seed_evoc(seed):
         def seed_numba(value):
             np.random.seed(value)
 
-        _numba_seed = seed_numba
+        @numba.njit(parallel=True)
+        def seed_numba_pool(value):
+            # One iteration: at one thread it runs on the thread that runs
+            # every parallel loop after it.
+            for _ in numba.prange(1):
+                np.random.seed(value)
+
+        _numba_seed = (seed_numba, seed_numba_pool)
+    seed_numba, seed_numba_pool = _numba_seed
     threads = numba.get_num_threads()
     knn_graph = clustering.knn_graph
     state = np.random.get_state()
     np.random.seed(seed)
-    _numba_seed(seed)
+    seed_numba(seed)
     clustering.knn_graph = functools.partial(knn_graph, n_trees=max(4, min(8, threads)))
     numba.set_num_threads(1)
 
@@ -56,6 +72,11 @@ def _seed_evoc(seed):
         clustering.knn_graph = knn_graph
         np.random.set_state(state)
 
+    try:
+        seed_numba_pool(seed)
+    except BaseException:
+        restore()
+        raise
     return restore
 
 
