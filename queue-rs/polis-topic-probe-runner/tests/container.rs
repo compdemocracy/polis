@@ -238,6 +238,27 @@ fn a_line_of_ten_equal_stages_is_relayed_as_equal() {
     v["chain_identical"] = json!({"map": true, "layers": true});
     v["measured"] = json!(0);
     v["verdict"] = json!("equal");
+    // What the program derives from the same layers and the same map when
+    // the chain's two stages are equal: Rust's counts are Python's, every
+    // layer agrees whole, and the map's measures are the same on both sides.
+    v["counts"]["rust_clusters"] = v["counts"]["python_clusters"].clone();
+    v["counts"]["rust_unclustered"] = v["counts"]["python_unclustered"].clone();
+    let clustered = |depth: usize| {
+        300 - v["counts"]["python_unclustered"][depth]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let agreeing = |depth: usize| {
+        json!({"ari": 1.0, "both": clustered(depth), "depth": depth, "f1": 1.0, "merges": 0,
+               "moved": 0, "precision": 1.0, "python_only": 0, "python_unmatched": 0,
+               "recall": 1.0, "rust_only": 0, "rust_unmatched": 0, "splits": 0})
+    };
+    v["layer_measures"]["depths"] = json!([agreeing(0), agreeing(1)]);
+    v["layer_measures"]["f1_median"] = json!(1.0);
+    v["layer_measures"]["f1_worst"] = json!(1.0);
+    v["map_measures"]["continuity_rust"] = v["map_measures"]["continuity_python"].clone();
+    v["map_measures"]["trust_rust"] = v["map_measures"]["trust_python"].clone();
+    v["map_measures"]["retention"] = json!([1.0, 1.0]);
     let bytes = line_of(&v);
     let case = Case::new(&host, "equal", &bytes);
     let (line, out) = runner(&host, &case, &host.runtime, "line.sh", &[], &[]);
