@@ -75,6 +75,18 @@ const RESTART_2: &str =
     include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart2-documents.json");
 const RESTART_3: &str =
     include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart3-documents.json");
+/// The public biodiversity export (agree = +1 in the export).
+const BIODIVERSITY_VOTES: &str = include_str!(
+    "../../delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv"
+);
+/// Python's documents of 105 updates of the biodiversity export, cut where
+/// the recording itself says (`n_votes_so_far`): steps of 500 votes, and
+/// between them updates that bring one vote and a longer moderated-out list
+/// (the folder's PROVENANCE.txt). Update 26 of 0 to 104 is one of those: the
+/// same 138 participants in conversation as at update 25, in 100 base
+/// clusters where update 25 had 99.
+const STEPPED: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/biodiversity-stepped-documents.json");
 /// Votes get distinct `created` values from here, one millisecond apart in
 /// the export's time order, so each update's T is exact.
 const EPOCH_MS: i64 = 1_700_000_000_000;
@@ -134,11 +146,11 @@ fn ensure_template() {
 
 /// The export's votes in time order (a stable sort), each given a distinct
 /// `created` in that order.
-fn export_votes() -> Vec<Vote> {
+fn export_votes(csv: &str) -> Vec<Vote> {
     let export = StorageConvention {
         agree: SOURCE_AGREE_EXPORT.parse().unwrap(),
     };
-    let mut lines = VW_VOTES.lines();
+    let mut lines = csv.lines();
     let header: Vec<&str> = lines.next().unwrap().split(',').collect();
     let at = |name: &str| header.iter().position(|h| *h == name).unwrap();
     let (time, pid, tid, choice) = (
@@ -350,6 +362,23 @@ impl Replay {
     }
 
     fn with(recording: &str, steps: impl FnOnce(&mut Db) -> Steps) -> Self {
+        Self::over(VW_VOTES, recording, false, steps)
+    }
+
+    /// The biodiversity export under the stepped recording. Its updates are
+    /// the engine's own numbers, from 0 ([`Self::follow`]).
+    fn stepped() -> Self {
+        Self::over(BIODIVERSITY_VOTES, STEPPED, true, |_| Steps::built())
+    }
+
+    /// `own_cuts`: each update's T is where the recording says its votes end
+    /// (`n_votes_so_far`); else the export cut in equal shares.
+    fn over(
+        votes_csv: &str,
+        recording: &str,
+        own_cuts: bool,
+        steps: impl FnOnce(&mut Db) -> Steps,
+    ) -> Self {
         let recording: Value = serde_json::from_str(recording).unwrap();
         assert_eq!(
             (&recording["order"], &recording["documents"]),
@@ -362,9 +391,18 @@ impl Replay {
             .map(|t| t["document"].clone())
             .collect();
         let mut db = Db::new();
-        let votes = export_votes();
+        let votes = export_votes(votes_csv);
         db.store_votes(&votes);
-        let cuts = cuts(&votes, documents.len());
+        let cuts = if own_cuts {
+            recording["ticks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| votes[t["n_votes_so_far"].as_u64().unwrap() as usize - 1].created)
+                .collect()
+        } else {
+            cuts(&votes, documents.len())
+        };
         let steps = steps(&mut db);
         let mut w = db.worker_with("math_pca,math_kmeans,math_repness", steps);
         let lines = Arc::new(Mutex::new(Vec::new()));
@@ -630,6 +668,31 @@ impl Replay {
     /// Updates `from` to `to` with Python's documents as recorded.
     fn run(&mut self, from: usize, to: usize) -> Vec<Value> {
         (from..=to).map(|t| self.update(t, |_| {})).collect()
+    }
+
+    /// Python writes update `u` of a stepped recording (the engine's
+    /// `math_tick`, from 0) and the worker is not driven: an update the
+    /// chains pass over once a later one is followed.
+    fn engine_writes(&mut self, u: usize) {
+        self.db
+            .python_document(u as i64, self.cuts[u], &self.documents[u]);
+    }
+
+    /// Update `u` of a stepped recording, from Python's document to the
+    /// worker having nothing left to do: its line. The histories are not held
+    /// to the rows after each update as `update` holds them (a hundred
+    /// updates would count the rows ten thousand times); a caller holds them
+    /// once, at the end.
+    fn follow(&mut self, u: usize) -> Value {
+        self.engine_writes(u);
+        let before = self.lines.lock().unwrap().len();
+        assert_eq!(drive(&mut self.w, &settings(&[ZID])), 3, "update {u}");
+        let lines = self.lines.lock().unwrap();
+        assert_eq!(lines.len(), before + 1, "one line per update: {u}");
+        let line: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        assert_eq!(line["event"], "math_shadow_observation");
+        assert_eq!(line["math_tick"], u as i64, "{line}");
+        line
     }
 }
 
@@ -2238,4 +2301,126 @@ fn two_workers_seeding_the_same_chain_again_admit_one_root() {
     assert_ne!(new, old);
     r.update(5, |_| {});
     assert_eq!(r.db.result(MathKind::Pca, 5).root_job_id, new);
+}
+
+/// The stepped biodiversity recording from its first update to its last,
+/// with the updates in `passed_over` written by Python and never read by the
+/// chains: every line, and the PCA and k-means results whose carried history
+/// was held to the rows at the end.
+fn stepped_with(passed_over: &[usize]) -> Vec<Value> {
+    let mut r = Replay::stepped();
+    let mut lines = vec![];
+    for u in 0..r.documents.len() {
+        if passed_over.contains(&u) {
+            r.engine_writes(u);
+        } else {
+            lines.push(r.follow(u));
+        }
+    }
+    let (whole, incomplete, without) = r.carried_equals_counted();
+    assert_eq!((incomplete, without), (0, 0));
+    assert_eq!(whole, 2 * lines.len());
+    lines
+}
+
+/// The updates of the lines that say `differs`; `judged`: only those counted
+/// as evidence.
+fn differs_at(lines: &[Value], judged: bool) -> Vec<i64> {
+    lines
+        .iter()
+        .filter(|l| l["verdict"] == "differs" && (!judged || l["judged"] == 1))
+        .map(|l| l["math_tick"].as_i64().unwrap())
+        .collect()
+}
+
+/// One line of a table: the verdicts' counts and where a line differs.
+fn told(passed_over: &[usize], lines: &[Value]) -> String {
+    let count = |verdict: &str| lines.iter().filter(|l| l["verdict"] == verdict).count();
+    let judged = lines.iter().filter(|l| l["judged"] == 1).count();
+    format!(
+        "passed over {passed_over:?}: {} lines, {judged} judged, {} agrees, {} agrees_at_seed, \
+         {} differs_in_window, differs at {:?}, of them judged {:?}",
+        lines.len(),
+        count("agrees"),
+        count("agrees_at_seed"),
+        count("differs_in_window"),
+        differs_at(lines, false),
+        differs_at(lines, true),
+    )
+}
+
+/// Every update followed: one chain from the seed, and no line differs.
+#[test]
+fn the_stepped_biodiversity_updates_followed_one_by_one_never_differ() {
+    let lines = stepped_with(&[]);
+    println!("{}", told(&[], &lines));
+    assert_eq!(lines.len(), 105);
+    assert_eq!(differs_at(&lines, false), Vec::<i64>::new());
+    for line in &lines {
+        assert_eq!(line["chain"], lines[0]["chain"], "one chain: {line}");
+        assert_eq!(line["skipped_since_seed"], 0, "{line}");
+    }
+    let judged = lines.iter().filter(|l| l["judged"] == 1).count();
+    assert_eq!(judged, 105 - 1 - WINDOW, "every update past the window");
+}
+
+/// The stepped recording with each single update from 1 to 104 passed over,
+/// one replay each, several at a time: what the lines say of each.
+fn each_single_update_passed_over() -> Vec<(usize, Vec<Value>)> {
+    let next = AtomicUsize::new(1);
+    let done = Mutex::new(Vec::new());
+    let at_once = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    std::thread::scope(|s| {
+        for _ in 0..at_once {
+            s.spawn(|| {
+                loop {
+                    let u = next.fetch_add(1, Ordering::SeqCst);
+                    if u > 104 {
+                        return;
+                    }
+                    let lines = stepped_with(&[u]);
+                    done.lock().unwrap().push((u, lines));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(u, _)| *u);
+    done
+}
+
+/// The defect, pinned as it is: update 26 is passed over and every other
+/// update is followed. Python's k-means took a step there that the chain's
+/// did not (a 100th base cluster, split off with no new participant), the
+/// chain goes on from its own state, and its base clusters are never Python's
+/// again: other at every update after it. For the window the update passed
+/// over is the reason; past it nothing is, and each line is counted as
+/// evidence that the engines differ.
+#[test]
+fn update_26_passed_over_leaves_the_base_clusters_apart_at_every_later_update() {
+    let lines = stepped_with(&[26]);
+    println!("{}", told(&[26], &lines));
+    assert_eq!(lines.len(), 104);
+    for line in &lines {
+        let u = line["math_tick"].as_i64().unwrap();
+        assert_eq!(
+            line["chain"], lines[0]["chain"],
+            "the chain went on: {line}"
+        );
+        assert_eq!(line["base_clusters_equal"], u < 26, "update {u}: {line}");
+        assert_eq!(line["skipped_since_seed"], i64::from(u > 26), "{line}");
+        if (27..27 + WINDOW as i64 + 1).contains(&u) {
+            assert_eq!(line["verdict"], "differs_in_window", "update {u}: {line}");
+            assert_eq!(names(line, "window_reasons"), ["skipped_updates"]);
+        }
+    }
+    assert_eq!(differs_at(&lines, true), (32..=104).collect::<Vec<i64>>());
+}
+
+#[test]
+#[ignore = "104 replays of 104 updates"]
+fn each_single_update_passed_over_table() {
+    for (u, lines) in each_single_update_passed_over() {
+        println!("{}", told(&[u], &lines));
+    }
 }
