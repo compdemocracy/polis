@@ -36,7 +36,9 @@
 //!   centres, each component and each extremity; `1e-6 + 0.0001 |P|`
 //!   ([`STATISTIC`]) for the PCA's centre and the floating statistics of the
 //!   lists (`repness`, `consensus`, `repness_full`); `1e-9` absolute
-//!   ([`CORRELATION`]) for `participant_info`'s group correlations. Only
+//!   ([`CORRELATION`]) for `participant_info`'s group correlations. A
+//!   bounded value is read as a number, written as an integer or a float,
+//!   and its difference is in its family's largest difference. Only
 //!   these carry a bound: a float of a list that is not one of its named
 //!   statistics ([`STATISTICS`]) is exact, as is every other number.
 //! - Ids and counts (comment, participant, group and base cluster ids, every
@@ -232,6 +234,10 @@ impl Verdict {
 }
 
 /// The fixed facts: true, false, or null when a document could not be read.
+/// A failed fact is a failure whose field is the fact's own, and for
+/// `groups` the field of the copy that failed first (`user-vote-counts`,
+/// `group-clusters.members`, `group_clusters.members` or
+/// `participant_info.*.group`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
     /// Every participant's group or unassigned status, in each copy.
@@ -507,7 +513,7 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
         return unread(NotCompared::PythonRead, Some(field));
     }
     let rr = Parts::read(r);
-    let facts = facts(p, r, &pr, &rr);
+    let (facts, groups_field) = facts(p, r, &pr, &rr);
     let mut walk = Walk {
         failures: Vec::new(),
         maxima: Maxima::complete(),
@@ -525,9 +531,15 @@ pub fn judge(python: &Value, rust: &Value, pairing: Pairing) -> Judged {
     }
     for (name, holds, rule) in facts.named() {
         if holds == Some(false) {
+            // A failed groups fact names the copy that failed.
+            let field = if rule == Rule::Groups {
+                groups_field
+            } else {
+                fact_field(name)
+            };
             found.push(Failure {
                 rule,
-                field: fact_field(name).to_owned(),
+                field: field.to_owned(),
             });
         }
     }
@@ -566,7 +578,6 @@ fn applied(doc: &Map<String, Value>) -> bool {
 
 fn fact_field(name: &str) -> &'static str {
     match name {
-        "groups" => "group_clusters.members",
         "repness" => "repness",
         "consensus_agree" => "consensus.agree",
         "consensus_disagree" => "consensus.disagree",
@@ -847,6 +858,11 @@ impl Parts {
     /// group is not listed); none when a part it needs cannot be read or a
     /// participant is in two groups.
     fn copies(&self) -> Option<Copies> {
+        self.copies_or().ok()
+    }
+
+    /// [`Parts::copies`], or the field of the copy that cannot be read.
+    fn copies_or(&self) -> Result<Copies, &'static str> {
         let assign = |groups: &BTreeMap<i64, BTreeSet<i64>>,
                       members: &dyn Fn(i64) -> Option<Vec<i64>>| {
             let mut out: BTreeMap<i64, i64> = BTreeMap::new();
@@ -861,22 +877,40 @@ impl Parts {
             }
             Some(out)
         };
-        let base = self.base.as_ref().ok()?;
-        let expanded = match self.references.as_ref().ok()? {
+        let base = self.base.as_ref().map_err(|_| "base-clusters.members")?;
+        let expanded = match self
+            .references
+            .as_ref()
+            .map_err(|_| "group-clusters.members")?
+        {
             None => None,
-            Some(groups) => Some(assign(groups, &|id| {
-                Some(base.as_ref()?.members.get(&id)?.iter().copied().collect())
-            })?),
+            Some(groups) => Some(
+                assign(groups, &|id| {
+                    Some(base.as_ref()?.members.get(&id)?.iter().copied().collect())
+                })
+                .ok_or("group-clusters.members")?,
+            ),
         };
-        let direct = match self.direct.as_ref().ok()? {
+        let direct = match self.direct.as_ref().map_err(|_| "group_clusters.members")? {
             None => None,
-            Some(groups) => Some(assign(groups, &|pid| Some(vec![pid]))?),
+            Some(groups) => {
+                Some(assign(groups, &|pid| Some(vec![pid])).ok_or("group_clusters.members")?)
+            }
         };
-        Some(Copies {
-            roster: self.roster.as_ref().ok()?.clone().unwrap_or_default(),
+        Ok(Copies {
+            roster: self
+                .roster
+                .as_ref()
+                .map_err(|_| "user-vote-counts")?
+                .clone()
+                .unwrap_or_default(),
             expanded,
             direct,
-            info: self.info.as_ref().ok()?.clone(),
+            info: self
+                .info
+                .as_ref()
+                .map_err(|_| "participant_info.*.group")?
+                .clone(),
         })
     }
 
@@ -937,7 +971,15 @@ fn read_pca(v: &Value, n: Option<usize>) -> Option<()> {
 
 // ---- the facts ----
 
-fn facts(pd: &Map<String, Value>, rd: &Map<String, Value>, p: &Parts, r: &Parts) -> Facts {
+/// The facts, and the field of the copy of the groups that failed first
+/// (the roster, then the groups of `group-clusters` through the base
+/// clusters, then `group_clusters`, then `participant_info`).
+fn facts(
+    pd: &Map<String, Value>,
+    rd: &Map<String, Value>,
+    p: &Parts,
+    r: &Parts,
+) -> (Facts, &'static str) {
     /// Python's part and the Rust's, seen through `f`: equal, or both absent.
     fn by<T, U: PartialEq>(p: &Part<T>, r: &Part<T>, f: impl Fn(&T) -> U) -> Option<bool> {
         Some(match (p, r) {
@@ -945,20 +987,33 @@ fn facts(pd: &Map<String, Value>, rd: &Map<String, Value>, p: &Parts, r: &Parts)
             _ => false,
         })
     }
-    let groups = match (p.copies(), r.copies()) {
-        (Some(p), Some(r)) => Some(
-            p.roster == r.roster
-                && p.expanded == r.expanded
-                && p.direct == r.direct
-                && (p.info.is_none() || r.info.is_none() || p.info == r.info),
-        ),
-        _ => Some(false),
+    let (groups, groups_field) = match (p.copies(), r.copies_or()) {
+        (Some(p), Ok(r)) => {
+            let failed = if p.roster != r.roster {
+                Some("user-vote-counts")
+            } else if p.expanded != r.expanded {
+                Some("group-clusters.members")
+            } else if p.direct != r.direct {
+                Some("group_clusters.members")
+            } else if p.info.is_some() && r.info.is_some() && p.info != r.info {
+                Some("participant_info.*.group")
+            } else {
+                None
+            };
+            (
+                Some(failed.is_none()),
+                failed.unwrap_or("group_clusters.members"),
+            )
+        }
+        (_, Err(field)) => (Some(false), field),
+        // Python's copies are read before this (`Parts::inconsistent`).
+        (None, Ok(_)) => (Some(false), "user-vote-counts"),
     };
     let columns = match (pd.get("votes-base"), rd.get("votes-base")) {
         (Some(p), Some(r)) => same(p, r),
         (p, r) => p.is_none() && r.is_none(),
     };
-    Facts {
+    let facts = Facts {
         groups,
         repness: by(&p.repness, &r.repness, Clone::clone),
         consensus_agree: by(&p.consensus, &r.consensus, |c| c[0].clone()),
@@ -968,7 +1023,8 @@ fn facts(pd: &Map<String, Value>, rd: &Map<String, Value>, p: &Parts, r: &Parts)
         base_counts: by(&p.base, &r.base, |b| b.count.clone()),
         base_references: by(&p.references, &r.references, Clone::clone),
         vote_columns: Some(columns),
-    }
+    };
+    (facts, groups_field)
 }
 
 // ---- the fields ----
@@ -1262,12 +1318,6 @@ impl Walk {
                 }
             }
             Kind::Bounded(bound, rule) => {
-                if let (Some(a), Some(b)) = (integer(r), integer(p)) {
-                    if a != b {
-                        self.fail(class.rule, path);
-                    }
-                    return;
-                }
                 let (Some(a), Some(b)) = (r.as_f64(), p.as_f64()) else {
                     self.fail(rule, path);
                     self.maxima.lose(class.family);

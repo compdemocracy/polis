@@ -1248,7 +1248,7 @@ const CASES: [(&str, &[&str]); 11] = [
             "differs base_members base-clusters.members",
         ],
     ),
-    ("nine-patterns", &["differs groups group_clusters.members"]),
+    ("nine-patterns", &["differs groups group-clusters.members"]),
     ("one-direction", &["within_bounds", "identical"]),
     (
         "slow-second-component",
@@ -1262,7 +1262,7 @@ const CASES: [(&str, &[&str]); 11] = [
     ),
     (
         "group-partition",
-        &["differs groups group_clusters.members"],
+        &["differs groups group-clusters.members"],
     ),
     (
         "base-labels",
@@ -1429,4 +1429,71 @@ fn only_the_named_statistics_carry_a_bound() {
     let (p, mut r) = (doc(), doc());
     *at(&mut r, "/repness/0/0/p-test") = json!(1.5000001);
     assert_eq!(formed(&p, &r).verdict, Verdict::WithinBounds);
+}
+
+/// The largest differences count coordinates written as integers, and a
+/// failed groups fact names the copy that failed.
+#[test]
+fn integer_coordinates_count_and_the_failing_copy_is_named() {
+    // The reader's case: a projection of 1 against 2, both integers.
+    let j = formed(
+        &json!({"proj": {"0": [1, 0]}}),
+        &json!({"proj": {"0": [2, 0]}}),
+    );
+    assert_eq!(differs(&j), (Rule::AxisBound, "proj.*.*".to_owned()));
+    assert_eq!(j.maxima.get(Family::Proj), Some(1.0));
+    let (mut p, mut r) = (doc(), doc());
+    *at(&mut p, "/proj/0/0") = json!(1);
+    *at(&mut r, "/proj/0/0") = json!(2);
+    let j = formed(&p, &r);
+    assert_eq!(differs(&j), (Rule::AxisBound, "proj.*.*".to_owned()));
+    assert_eq!(j.maxima.get(Family::Proj), Some(1.0));
+    for (pointer, family) in [
+        ("/pca/comps/0/0", Family::Components),
+        ("/base-clusters/x/0", Family::BaseXy),
+        ("/group_clusters/0/center/0", Family::GroupCenters),
+        (
+            "/participant_info/0/group_correlations/0",
+            Family::Correlations,
+        ),
+    ] {
+        let (mut p, mut r) = (doc(), doc());
+        *at(&mut p, pointer) = json!(3);
+        *at(&mut r, pointer) = json!(5);
+        let j = formed(&p, &r);
+        assert_eq!(j.maxima.get(family), Some(2.0), "{pointer}");
+        assert!(matches!(j.verdict, Verdict::Differs { .. }), "{pointer}");
+    }
+    // The reader's case: one participant's group in participant_info.
+    let p = json!({"user-vote-counts": {"0": 2}, "participant_info": {"0": {"group": 0}}});
+    let r = json!({"user-vote-counts": {"0": 2}, "participant_info": {"0": {"group": 1}}});
+    assert_eq!(
+        differs(&formed(&p, &r)),
+        (Rule::Groups, "participant_info.*.group".to_owned())
+    );
+    // Each copy of the whole document on its own.
+    type Change<'a> = &'a dyn Fn(&mut Value);
+    let cases: [(&str, Change); 4] = [
+        ("participant_info.*.group", &|r: &mut Value| {
+            *at(r, "/participant_info/1/group") = json!(1);
+        }),
+        ("group_clusters.members", &|r: &mut Value| {
+            *at(r, "/group_clusters/0/members") = json!([0]);
+            *at(r, "/group_clusters/1/members") = json!([1, 2, 3, 4, 5]);
+        }),
+        ("group-clusters.members", &|r: &mut Value| {
+            *at(r, "/group-clusters/0/members") = json!([0, 1]);
+            *at(r, "/group-clusters/1/members") = json!([2]);
+        }),
+        ("user-vote-counts", &|r: &mut Value| {
+            r["user-vote-counts"]["6"] = json!(1);
+        }),
+    ];
+    for (field, change) in cases {
+        let (p, mut r) = (doc(), doc());
+        change(&mut r);
+        let j = formed(&p, &r);
+        assert_eq!(j.facts.groups, Some(false), "{field}");
+        assert_eq!(differs(&j), (Rule::Groups, field.to_owned()), "{field}");
+    }
 }
