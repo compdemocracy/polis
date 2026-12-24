@@ -55,15 +55,22 @@ representativeness result by the daemon's index, and only that result's own
 references: its run record, the manifest it names, the k-means result the
 manifest names and the PCA result the k-means run folded its votes in, each
 by job and output digest, of the update's tick and of the active chain; the
-capture the manifest names. All three runs are verified before anything is
-judged: each result's own run record (of its kind and of the code that wrote
-the result), the manifest each run names (of its kind, its chain and the
-same capture), and every link between them both ways, all three runs having
-read the same votes; any other pair is `not_compared` (`digest_mismatch` or
-`not_the_update`, with `pca_run_record`, `kmeans_run_record`,
-`repness_run_record`, `pca_manifest`, `kmeans_manifest` or `manifest` as
-the field). Then Python's row, whose capture now must have the
-manifest's digest; Python's whole document and the comments' moderation
+capture the manifest names, and Python's row now. These are only read: one
+function (`pair::prove`) takes the three runs' records and the capture's
+record and returns a proven pair or a fixed refusal, and only what it
+returns is judged. It requires every relation: each record the digest it
+is named by; each result, run and manifest of its kind, the conversation,
+the label, its active chain and the update's tick; every link between the
+three runs both ways; each manifest's previous job of its own chain, of an
+earlier tick and never the job itself, and each PCA or k-means run having
+read exactly the predecessor or seed its manifest names; every manifest
+naming the same capture and every run's votes read up to its T under its
+sign, all three the same votes; and the capture now of that tick, digest,
+T, conversation and label. Any other pair is `not_compared`
+(`digest_mismatch`, `not_the_update` or `python_moved`, with
+`math_pca`, `math_kmeans`, `math_repness`, `pca_run_record`,
+`kmeans_run_record`, `repness_run_record`, `pca_manifest`,
+`kmeans_manifest`, `manifest` or `capture` as the field). Then Python's whole document and the comments' moderation
 rows; the votes up to T, whose identity must be the one the
 representativeness run recorded.
 

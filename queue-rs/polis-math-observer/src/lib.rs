@@ -31,21 +31,17 @@
 //! references are followed: its run record, the admission manifest the run
 //! record names, the k-means result the manifest names (by job and output
 //! digest), the PCA result the k-means run record folded its votes in (by
-//! job and output digest), and the capture the manifest names. All three
-//! runs are verified before anything is judged: each result's own run
-//! record, of the result's kind and of the code that wrote it; the manifest
-//! each run names, of its kind, its chain and the same capture; and every
-//! link both ways (the representativeness manifest and run name the k-means
-//! result, the k-means manifest and run name the PCA result, the k-means and
-//! representativeness runs folded their votes in that PCA result, and all
-//! three runs read the same votes). Every result must be of the update's
-//! tick (its order key), of the active chain, and carry the digest it is
-//! named by; the stored inputs are held to their digests by the table's own
-//! check. Python's row is the one the update was
-//! admitted from only when its capture now, read in the same snapshot, has
-//! the digest the manifest names (the conversation, the label, the column
-//! tick, T, `caching_tick`, `modified` and the nine fields the capture
-//! copies). The votes are read up to T in the same snapshot and used only
+//! job and output digest), and the capture the manifest names. These are
+//! only read; one function, [`pair::prove`], takes the three runs' records
+//! and the capture's record and returns a proven pair or a refusal with a
+//! fixed reason, and only what it returns is judged (its notes list every
+//! relation it requires: the identities, the conversation, label and chain,
+//! the links both ways, the predecessors, and every tick and cutoff equal to
+//! the capture's). Python's row is the one the update was admitted from only
+//! when its capture now, read in the same snapshot, has the digest the
+//! manifest names (the conversation, the label, the column tick, T,
+//! `caching_tick`, `modified` and the nine fields the capture copies) and
+//! the T every manifest and run names. The votes are read up to T in the same snapshot and used only
 //! when their identity is the one the representativeness run recorded.
 //! Python's whole document and the comments' moderation rows are read in the
 //! same snapshot too. Anything else is a refusal with a fixed reason
@@ -62,6 +58,7 @@
 
 pub mod compute;
 pub mod line;
+pub mod pair;
 pub mod privileges;
 pub mod read;
 pub mod votes;

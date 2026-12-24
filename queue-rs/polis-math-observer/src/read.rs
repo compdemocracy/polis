@@ -1,15 +1,16 @@
 //! One sample: everything the pair is made of, read in one
 //! `REPEATABLE READ READ ONLY` transaction that ends before this returns
 //! (the module's notes in `lib.rs`).
+use crate::pair::{self, CaptureRecord, Chain, Proven, Records, Run};
 use crate::votes::{self, VotesFailure};
 use crate::{Identity, Reason, Refusal, Settings};
 use polis_math_outputs::moderation::CommentRow;
 use polis_pca_kmeans::Tid;
 use polis_pca_kmeans::state::read_pca;
 use polis_queue_adapter::jobs::math::MathKind;
-use polis_queue_adapter::jobs::math::admission::{JobRef, Manifest};
+use polis_queue_adapter::jobs::math::admission::Manifest;
 use polis_queue_adapter::jobs::math::due::chain_key;
-use polis_queue_adapter::jobs::math::steps::{ResultRef, RunRecord};
+use polis_queue_adapter::jobs::math::steps::RunRecord;
 use polis_queue_adapter::jobs::math::store::{self, ChainKey, ResultRow};
 use polis_queue_adapter::math::capture::{CaptureError, DEFAULT_PROJECTION_LIMIT, read_capture_in};
 use polis_queue_adapter::math::votes::{VOTES_SCHEMA, VotesIdentity, VotesRead};
@@ -20,10 +21,8 @@ use uuid::Uuid;
 /// Everything one pair is made of.
 pub struct Read {
     pub identity: Identity,
-    pub manifest: Manifest,
-    pub pca: ResultRow,
-    pub kmeans: ResultRow,
-    pub repness: ResultRow,
+    /// The three results and the manifest, as [`pair::prove`] returned them.
+    pub pair: Proven,
     /// Python's whole document, as the column gives it back as text.
     pub python: String,
     /// `json` or `jsonb`: how the column keeps the document (a `jsonb`
@@ -122,86 +121,60 @@ impl Sampling<'_, '_> {
         bytes.ok_or(Refusal::at(Reason::ResultRemoved, field))
     }
 
-    /// The run record a result names: stored, of the result's kind and of
-    /// the code that wrote the result.
-    fn run_record(
+    /// A run as stored: the result, the run record it names and the
+    /// manifest that record names, each read (a refusal of the database
+    /// ends the sample; one of the stored data is kept for the proof).
+    fn run(
         &mut self,
-        row: &ResultRow,
-        kind: MathKind,
-        field: &'static str,
-    ) -> Result<RunRecord, Refusal> {
-        let digest = row
-            .input_digest
-            .clone()
-            .ok_or(Refusal::at(Reason::DigestMismatch, field))?;
-        let bytes = self.input(&digest, field)?;
-        let run = RunRecord::parse(&bytes).ok_or(Refusal::at(Reason::DigestMismatch, field))?;
-        if run.kind != kind.name() || run.code_digest != row.code_digest {
-            return Err(Refusal::at(Reason::DigestMismatch, field));
-        }
-        Ok(run)
+        result: ResultRow,
+        record_field: &'static str,
+        manifest_field: &'static str,
+    ) -> Result<Run, Refusal> {
+        let record = match result.input_digest.clone() {
+            None => Err(Refusal::at(Reason::DigestMismatch, record_field)),
+            Some(digest) => kept(self.input(&digest, record_field))?.and_then(|bytes| {
+                RunRecord::parse(&bytes).ok_or(Refusal::at(Reason::DigestMismatch, record_field))
+            }),
+        };
+        let manifest = match &record {
+            Err(e) => Err(*e),
+            Ok(run) => kept(self.input(&run.manifest_sha256, manifest_field))?.and_then(|bytes| {
+                Manifest::parse(&bytes)
+                    .map_err(|_| Refusal::at(Reason::DigestMismatch, manifest_field))
+            }),
+        };
+        Ok(Run {
+            result,
+            record,
+            manifest,
+        })
     }
 
-    /// The admission manifest a run names: stored, of the run's kind, this
-    /// conversation, this label and the run's chain.
-    fn manifest(
-        &mut self,
-        run: &RunRecord,
-        kind: MathKind,
-        key: &ChainKey,
-        field: &'static str,
-    ) -> Result<Manifest, Refusal> {
-        let bytes = self.input(&run.manifest_sha256, field)?;
-        let manifest =
-            Manifest::parse(&bytes).map_err(|_| Refusal::at(Reason::DigestMismatch, field))?;
-        if manifest.kind != kind.name()
-            || manifest.zid != self.zid
-            || manifest.math_env != self.settings.math_env
-            || manifest.chain_key != key.as_str()
-        {
-            return Err(Refusal::at(Reason::NotTheUpdate, field));
-        }
-        Ok(manifest)
-    }
-
-    /// A result named by a reference: present, of the reference's digest, of
-    /// the update's tick, and of the active chain.
-    fn named(
+    /// The run of the result a reference names, by its job.
+    fn named_run(
         &mut self,
         job: &str,
-        sha256: &str,
-        tick: i64,
-        root: Uuid,
-        key: &ChainKey,
-        field: &'static str,
-    ) -> Result<ResultRow, Refusal> {
-        let job = Uuid::parse_str(job).map_err(|_| Refusal::at(Reason::DigestMismatch, field))?;
-        let row = self.result(job, field)?;
-        if row.output_sha256 != sha256 {
-            return Err(Refusal::at(Reason::DigestMismatch, field));
+        result_field: &'static str,
+        record_field: &'static str,
+        manifest_field: &'static str,
+    ) -> Result<Result<Run, Refusal>, Refusal> {
+        let Ok(job) = Uuid::parse_str(job) else {
+            return Ok(Err(Refusal::at(Reason::DigestMismatch, result_field)));
+        };
+        match kept(self.result(job, result_field))? {
+            Err(e) => Ok(Err(e)),
+            Ok(row) => self.run(row, record_field, manifest_field).map(Ok),
         }
-        if row.order_key != tick
-            || row.root_job_id != root
-            || &row.chain_key != key
-            || row.zid != self.zid
-        {
-            return Err(Refusal::at(Reason::NotTheUpdate, field));
-        }
-        Ok(row)
     }
 }
 
-/// Whether a manifest's reference names this result: its job, its output,
-/// its chain's root and its tick.
-fn same_job(a: &JobRef, job: &ResultRow) -> bool {
-    a.job_id == job.job_id.to_string()
-        && a.output_sha256 == job.output_sha256
-        && a.root_job_id == job.root_job_id.to_string()
-        && a.math_tick == job.order_key
-}
-
-fn same_ref(a: Option<&ResultRef>, job: &ResultRow) -> bool {
-    a.is_some_and(|r| r.job_id == job.job_id.to_string() && r.output_sha256 == job.output_sha256)
+/// A refusal of the stored data is kept for the proof to reach in its own
+/// order; one of the database or the read's limit ends the sample at once.
+fn kept<T>(got: Result<T, Refusal>) -> Result<Result<T, Refusal>, Refusal> {
+    match got {
+        Err(e) if e.reason.transient() => Err(e),
+        other => Ok(other),
+    }
 }
 
 /// Whether a read's identity is the one a run recorded.
@@ -277,118 +250,59 @@ fn sample_into(
         math_tick: tick,
         t: None,
     });
-    if repness.root_job_id != repness_root || repness.zid != zid {
-        return Err(Refusal::at(Reason::NotTheUpdate, "math_repness"));
-    }
 
-    // Its own references, and nothing chosen independently: each of the
-    // three results, its own run record (of its kind and its code), the
-    // manifest that run names (of its kind, the conversation, the label, its
-    // chain and the same capture: the same update), and the links between
-    // them, both ways, before anything is judged.
-    let repness_run = s.run_record(&repness, MathKind::Repness, "repness_run_record")?;
-    let manifest = s.manifest(&repness_run, MathKind::Repness, &repness_key, "manifest")?;
-    if manifest.capture.math_tick != tick {
-        return Err(Refusal::at(Reason::NotTheUpdate, "manifest"));
+    // Its own references, and nothing chosen independently: the result's
+    // run record and the manifest that names, the k-means result the
+    // manifest names and its run, the PCA result the k-means run folded its
+    // votes in and its run, and the capture the manifest names, now. Each
+    // is only read here; every relation among them is proven by
+    // `pair::prove` before anything is judged.
+    let repness = s.run(repness, "repness_run_record", "manifest")?;
+    if let (Ok(m), Some(id)) = (&repness.manifest, identity.as_mut()) {
+        id.t = Some(m.capture.t);
     }
-    if let Some(id) = identity.as_mut() {
-        id.t = Some(manifest.capture.t);
-    }
-    let upstream = manifest
-        .upstream
-        .clone()
-        .ok_or(Refusal::at(Reason::DigestMismatch, "manifest"))?;
-    let kmeans = s.named(
-        &upstream.job_id,
-        &upstream.output_sha256,
-        tick,
-        kmeans_root,
-        &kmeans_key,
-        "math_kmeans",
-    )?;
-    if !same_job(&upstream, &kmeans) {
-        return Err(Refusal::at(Reason::NotTheUpdate, "manifest"));
-    }
-    if !same_ref(repness_run.upstream.as_ref(), &kmeans) {
-        return Err(Refusal::at(Reason::DigestMismatch, "repness_run_record"));
-    }
-    let kmeans_run = s.run_record(&kmeans, MathKind::Kmeans, "kmeans_run_record")?;
-    let kmeans_manifest = s.manifest(
-        &kmeans_run,
-        MathKind::Kmeans,
-        &kmeans_key,
-        "kmeans_manifest",
-    )?;
-    if kmeans_manifest.capture != manifest.capture
-        || kmeans_manifest.storage_agree != manifest.storage_agree
-    {
-        return Err(Refusal::at(Reason::NotTheUpdate, "kmeans_manifest"));
-    }
-    let folded_in = kmeans_run
-        .folded_in
-        .clone()
-        .ok_or(Refusal::at(Reason::DigestMismatch, "kmeans_run_record"))?;
-    let pca = s.named(
-        &folded_in.job_id,
-        &folded_in.output_sha256,
-        tick,
-        pca_root,
-        &pca_key,
-        "math_pca",
-    )?;
-    if !kmeans_manifest
-        .upstream
-        .as_ref()
-        .is_some_and(|up| same_job(up, &pca))
-    {
-        return Err(Refusal::at(Reason::NotTheUpdate, "kmeans_manifest"));
-    }
-    if !same_ref(kmeans_run.upstream.as_ref(), &pca) {
-        return Err(Refusal::at(Reason::DigestMismatch, "kmeans_run_record"));
-    }
-    if !same_ref(repness_run.folded_in.as_ref(), &pca) || kmeans_run.votes != repness_run.votes {
-        return Err(Refusal::at(Reason::DigestMismatch, "repness_run_record"));
-    }
-    let pca_run = s.run_record(&pca, MathKind::Pca, "pca_run_record")?;
-    let pca_manifest = s.manifest(&pca_run, MathKind::Pca, &pca_key, "pca_manifest")?;
-    if pca_manifest.capture != manifest.capture
-        || pca_manifest.storage_agree != manifest.storage_agree
-        || pca_manifest.upstream.is_some()
-    {
-        return Err(Refusal::at(Reason::NotTheUpdate, "pca_manifest"));
-    }
-    if pca_run.upstream.is_some()
-        || pca_run.folded_in.is_some()
-        || pca_run.votes != repness_run.votes
-    {
-        return Err(Refusal::at(Reason::DigestMismatch, "pca_run_record"));
-    }
-    // The capture the update was admitted from is still stored.
-    s.input(&manifest.capture.sha256, "capture")?;
-
-    // Python's row now, in this snapshot: the same update, or no pair.
-    s.in_time()?;
-    let now = match read_capture_in(s.tx, zid, label, DEFAULT_PROJECTION_LIMIT) {
-        Ok(capture) => capture,
-        Err(CaptureError::Absent | CaptureError::Uncommitted { .. }) => {
-            return Err(Refusal::of(Reason::PythonAbsent));
-        }
-        Err(CaptureError::TooLarge { math_tick, .. }) if math_tick != tick => {
-            return Err(moved(math_tick, tick));
-        }
-        Err(CaptureError::TooLarge { .. }) => {
-            return Err(Refusal::at(Reason::OverBound, "capture"));
-        }
-        Err(CaptureError::Database(e)) => return Err(of_database(&e)),
-        Err(_) => return Err(Refusal::of(Reason::PythonUnreadable)),
+    let kmeans = match repness.manifest.as_ref().map(|m| m.upstream.clone()) {
+        Err(e) => Err(*e),
+        Ok(None) => Err(Refusal::at(Reason::DigestMismatch, "manifest")),
+        Ok(Some(up)) => s.named_run(
+            &up.job_id,
+            "math_kmeans",
+            "kmeans_run_record",
+            "kmeans_manifest",
+        )?,
     };
-    s.in_time()?;
-    if now.math_tick() != tick {
-        return Err(moved(now.math_tick(), tick));
-    }
-    if now.digest() != manifest.capture.sha256 {
-        return Err(Refusal::at(Reason::DigestMismatch, "capture"));
-    }
+    let pca = match &kmeans {
+        Err(e) => Err(*e),
+        Ok(k) => match k.record.as_ref().map(|r| r.folded_in.clone()) {
+            Err(e) => Err(*e),
+            Ok(None) => Err(Refusal::at(Reason::DigestMismatch, "kmeans_run_record")),
+            Ok(Some(f)) => s.named_run(&f.job_id, "math_pca", "pca_run_record", "pca_manifest")?,
+        },
+    };
+    let capture = match repness.manifest.as_ref().map(|m| m.capture.sha256.clone()) {
+        Err(e) => Err(*e),
+        Ok(sha256) => capture_now(&mut s, &sha256, tick)?,
+    };
+    let pair = pair::prove(Records {
+        zid,
+        math_env: label.to_owned(),
+        pca_chain: Chain {
+            root: pca_root,
+            key: pca_key,
+        },
+        kmeans_chain: Chain {
+            root: kmeans_root,
+            key: kmeans_key,
+        },
+        repness_chain: Chain {
+            root: repness_root,
+            key: repness_key,
+        },
+        repness,
+        kmeans,
+        pca,
+        capture,
+    })?;
 
     // Python's whole document and the moderation rows, within the bound.
     s.in_time()?;
@@ -402,8 +316,8 @@ fn sample_into(
     s.in_time()?;
     let get = |e: postgres::Error| of_database(&e);
     let doc_tick: i64 = row.try_get(0).map_err(get)?;
-    if doc_tick != tick {
-        return Err(moved(doc_tick, tick));
+    if doc_tick != pair.tick() {
+        return Err(moved(doc_tick, pair.tick()));
     }
     let column: String = row.try_get(2).map_err(get)?;
     let python: String = row
@@ -428,8 +342,8 @@ fn sample_into(
     s.in_time()?;
 
     // The cells' bound, before any vote is read.
-    let order =
-        read_pca(&pca.output).map_err(|_| Refusal::at(Reason::ResultUnreadable, "math_pca"))?;
+    let order = read_pca(&pair.pca().output)
+        .map_err(|_| Refusal::at(Reason::ResultUnreadable, "math_pca"))?;
     if order
         .order
         .rows
@@ -443,13 +357,7 @@ fn sample_into(
     // The votes up to T, the run's own.
     s.in_time()?;
     let deadline = s.began + settings.timeouts.read;
-    let votes = match votes::read_in(
-        s.tx,
-        zid,
-        manifest.capture.t,
-        settings.bounds.votes,
-        deadline,
-    ) {
+    let votes = match votes::read_in(s.tx, zid, pair.t(), settings.bounds.votes, deadline) {
         Ok(votes) => votes,
         Err(VotesFailure::TooMany) => return Err(Refusal::at(Reason::OverBound, "votes")),
         Err(VotesFailure::Undecodable) => return Err(Refusal::of(Reason::VotesUnreadable)),
@@ -458,10 +366,10 @@ fn sample_into(
         }
         Err(VotesFailure::Database(e)) => return Err(of_database(&e)),
     };
-    if votes.identity.storage_agree != manifest.storage_agree {
+    if votes.identity.storage_agree != pair.storage_agree() {
         return Err(Refusal::at(Reason::Inputs, "vote_sign"));
     }
-    if !same_votes(&repness_run.votes, &votes.identity) {
+    if !same_votes(pair.votes(), &votes.identity) {
         return Err(Refusal::of(Reason::VotesMoved));
     }
     // The read is accepted only inside its limit, the commit included: a
@@ -475,15 +383,47 @@ fn sample_into(
     }
     Ok(Read {
         identity,
-        manifest,
-        pca,
-        kmeans,
-        repness,
+        pair,
         python,
         column,
         comments,
         votes,
     })
+}
+
+/// The capture the manifest names, still stored, and Python's row now in
+/// this snapshot, as a record for the proof.
+fn capture_now(
+    s: &mut Sampling<'_, '_>,
+    sha256: &str,
+    tick: i64,
+) -> Result<Result<CaptureRecord, Refusal>, Refusal> {
+    if let Err(e) = kept(s.input(sha256, "capture"))? {
+        return Ok(Err(e));
+    }
+    s.in_time()?;
+    let now = match read_capture_in(s.tx, s.zid, &s.settings.math_env, DEFAULT_PROJECTION_LIMIT) {
+        Ok(capture) => capture,
+        Err(CaptureError::Absent | CaptureError::Uncommitted { .. }) => {
+            return Ok(Err(Refusal::of(Reason::PythonAbsent)));
+        }
+        Err(CaptureError::TooLarge { math_tick, .. }) if math_tick != tick => {
+            return Ok(Err(moved(math_tick, tick)));
+        }
+        Err(CaptureError::TooLarge { .. }) => {
+            return Ok(Err(Refusal::at(Reason::OverBound, "capture")));
+        }
+        Err(CaptureError::Database(e)) => return Err(of_database(&e)),
+        Err(_) => return Ok(Err(Refusal::of(Reason::PythonUnreadable))),
+    };
+    s.in_time()?;
+    Ok(Ok(CaptureRecord {
+        zid: now.zid(),
+        math_env: now.math_env().to_owned(),
+        math_tick: now.math_tick(),
+        t: now.t(),
+        sha256: now.digest(),
+    }))
 }
 
 fn moved(python_tick: i64, tick: i64) -> Refusal {

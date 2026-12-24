@@ -110,13 +110,13 @@ pub fn compute(read: &Read) -> Computed {
         return Computed::refused(Refusal::of(Reason::PythonUnreadable));
     };
     let unreadable = |field| Computed::refused(Refusal::at(Reason::ResultUnreadable, field));
-    let Ok(pca) = read_pca(&read.pca.output) else {
+    let Ok(pca) = read_pca(&read.pair.pca().output) else {
         return unreadable("math_pca");
     };
-    let Ok(kmeans) = read_kmeans(&read.kmeans.output) else {
+    let Ok(kmeans) = read_kmeans(&read.pair.kmeans().output) else {
         return unreadable("math_kmeans");
     };
-    let Ok(repness) = read_repness(&read.repness.output) else {
+    let Ok(repness) = read_repness(&read.pair.repness().output) else {
         return unreadable("math_repness");
     };
     let votes = &read.votes.votes;
@@ -249,7 +249,7 @@ pub fn compute(read: &Read) -> Computed {
         return Computed::refused(Refusal::of(Reason::RustDocumentRefused));
     };
     let built = document(&DocumentInputs {
-        zid: i64::from(read.manifest.zid),
+        zid: i64::from(read.pair.manifest().zid),
         raw: &raw,
         pca: &pca.pca,
         geometry: &geometry,

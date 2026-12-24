@@ -15,6 +15,9 @@ mod support;
 use polis_math_observer::{Bounds, Observer, Settings, Timeouts, votes};
 use polis_pca_kmeans::votes::StorageConvention;
 use polis_pca_kmeans::{Pid, Tid, Vote, VoteChoice};
+use polis_queue_adapter::jobs::math::admission::Manifest;
+use polis_queue_adapter::jobs::math::steps::{ResultRef, RunRecord};
+use polis_queue_adapter::jobs::math::store::put_input;
 use polis_queue_adapter::math::votes::{ReadLimits, read_votes_up_to};
 use postgres::{Client, NoTls};
 use serde_json::Value;
@@ -24,7 +27,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::{Db, LABEL, LOGIN, Recording, Replay, VW, ZID, host, observer_settings, url_for};
+use support::{
+    Db, ENV, LABEL, LOGIN, Recording, Replay, VW, ZID, host, observer_settings, url_for,
+};
 
 fn sample_with(r: &Replay, settings: &Settings) -> Value {
     r.sample(&mut Observer::default(), settings)
@@ -1071,4 +1076,108 @@ fn refused_inputs_carry_nothing_through_the_observer() {
         "UPDATE math_main SET data=jsonb_set(data,'{vote_stats,n_votes}','999999')",
     );
     never_judged(&line, "inputs", Some("cells"));
+}
+
+/// The run of `kind` at the update `tick` stored again with its run record
+/// and its manifest changed by `change` (each stored under its own digest,
+/// the run record naming the changed manifest), and linked to its result:
+/// the result's job and its own run record, to link it back.
+fn relink(
+    r: &mut Replay,
+    kind: &str,
+    tick: i64,
+    change: impl FnOnce(uuid::Uuid, &str, &mut RunRecord, &mut Manifest),
+) -> (uuid::Uuid, Option<String>) {
+    let (job, digest) = result_of(r, kind, tick);
+    let mut run = RunRecord::parse(&input_of(r, digest.as_deref().unwrap())).unwrap();
+    let mut manifest = Manifest::parse(&input_of(r, &run.manifest_sha256)).unwrap();
+    let output: String =
+        r.db.su
+            .query_one(
+                "SELECT output_sha256 FROM math_job_results WHERE job_id=$1",
+                &[&job],
+            )
+            .unwrap()
+            .get(0);
+    change(job, &output, &mut run, &mut manifest);
+    run.manifest_sha256 = put_input(&mut r.db.su, ENV, ZID, &manifest.bytes().unwrap()).unwrap();
+    let changed = put_input(&mut r.db.su, ENV, ZID, &run.bytes()).unwrap();
+    link(r, job, Some(&changed));
+    (job, digest)
+}
+
+/// The independent re-read's cases: a PCA run that names itself as its
+/// predecessor, and all three runs' cutoffs one above the capture's, were
+/// judged. Every relation among the three runs and the capture is required:
+/// a run or a manifest that names itself, a run whose predecessor is not its
+/// manifest's, a cutoff or a tick that is not the capture's. Each is no
+/// pair, and the pair is judged again once the runs are linked back.
+#[test]
+fn a_run_naming_itself_or_a_cutoff_not_the_captures_is_no_pair() {
+    let recording = Recording::read("vw-straight", &VW);
+    let mut r = Replay::new(&recording, &VW);
+    for n in 0..4 {
+        r.update(n);
+    }
+    let base = sample(&r);
+    assert_eq!(base["math_tick"], 3);
+    compared(&base);
+    let judged_again = |r: &Replay| assert_eq!(sample(r)["verdict"], base["verdict"]);
+    let self_ref = |job: uuid::Uuid, output: &str| ResultRef {
+        job_id: job.to_string(),
+        output_sha256: output.to_owned(),
+    };
+
+    // The re-read's case: the PCA run names itself as its predecessor.
+    let (job, back) = relink(&mut r, "math_pca", 3, |job, output, run, _| {
+        assert!(run.previous.is_some());
+        run.previous = Some(self_ref(job, output));
+    });
+    never_judged(&sample(&r), "digest_mismatch", Some("pca_run_record"));
+    link(&mut r, job, back.as_deref());
+    judged_again(&r);
+
+    // The k-means run names itself.
+    let (job, back) = relink(&mut r, "math_kmeans", 3, |job, output, run, _| {
+        assert!(run.previous.is_some());
+        run.previous = Some(self_ref(job, output));
+    });
+    never_judged(&sample(&r), "digest_mismatch", Some("kmeans_run_record"));
+    link(&mut r, job, back.as_deref());
+    judged_again(&r);
+
+    // The PCA run and its manifest both name the PCA job itself.
+    let (job, back) = relink(&mut r, "math_pca", 3, |job, output, run, manifest| {
+        let previous = manifest.previous.as_mut().unwrap();
+        previous.job_id = job.to_string();
+        previous.output_sha256 = output.to_owned();
+        run.previous = Some(self_ref(job, output));
+    });
+    never_judged(&sample(&r), "not_the_update", Some("pca_manifest"));
+    link(&mut r, job, back.as_deref());
+    judged_again(&r);
+
+    // The re-read's case: all three runs' cutoffs one above the capture's,
+    // the capture and the votes unchanged.
+    let mut saved = Vec::new();
+    for kind in ["math_pca", "math_kmeans", "math_repness"] {
+        saved.push(relink(&mut r, kind, 3, |_, _, run, manifest| {
+            assert_eq!(manifest.capture.t, base["t"].as_i64().unwrap());
+            manifest.capture.t += 1;
+            run.votes.t += 1;
+        }));
+    }
+    never_judged(&sample(&r), "not_the_update", Some("manifest"));
+    for (job, back) in saved {
+        link(&mut r, job, back.as_deref());
+    }
+    judged_again(&r);
+
+    // The representativeness run's cutoff alone one above its manifest's.
+    let (job, back) = relink(&mut r, "math_repness", 3, |_, _, run, _| {
+        run.votes.t += 1;
+    });
+    never_judged(&sample(&r), "digest_mismatch", Some("repness_run_record"));
+    link(&mut r, job, back.as_deref());
+    judged_again(&r);
 }
