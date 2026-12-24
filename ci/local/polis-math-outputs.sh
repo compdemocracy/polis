@@ -8,12 +8,13 @@
 # input, standard output, standard error and the process exit code), the
 # fixture checksums, the dependents rule, and the ported routines rule.
 #
-# The dependents rule: the one package that depends on this crate is the
-# parity harness polis-math-parity, by a dev-dependency (its tests), and no
-# package depends on that harness. No production package (polis-queue-adapter,
-# which builds polis-jobs, polis-api, or any other) depends on either, so
-# neither is compiled into an image's binaries. Any other edge, of any kind,
-# fails.
+# The dependents rule: the packages that depend on this crate are the parity
+# harness polis-math-parity, by a dev-dependency (its tests), and the
+# whole-document observer polis-math-observer, by a normal dependency; the
+# one package that depends on that harness is the observer. No production
+# package (polis-queue-adapter, which builds polis-jobs, polis-api, or any
+# other) depends on either, or on the observer, so none is compiled into an
+# image's binaries. Any other edge, of any kind, fails.
 #
 # The ported routines rule: no source file, manifest, lockfile or README
 # under queue-rs names a crate or a module of routines ported from another
@@ -162,9 +163,11 @@ def dependents(name):
                 found.add((pkg["name"], d["kind"] or "normal", d.get("target"), bool(d.get("optional")),
                            d.get("rename")))
     return found
+observer = ("polis-math-observer", "normal", None, False, None)
 allowed = {
-    "polis-math-outputs": {("polis-math-parity", "dev", None, False, None)},
-    "polis-math-parity": set(),
+    "polis-math-outputs": {("polis-math-parity", "dev", None, False, None), observer},
+    "polis-math-parity": {observer},
+    "polis-math-observer": set(),
 }
 bad = []
 for name, want in allowed.items():
@@ -176,7 +179,7 @@ for name, want in allowed.items():
 if bad:
     print("\n".join(bad)); sys.exit(1)
 PY3
-echo 'dependents rule: polis-math-outputs is depended on by polis-math-parity (dev) only; polis-math-parity by no package'
+echo 'dependents rule: polis-math-outputs is depended on by polis-math-parity (dev) and polis-math-observer (normal) only; polis-math-parity by polis-math-observer only; polis-math-observer by no package'
 
 # The ported routines rule. The names are of the crate and the module such
 # routines live in where they exist; neither is in this workspace.

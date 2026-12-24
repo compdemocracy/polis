@@ -11,9 +11,11 @@ database, no async runtime, no network, no files, no clock, no threads.
 (polis-queue-adapter, which builds `polis-jobs`, polis-api or any other)
 names it, so it is compiled into none of them, and what the math job daemon
 computes, writes and logs is what it was. `make check-polis-math-outputs`
-holds the edges (`cargo metadata`: the one package that depends on this
-crate is the parity harness polis-math-parity, by a dev-dependency for its
-tests, and no package depends on that harness; any other edge fails the
+holds the edges (`cargo metadata`: the packages that depend on this crate
+are the parity harness polis-math-parity, by a dev-dependency for its tests,
+and the whole-document observer polis-math-observer, by a normal dependency;
+the one package that depends on that harness is the observer; no production
+package depends on either, or on the observer; any other edge fails the
 check).
 
 ## What it holds

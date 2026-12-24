@@ -404,6 +404,10 @@ check-polis-math-outputs: ## Run the math outputs crate's checks (tallies, prior
 check-polis-math-parity: ## Run the math parity crate's checks (case, recording, rules, comparer; its dependents rule)
 	@bash ci/local/polis-math-parity.sh
 
+.PHONY: check-polis-math-observer
+check-polis-math-observer: ## Run the whole-document observer's checks (unit, database and public replay tests; needs POLIS_JOBS_TEST_DATABASE_URL; its dependents rule)
+	@bash ci/local/polis-math-observer.sh
+
 .PHONY: check-production-compile-set
 check-production-compile-set: ## Build the Delphi and API images' Rust binaries from a copy of only what those images copy (queue-rs and the VERSION files; not the migration image)
 	@bash ci/local/production-compile-set.sh

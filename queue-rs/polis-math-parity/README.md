@@ -17,8 +17,9 @@ says what "the same" means and judges it. It holds four things:
   report out, with every discrete difference (its update and path), the
   largest float difference of every field, and every tie it named.
 
-It is a library nothing calls yet. It is a member of the `queue-rs`
-workspace, and no package depends on it: no production package compiles it.
+It is a library. It is a member of the `queue-rs` workspace, and one package
+depends on it: the whole-document observer (polis-math-observer), a program
+no production image builds. No production package compiles it.
 It touches no database, it is not on the participation path, and it writes no
 vote. It is pure: no files, network, clock, environment, threads or hash
 maps; whoever runs it reads the files and hands it their bytes.
@@ -309,7 +310,8 @@ unordered hash map; `parity-gen` reads its arguments and writes standard
 output, and nothing else), the fixture checksums (this crate's `tests/fixtures/*/SHA256SUMS`, and
 its copies, in `tests/fixtures/chain/`, of the two polis-pca-kmeans recordings `tests/chain.rs`
 reads), and the
-dependents rule (no package depends on this crate; any edge fails), and
+dependents rule (the one package that depends on this crate is the observer,
+polis-math-observer, by a normal dependency; any other edge fails), and
 this crate's own dependency rule (normal dependencies polis-pca-kmeans,
 serde, serde_json and sha2 only; dev-dependencies workspace crates only). It needs
 the pinned Rust and Python 3; no Docker, no database.

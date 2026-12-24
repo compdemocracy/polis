@@ -19,7 +19,8 @@
 //!
 //! A pure library: no database, no network, no files, no clock, no threads.
 //! Whoever runs it reads the files and hands this crate their bytes.
-//! No package depends on it.
+//! One package depends on it: the whole-document observer
+//! (polis-math-observer), which no production image builds.
 
 pub mod case;
 pub mod compare;
