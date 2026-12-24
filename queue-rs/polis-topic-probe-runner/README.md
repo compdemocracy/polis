@@ -82,20 +82,22 @@ nothing on standard output, and nothing touched.
 | no shared IPC, no `/dev/shm` | `--ipc=none` | `IpcMode` |
 | a private cgroup namespace | `--cgroupns=private` | `CgroupnsMode` |
 | a private PID namespace | the runtime's default | `PidMode` there and `""` or `private` |
-| CPU | `--cpus` (default 1) | `NanoCpus` |
-| memory, no swap | `--memory`, `--memory-swap` the same (default 1.5 GiB) | `Memory`, `MemorySwap` |
-| processes | `--pids-limit` (default 16) | `PidsLimit` |
+| CPU | `--cpus` (default 1) | `NanoCpus` there, a whole number, equal to what was asked |
+| memory, no swap | `--memory`, `--memory-swap` the same (default 1.5 GiB) | `Memory` and `MemorySwap` there, whole numbers, both equal to what was asked |
+| processes | `--pids-limit` (default 16) | `PidsLimit` there, a whole number, equal to what was asked |
 | scratch | none, or `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=<n>` (`--scratch-bytes`, default 0: none) | `Tmpfs` |
 | no log kept by the runtime | `--log-driver=none` | `LogConfig.Type` |
 | no image pulled | `--pull=never` | the image was inspected first |
-| no environment, socket, device, port or secret | nothing passed | `Config.Env` is the image's own; no device, no port |
+| no environment, socket, device, port or secret | nothing passed | `Config.Env` is exactly the image's own `Config.Env` (entry for entry, in order, `PATH` included; the image must report one); `Devices`, `DeviceRequests` and `DeviceCgroupRules` there and empty; no port |
 | the program and its one argument | `--entrypoint=<program>`, `/request`, `--workdir=/request` | `Entrypoint`, `Cmd`, `WorkingDir`; no standard input, no terminal |
 
 Each setting is proven by the inspection, affirmatively: a field the runtime
 always reports must be there and say the setting, and a missing field is no
 evidence (`isolation_unavailable`, naming the setting). Only `Tmpfs`, which
 the runtime leaves out when there is none, may be absent, and only when no
-scratch was asked for. The line names what was proven (`isolation`), the
+scratch was asked for. A limit the runner cannot express as the runtime's
+number (above its range) is never compared with a missing one: it is
+`isolation_unavailable` too. The line names what was proven (`isolation`), the
 fixed set: `network`, `read-only`, `user`, `cap-drop`, `privileged`,
 `no-new-privileges`, `ipc`, `cgroupns`, `pid-namespace`, `cpus`, `memory`,
 `memory-swap`, `pids-limit`, `tmpfs`, `mount`, `devices`, `log-driver`,
@@ -179,7 +181,10 @@ naming the created id and never the name; a name already taken and a
 `create` with no id, after which nothing is touched; a removal that failed
 or was not confirmed, never `removed`; `equal` with both chain flags false,
 and a stream of one valid line and four bytes more; an inspection without its
-PID and user namespace fields, which never starts the program.
+PID and user namespace fields, one whose environment is not exactly the
+image's (`PATH` changed, an entry changed, added or missing), one with a
+device request or a device rule, and one without a limit, with or without
+an oversized argument: none of these starts the program.
 
 The checks of the line (the contract fixture's line, an all-`equal` line,
 `equal` beside a `measured` stage, another run's identity, a duplicate key at

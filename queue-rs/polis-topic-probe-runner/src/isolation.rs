@@ -25,6 +25,15 @@
 //! and only when no scratch was asked for. What is proven is [`PROVEN`],
 //! the fixed set the runner's line names.
 //!
+//! Three of them are held exactly. The environment: the container's must be
+//! the image's own, entry for entry and in order, with nothing added or
+//! changed (`PATH` included), and the image's inspection must report one.
+//! The devices: no device mapped, no device request (a GPU among them) and
+//! no device permission rule. The limits: each of CPU, memory, memory with
+//! swap and process count must be reported as a whole number, above zero,
+//! equal to what the runner asked for; a limit the runner cannot express as
+//! the runtime's number is never compared with a missing one.
+//!
 //! Not promised: a user namespace of its own. The runtime's command line
 //! offers none per container (only a daemon set to remap users gives one),
 //! so the container shares the host's user namespace, and its user (65534 by
@@ -306,9 +315,15 @@ pub fn no_such_container(message: &str) -> bool {
 /// hold.
 pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Option<&'static str> {
     let host = |key: &'static str| ["HostConfig", key];
-    let memory = i64::try_from(plan.limits.memory_bytes).ok();
-    let nano_cpus = i64::try_from(plan.limits.cpus_milli.saturating_mul(1_000_000)).ok();
-    let pids = i64::try_from(plan.limits.pids).ok();
+    // What the runner asked for, as the runtime reports it; none when it
+    // cannot be (above the runtime's range, or zero), and then no limit
+    // holds.
+    let asked = |n: Option<u64>| n.and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0);
+    let memory = asked(Some(plan.limits.memory_bytes));
+    let nano_cpus = asked(plan.limits.cpus_milli.checked_mul(1_000_000));
+    let pids = asked(Some(plan.limits.pids));
+    // Both there, and the same.
+    let limit = |key: &'static str, asked: Option<i64>| matches!((number(container, &host(key)), asked), (Some(seen), Some(asked)) if seen == asked);
     let mounts = container.get("Mounts").and_then(Value::as_array);
     let env = container
         .get("Config")
@@ -355,13 +370,10 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
             "pid-namespace",
             matches!(text(container, &host("PidMode")), Some("" | "private")),
         ),
-        ("cpus", number(container, &host("NanoCpus")) == nano_cpus),
-        ("memory", number(container, &host("Memory")) == memory),
-        (
-            "memory-swap",
-            number(container, &host("MemorySwap")) == memory,
-        ),
-        ("pids-limit", number(container, &host("PidsLimit")) == pids),
+        ("cpus", limit("NanoCpus", nano_cpus)),
+        ("memory", limit("Memory", memory)),
+        ("memory-swap", limit("MemorySwap", memory)),
+        ("pids-limit", limit("PidsLimit", pids)),
         ("tmpfs", tmpfs_holds(plan, container)),
         (
             "mount",
@@ -369,12 +381,20 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
                 m.len() == 1
                     && text(&m[0], &["Type"]) == Some("bind")
                     && text(&m[0], &["Destination"]) == Some(MOUNT_TARGET)
-                    && text(&m[0], &["Source"]) == plan.dir.to_str()
+                    && plan
+                        .dir
+                        .to_str()
+                        .is_some_and(|dir| text(&m[0], &["Source"]) == Some(dir))
                     && flag(&m[0], &["RW"]) == Some(false)
             }) && empty(container, &host("Binds"))
                 && empty(container, &host("VolumesFrom")),
         ),
-        ("devices", empty(container, &host("Devices"))),
+        (
+            "devices",
+            empty(container, &host("Devices"))
+                && empty(container, &host("DeviceRequests"))
+                && empty(container, &host("DeviceCgroupRules")),
+        ),
         (
             "log-driver",
             text(container, &["HostConfig", "LogConfig", "Type"]) == Some("none"),
@@ -393,10 +413,10 @@ pub fn unhonoured(plan: &Plan, container: &Value, image_env: &[String]) -> Optio
         (
             "environment",
             env.is_some_and(|e| {
-                e.iter().all(|e| {
-                    e.as_str()
-                        .is_some_and(|e| image_env.iter().any(|i| i == e) || e.starts_with("PATH="))
-                })
+                e.len() == image_env.len()
+                    && e.iter()
+                        .zip(image_env)
+                        .all(|(e, i)| e.as_str() == Some(i.as_str()))
             }),
         ),
         (
@@ -473,6 +493,8 @@ mod tests {
                 "Binds": null,
                 "VolumesFrom": null,
                 "Devices": [],
+                "DeviceRequests": null,
+                "DeviceCgroupRules": null,
                 "LogConfig": {"Type": "none", "Config": {}},
                 "PortBindings": {},
                 "PublishAllPorts": false
@@ -603,7 +625,7 @@ mod tests {
     fn a_setting_whose_evidence_is_missing_is_named_and_never_assumed() {
         // Each field the runtime always reports, taken out of the
         // inspection: the setting it proves is not proven.
-        let cases: [(&str, &[&str]); 17] = [
+        let cases: [(&str, &[&str]); 22] = [
             ("network", &["HostConfig", "NetworkMode"]),
             ("read-only", &["HostConfig", "ReadonlyRootfs"]),
             ("user", &["Config", "User"]),
@@ -614,9 +636,14 @@ mod tests {
             ("cgroupns", &["HostConfig", "CgroupnsMode"]),
             ("pid-namespace", &["HostConfig", "PidMode"]),
             ("cpus", &["HostConfig", "NanoCpus"]),
+            ("memory", &["HostConfig", "Memory"]),
+            ("memory-swap", &["HostConfig", "MemorySwap"]),
+            ("pids-limit", &["HostConfig", "PidsLimit"]),
             ("mount", &["HostConfig", "Binds"]),
             ("mount", &["HostConfig", "VolumesFrom"]),
             ("devices", &["HostConfig", "Devices"]),
+            ("devices", &["HostConfig", "DeviceRequests"]),
+            ("devices", &["HostConfig", "DeviceCgroupRules"]),
             ("log-driver", &["HostConfig", "LogConfig"]),
             ("stdin", &["Config", "OpenStdin"]),
             ("environment", &["Config", "Env"]),
@@ -662,6 +689,124 @@ mod tests {
         }
         assert_eq!(unhonoured(&none, &v, &image_env()), None);
         assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("tmpfs"));
+    }
+
+    #[test]
+    fn the_environment_must_be_the_image_s_own_exactly() {
+        let refused = |edit: fn(&mut Value)| {
+            let mut v = honoured();
+            edit(&mut v);
+            unhonoured(&plan(), &v, &image_env())
+        };
+        // PATH changed, an entry changed, one added, one taken away, the
+        // order changed, an entry that is not text: each is named.
+        for edit in [
+            (|v: &mut Value| v["Config"]["Env"][0] = json!("PATH=/unexpected:/usr/bin:/bin"))
+                as fn(&mut Value),
+            |v| v["Config"]["Env"][1] = json!("LANG=unexpected"),
+            |v| {
+                v["Config"]["Env"] = json!([
+                    "PATH=/usr/local/bin:/usr/bin:/bin",
+                    "LANG=C.UTF-8",
+                    "LANG=C.UTF-8"
+                ])
+            },
+            |v| v["Config"]["Env"] = json!(["LANG=C.UTF-8"]),
+            |v| v["Config"]["Env"] = json!(["LANG=C.UTF-8", "PATH=/usr/local/bin:/usr/bin:/bin"]),
+            |v| v["Config"]["Env"][1] = json!(7),
+        ] {
+            assert_eq!(refused(edit), Some("environment"));
+        }
+        // An image with no environment of its own leaves the container none.
+        let mut v = honoured();
+        v["Config"]["Env"] = json!([]);
+        assert_eq!(unhonoured(&plan(), &v, &[]), None);
+        assert_eq!(unhonoured(&plan(), &honoured(), &[]), Some("environment"));
+    }
+
+    #[test]
+    fn a_device_request_or_a_device_rule_is_named() {
+        let mut v = honoured();
+        v["HostConfig"]["DeviceRequests"] =
+            json!([{"Driver": "nvidia", "Count": 1, "Capabilities": [["gpu"]]}]);
+        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("devices"));
+        let mut v = honoured();
+        v["HostConfig"]["DeviceCgroupRules"] = json!(["c 1:3 r"]);
+        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("devices"));
+        let mut v = honoured();
+        v["HostConfig"]["Devices"] = json!([{"PathOnHost": "/dev/null"}]);
+        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("devices"));
+        // Reported as an empty list: none.
+        let mut v = honoured();
+        v["HostConfig"]["DeviceRequests"] = json!([]);
+        v["HostConfig"]["DeviceCgroupRules"] = json!([]);
+        assert_eq!(unhonoured(&plan(), &v, &image_env()), None);
+    }
+
+    #[test]
+    fn a_limit_is_held_only_when_both_are_there_and_equal() {
+        let oversized = 1u64 << 63;
+        for (name, key, limits) in [
+            (
+                "pids-limit",
+                "PidsLimit",
+                Limits {
+                    pids: oversized,
+                    ..plan().limits
+                },
+            ),
+            (
+                "memory",
+                "Memory",
+                Limits {
+                    memory_bytes: oversized,
+                    ..plan().limits
+                },
+            ),
+            (
+                "cpus",
+                "NanoCpus",
+                Limits {
+                    cpus_milli: 10_000_000_000_000,
+                    ..plan().limits
+                },
+            ),
+        ] {
+            let too_big = Plan { limits, ..plan() };
+            // The field missing and the runner's own figure not expressible:
+            // never taken as the same.
+            let mut v = honoured();
+            if let Some(h) = v["HostConfig"].as_object_mut() {
+                h.remove(key);
+                if key == "Memory" {
+                    h.remove("MemorySwap");
+                }
+            }
+            assert_eq!(unhonoured(&too_big, &v, &image_env()), Some(name), "{key}");
+            // Nor with the field there.
+            assert_eq!(
+                unhonoured(&too_big, &honoured(), &image_env()),
+                Some(name),
+                "{key}"
+            );
+            // A figure that is not a whole number, or not the one asked for.
+            for seen in [json!(null), json!("16"), json!(1.5), json!(-1), json!(17)] {
+                let mut v = honoured();
+                v["HostConfig"][key] = seen.clone();
+                if key == "Memory" {
+                    v["HostConfig"]["MemorySwap"] = seen.clone();
+                }
+                assert_eq!(
+                    unhonoured(&plan(), &v, &image_env()),
+                    Some(name),
+                    "{key} {seen}"
+                );
+            }
+        }
+        // Memory with swap must be the memory asked for, there and numeric.
+        let mut v = honoured();
+        v["HostConfig"]["MemorySwap"] = json!(1_610_612_737i64);
+        assert_eq!(unhonoured(&plan(), &v, &image_env()), Some("memory-swap"));
     }
 
     #[test]

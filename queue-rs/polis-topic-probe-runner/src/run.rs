@@ -228,21 +228,20 @@ fn execute(plan: &Plan, identity: &Identity, started: Instant) -> Report {
         return refused("interrupted", None);
     }
 
-    // The image's own environment: all the container may hold.
+    // The image's own environment: exactly what the container must hold.
+    // An image whose inspection reports none, or an entry that is not text,
+    // is no evidence: nothing is created.
     let Some(image) = inspect(plan, "image", &plan.image) else {
         return refused("image_unavailable", None);
     };
-    let image_env: Vec<String> = image
+    let image_env: Option<Vec<String>> = image
         .get("Config")
         .and_then(|c| c.get("Env"))
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+        .and_then(|a| a.iter().map(|e| e.as_str().map(str::to_owned)).collect());
+    let Some(image_env) = image_env else {
+        return refused("isolation_unavailable", Some("environment"));
+    };
 
     // Nothing was made by a create that failed or printed no id: nothing is
     // touched.
