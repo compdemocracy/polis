@@ -55,14 +55,14 @@ describe('Client Admin: Conversation Management', () => {
   describe('Create New Conversation', () => {
     it('should create a new conversation from the admin interface', () => {
       // Should see the conversations list
-      cy.get('h3').should('contain.text', 'All Conversations')
+      cy.get('h1').should('have.text', 'Conversations')
 
       // Verify our pre-existing conversation is in the list
       cy.contains('Pre-existing Test Conversation').should('exist')
 
       // Click create new conversation button
       cy.get('button')
-        .contains(/create new conversation/i)
+        .contains(/^new conversation$/i)
         .click()
 
       cy.get('button')
@@ -82,18 +82,46 @@ describe('Client Admin: Conversation Management', () => {
       })
 
       // Should see the configure page
-      cy.get('h3').should('contain.text', 'Configure')
+      cy.get('h1').should('contain.text', 'Configure')
 
       // Should see topic and description fields
-      cy.get('input[data-testid="topic"]').should('be.visible')
+      cy.get('textarea[data-testid="topic"]').should('be.visible')
       cy.get('textarea[data-testid="description"]').should('be.visible')
+    })
+
+    it('cancels without creating and keeps the entered details on a closed conversation', () => {
+      const topic = `Closed conversation ${Date.now()}`
+      const description = 'Review the questions before opening participation.'
+      cy.intercept('POST', '/api/v3/conversations').as('createConversation')
+      cy.contains('button', /^new conversation$/i).click()
+      cy.get('dialog [name="topic"]').type('Discard this')
+      cy.contains('dialog button', 'Cancel').click()
+      cy.get('dialog').should('not.exist')
+      cy.get('@createConversation.all').should('have.length', 0)
+
+      cy.contains('button', /^new conversation$/i).click()
+      cy.get('dialog [name="topic"]').should('have.value', '').type(topic)
+      cy.get('dialog [name="description"]').type(description)
+      cy.get('dialog [name="open"]').should('be.checked').uncheck()
+      cy.contains('dialog button', 'Create conversation').click()
+
+      cy.wait('@createConversation').then(({ response }) => {
+        const id = response.body.conversation_id
+        expect(id).to.be.a('string').and.not.be.empty
+        cy.location('pathname').should('eq', `/m/${id}`)
+        getConversationDetails(id).should('include', { topic, description, is_active: false })
+      })
+      cy.get('[data-testid="topic"]').should('have.value', topic)
+      cy.get('[data-testid="description"]').should('have.value', description)
+      cy.get('[data-testid="is_active"]').should('not.be.checked')
+      cy.get('@createConversation.all').should('have.length', 1)
     })
 
     it('should allow configuring conversation details', () => {
       // Create a conversation first
       cy.visit('/')
       cy.get('button')
-        .contains(/create new conversation/i)
+        .contains(/^new conversation$/i)
         .click()
 
       cy.get('button')
@@ -111,50 +139,52 @@ describe('Client Admin: Conversation Management', () => {
       const testTopic = `E2E Test Conversation ${timestamp}`
       const testDescription = `This is a test conversation created via e2e testing at ${new Date().toISOString()}`
 
-      // Set up API intercepts to wait for the actual save requests
-      cy.intercept('PUT', '/api/v3/conversations').as('updateConversation')
+      // Hold the real response until the user has started the next field.
+      let releaseTopic
+      const editingDescription = new Cypress.Promise((resolve) => {
+        releaseTopic = resolve
+      })
+      cy.intercept('PUT', '/api/v3/conversations', (req) => {
+        if (req.body.topic === testTopic) req.continue(() => editingDescription)
+      }).as('updateConversation')
 
       // Fill in topic
-      cy.get('input[data-testid="topic"]').should('not.be.disabled')
-      cy.get('input[data-testid="topic"]').clear()
-      cy.get('input[data-testid="topic"]').type(testTopic)
-      cy.get('input[data-testid="topic"]').blur()
+      cy.get('textarea[data-testid="topic"]').should('not.be.disabled')
+      cy.get('textarea[data-testid="topic"]').clear()
+      cy.get('textarea[data-testid="topic"]').type(testTopic)
+      cy.get('textarea[data-testid="topic"]').blur()
 
-      // Wait for the actual API call to complete
-      cy.wait('@updateConversation').then((interception) => {
-        expect(interception.response.statusCode).to.eq(200)
-      })
-
-      // Fill in description
+      cy.contains('[role="status"]', 'Saving').should('be.visible')
       cy.get('textarea[data-testid="description"]').should('not.be.disabled')
       cy.get('textarea[data-testid="description"]').clear()
       cy.get('textarea[data-testid="description"]').type(testDescription)
-      cy.get('textarea[data-testid="description"]').blur()
+      cy.then(() => releaseTopic())
+      cy.wait('@updateConversation').then((interception) => {
+        expect(interception.response.statusCode).to.eq(200)
+      })
+      cy.contains('[role="status"]', 'Editing').should('be.visible')
+      cy.get('textarea[data-testid="description"]').should('have.value', testDescription).blur()
 
       // Wait for the actual API call to complete
       cy.wait('@updateConversation').then((interception) => {
         expect(interception.response.statusCode).to.eq(200)
       })
 
-      // Test checkboxes
+      // Change both switches without waiting for the first response.
       cy.get('input[data-testid="vis_type"]').should('not.be.checked').check()
-      cy.wait('@updateConversation').then((interception) => {
-        expect(interception.response.statusCode).to.eq(200)
-      })
-
       cy.get('input[data-testid="write_type"]').should('be.checked').uncheck()
-      cy.wait('@updateConversation').then((interception) => {
-        expect(interception.response.statusCode).to.eq(200)
-      })
+      cy.wait('@updateConversation').its('response.statusCode').should('eq', 200)
+      cy.wait('@updateConversation').its('response.statusCode').should('eq', 200)
+      cy.contains('[role="status"]', 'Up to date').should('be.visible')
 
-      // Verify the conversation exists via API
       cy.then(() => {
-        if (testConversationId) {
-          getConversationDetails(testConversationId).then((details) => {
-            expect(details.topic).to.equal(testTopic)
-            console.log(`✅ Conversation configured: ${details.topic}`)
-          })
-        }
+        expect(testConversationId).to.be.a('string').and.not.be.empty
+        getConversationDetails(testConversationId).should('include', {
+          topic: testTopic,
+          description: testDescription,
+          vis_type: 1,
+          write_type: 0,
+        })
       })
     })
   })
@@ -164,20 +194,19 @@ describe('Client Admin: Conversation Management', () => {
       cy.visit('/')
 
       // Should see conversations list
-      cy.get('h3').should('contain.text', 'All Conversations')
+      cy.get('h1').should('have.text', 'Conversations')
 
       // Should see the create button
-      cy.get('button').contains('Create new conversation').should('exist')
+      cy.get('button').contains('New conversation').should('exist')
 
-      // Should see our pre-existing conversation in the list
-      // Look for conversation cards by their content structure (topic + participants)
-      cy.contains('participants').should('exist')
+      // Check the count in this row, since the sort control also mentions participants.
+      cy.contains('tr', 'Pre-existing Test Conversation')
+        .find('.list-people .list-phrase')
+        .invoke('text')
+        .should('match', /^[\d,]+ participants?$/)
 
-      // Find the pre-existing conversation by its topic text
-      cy.contains('Pre-existing Test Conversation').should('exist')
-
-      // Verify the conversation structure exists
-      cy.contains('This conversation exists before each test runs').should('exist')
+      cy.contains('button', 'Show descriptions').click()
+      cy.contains('This conversation exists before each test runs').should('be.visible')
     })
 
     it('should allow navigation between conversation admin sections', () => {
@@ -188,7 +217,7 @@ describe('Client Admin: Conversation Management', () => {
 
       // Should navigate to conversation admin page
       cy.url().should('include', `/m/${preExistingConversationId}`)
-      cy.get('h3').should('contain.text', 'Configure')
+      cy.get('h1').should('contain.text', 'Configure')
 
       // Test navigation to different sections
       const sections = [
@@ -226,7 +255,7 @@ describe('Client Admin: Conversation Management', () => {
       cy.visit(`/m/${preExistingConversationId}`)
 
       // Should be on configure page
-      cy.get('h3').should('contain.text', 'Configure')
+      cy.get('h1').should('contain.text', 'Configure')
 
       // Look for seed comments section
       cy.contains('Seed Comments').should('exist')
@@ -267,10 +296,10 @@ describe('Client Admin: Conversation Management', () => {
       // Navigate to Distribute section
       cy.get('a').contains('Distribute').click()
       cy.url().should('include', 'share')
-      cy.get('h3').should('contain.text', 'Distribute')
+      cy.get('h1').should('contain.text', 'Distribute')
 
       // Should see sharing URL
-      cy.contains('Share').should('exist')
+      cy.contains('h2', 'Participant link').should('be.visible')
 
       const { host: polisHost } = getPolisURL()
 
@@ -306,7 +335,7 @@ describe('Client Admin: Conversation Management', () => {
       cy.url().should('include', 'comments')
 
       // Should show moderation interface
-      cy.get('h3').should('contain.text', 'Moderate')
+      cy.get('h1').should('contain.text', 'Moderate')
 
       // Navigate to Accepted and verify pre-existing seed comments are visible
       cy.get('[data-testid="filter-approved"]').click()
@@ -325,7 +354,7 @@ describe('Client Admin: Conversation Management', () => {
       // Navigate to Monitor section
       cy.get('a').contains('Monitor').click()
       cy.url().should('include', 'stats')
-      cy.get('h3').should('contain.text', 'Monitor')
+      cy.get('h1').should('contain.text', 'Monitor')
 
       cy.log('✅ Monitoring interface accessible')
     })
@@ -338,7 +367,7 @@ describe('Client Admin: Conversation Management', () => {
       // Navigate to Report section
       cy.get('a').contains('Report').click()
       cy.url().should('include', 'reports')
-      cy.get('h3').should('contain.text', 'Report')
+      cy.get('h1').should('contain.text', 'Report')
 
       cy.log('✅ Reporting interface accessible')
     })
@@ -353,7 +382,7 @@ describe('Client Admin: Conversation Management', () => {
       // 1. Create conversation
       cy.visit('/')
       cy.get('button')
-        .contains(/create new conversation/i)
+        .contains(/^new conversation$/i)
         .click()
 
       cy.get('button')
@@ -372,9 +401,9 @@ describe('Client Admin: Conversation Management', () => {
       cy.intercept('PUT', '/api/v3/conversations').as('updateConversation')
 
       // 2. Configure basic settings
-      cy.get('input[data-testid="topic"]').clear()
-      cy.get('input[data-testid="topic"]').type(testTopic)
-      cy.get('input[data-testid="topic"]').blur()
+      cy.get('textarea[data-testid="topic"]').clear()
+      cy.get('textarea[data-testid="topic"]').type(testTopic)
+      cy.get('textarea[data-testid="topic"]').blur()
       cy.wait('@updateConversation')
 
       cy.get('textarea[data-testid="description"]').clear()

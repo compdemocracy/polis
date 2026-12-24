@@ -73,9 +73,7 @@ describe('InviteTree', () => {
   describe('when invite tree is not enabled', () => {
     it('shows disabled message', () => {
       renderWithProviders(<InviteTree />)
-      expect(
-        screen.getByText(/Invite Tree is not enabled. To use this feature, enable Invite Tree/)
-      ).toBeInTheDocument()
+      expect(screen.getByText(/Invite Tree is off. Turn it on in Configure/)).toBeInTheDocument()
     })
 
     it('does not show waves section', () => {
@@ -161,8 +159,8 @@ describe('InviteTree', () => {
       renderWithProviders(<InviteTree />, { store })
 
       await waitFor(() => {
-        expect(screen.getByText(/Wave 1 \(parent 0\)/)).toBeInTheDocument()
-        expect(screen.getByText(/Wave 2 \(parent 1\)/)).toBeInTheDocument()
+        expect(screen.getByRole('row', { name: /^1 Root / })).toBeInTheDocument()
+        expect(screen.getByRole('row', { name: '2 1 3 0 150' })).toBeInTheDocument()
       })
     })
 
@@ -177,7 +175,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          expect(screen.getByText('Create Next Wave')).toBeInTheDocument()
+          expect(screen.getByRole('heading', { name: 'Create wave 1' })).toBeInTheDocument()
         })
       })
 
@@ -186,9 +184,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          expect(
-            screen.getByText(/Invites per user \(granted to each participant/)
-          ).toBeInTheDocument()
+          expect(screen.getByRole('spinbutton', { name: 'Invites per person' })).toBeInTheDocument()
         })
       })
 
@@ -197,7 +193,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          expect(screen.getByText(/Owner invites \(additional invites for you/)).toBeInTheDocument()
+          expect(screen.getByRole('spinbutton', { name: 'Owner invites' })).toBeInTheDocument()
         })
       })
 
@@ -206,7 +202,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          expect(screen.getByText(/Parent wave \(optional override\)/)).toBeInTheDocument()
+          expect(screen.getByRole('combobox', { name: 'Parent wave' })).toBeInTheDocument()
         })
       })
 
@@ -237,7 +233,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: 'Create wave' })
           expect(button).toBeDisabled()
         })
       })
@@ -250,9 +246,30 @@ describe('InviteTree', () => {
           const input = screen.getAllByRole('spinbutton')[0]
           fireEvent.change(input, { target: { value: '5' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: 'Create wave' })
           expect(button).not.toBeDisabled()
         })
+      })
+
+      it('rejects negative, fractional and oversized counts in either field', async () => {
+        const store = createMockStore({ treevite_enabled: true })
+        renderWithProviders(<InviteTree />, { store })
+        await screen.findByText('No waves yet. Create the initial wave below.')
+        const perPerson = screen.getByLabelText('Invites per person')
+        const owner = screen.getByLabelText('Owner invites')
+        const submit = screen.getByRole('button', { name: 'Create wave' })
+        fireEvent.change(owner, { target: { value: '1' } })
+        for (const value of ['-1', '0.5', '1001']) {
+          fireEvent.change(perPerson, { target: { value } })
+          expect(submit).toBeDisabled()
+        }
+        fireEvent.change(perPerson, { target: { value: '0' } })
+        expect(submit).toBeEnabled()
+        fireEvent.click(submit)
+        await screen.findByText('Created wave 1 with 10 invites.')
+        expect(perPerson).toHaveValue(null)
+        expect(owner).toHaveValue(null)
+        expect(submit).toBeDisabled()
       })
 
       it('enables create button when owner invites has value', async () => {
@@ -263,7 +280,7 @@ describe('InviteTree', () => {
           const input = screen.getAllByRole('spinbutton')[1]
           fireEvent.change(input, { target: { value: '10' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: 'Create wave' })
           expect(button).not.toBeDisabled()
         })
       })
@@ -272,16 +289,16 @@ describe('InviteTree', () => {
         const store = createMockStore({ treevite_enabled: true })
         renderWithProviders(<InviteTree />, { store })
 
-        await waitFor(() => {
-          const ipuInput = screen.getAllByRole('spinbutton')[0]
-          const ownerInput = screen.getAllByRole('spinbutton')[1]
+        await waitFor(() => expect(screen.queryByTestId('spinner')).not.toBeInTheDocument())
+        const ipuInput = screen.getAllByRole('spinbutton')[0]
+        const ownerInput = screen.getAllByRole('spinbutton')[1]
 
-          fireEvent.change(ipuInput, { target: { value: '5' } })
-          fireEvent.change(ownerInput, { target: { value: '10' } })
+        fireEvent.change(ipuInput, { target: { value: '5' } })
+        fireEvent.change(ownerInput, { target: { value: '10' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
-          fireEvent.click(button)
-        })
+        const button = screen.getByRole('button', { name: 'Create wave' })
+        expect(button).toBeEnabled()
+        fireEvent.click(button)
 
         await waitFor(() => {
           expect(PolisNet.polisPost).toHaveBeenCalledWith('/api/v3/treevite/waves', {
@@ -299,16 +316,16 @@ describe('InviteTree', () => {
         const store = createMockStore({ treevite_enabled: true })
         renderWithProviders(<InviteTree />, { store })
 
-        await waitFor(() => {
-          const ipuInput = screen.getAllByRole('spinbutton')[0]
-          fireEvent.change(ipuInput, { target: { value: '5' } })
+        await waitFor(() => expect(screen.queryByTestId('spinner')).not.toBeInTheDocument())
+        const ipuInput = screen.getAllByRole('spinbutton')[0]
+        fireEvent.change(ipuInput, { target: { value: '5' } })
 
-          const select = screen.getByRole('combobox')
-          fireEvent.change(select, { target: { value: '0' } })
+        const select = screen.getByRole('combobox')
+        fireEvent.change(select, { target: { value: '0' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
-          fireEvent.click(button)
-        })
+        const button = screen.getByRole('button', { name: 'Create wave' })
+        expect(button).toBeEnabled()
+        fireEvent.click(button)
 
         await waitFor(() => {
           expect(PolisNet.polisPost).toHaveBeenCalledWith('/api/v3/treevite/waves', {
@@ -327,13 +344,13 @@ describe('InviteTree', () => {
         const store = createMockStore({ treevite_enabled: true })
         renderWithProviders(<InviteTree />, { store })
 
-        await waitFor(() => {
-          const input = screen.getAllByRole('spinbutton')[0]
-          fireEvent.change(input, { target: { value: '5' } })
+        await waitFor(() => expect(screen.queryByTestId('spinner')).not.toBeInTheDocument())
+        const input = screen.getAllByRole('spinbutton')[0]
+        fireEvent.change(input, { target: { value: '5' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
-          fireEvent.click(button)
-        })
+        const button = screen.getByRole('button', { name: 'Create wave' })
+        expect(button).toBeEnabled()
+        fireEvent.click(button)
 
         await waitFor(() => {
           expect(screen.getByRole('button', { name: /Creating…/ })).toBeInTheDocument()
@@ -347,16 +364,16 @@ describe('InviteTree', () => {
         const store = createMockStore({ treevite_enabled: true })
         renderWithProviders(<InviteTree />, { store })
 
-        await waitFor(() => {
-          const input = screen.getAllByRole('spinbutton')[0]
-          fireEvent.change(input, { target: { value: '5' } })
+        await waitFor(() => expect(screen.queryByTestId('spinner')).not.toBeInTheDocument())
+        const input = screen.getAllByRole('spinbutton')[0]
+        fireEvent.change(input, { target: { value: '5' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
-          fireEvent.click(button)
-        })
+        const button = screen.getByRole('button', { name: 'Create wave' })
+        expect(button).toBeEnabled()
+        fireEvent.click(button)
 
         await waitFor(() => {
-          expect(screen.getByText(/Created wave 2. Invites created: 25/)).toBeInTheDocument()
+          expect(screen.getByText(/Created wave 2 with 25 invites/)).toBeInTheDocument()
         })
       })
 
@@ -391,7 +408,7 @@ describe('InviteTree', () => {
         const input = screen.getAllByRole('spinbutton')[0]
         fireEvent.change(input, { target: { value: '5' } })
 
-        const button = screen.getByRole('button', { name: /Create Wave/ })
+        const button = screen.getByRole('button', { name: 'Create wave' })
         fireEvent.click(button)
 
         // Wait for wave creation to complete
@@ -404,7 +421,7 @@ describe('InviteTree', () => {
 
         // Wait for reload after creation by checking that the wave now appears in the list
         await waitFor(() => {
-          expect(screen.getByText(/Wave 1 \(parent 0\)/)).toBeInTheDocument()
+          expect(screen.getByRole('row', { name: /^1 Root / })).toBeInTheDocument()
         })
 
         // Verify that polisGet was called at least once more after the initial load
@@ -417,13 +434,13 @@ describe('InviteTree', () => {
         const store = createMockStore({ treevite_enabled: true })
         renderWithProviders(<InviteTree />, { store })
 
-        await waitFor(() => {
-          const input = screen.getAllByRole('spinbutton')[0]
-          fireEvent.change(input, { target: { value: '5' } })
+        await waitFor(() => expect(screen.queryByTestId('spinner')).not.toBeInTheDocument())
+        const input = screen.getAllByRole('spinbutton')[0]
+        fireEvent.change(input, { target: { value: '5' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
-          fireEvent.click(button)
-        })
+        const button = screen.getByRole('button', { name: 'Create wave' })
+        expect(button).toBeEnabled()
+        fireEvent.click(button)
 
         await waitFor(() => {
           expect(screen.getByText(/Creation failed/)).toBeInTheDocument()

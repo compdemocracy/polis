@@ -1,0 +1,199 @@
+.admin-config {
+  min-width: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.config-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  max-width: 100%;
+}
+
+/* Settings: the whole row is the label of its checkbox. */
+.config-setting {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  min-width: 0;
+  padding-block: 18px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.config-setting + .config-setting,
+.config-important + .config-setting {
+  border-top: 1px solid var(--rule);
+}
+
+.admin-config > .config-setting {
+  border-bottom: 1px solid var(--rule);
+}
+
+.config-setting-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 64ch;
+  overflow-wrap: anywhere;
+}
+
+.config-setting-name,
+.config-label {
+  display: block;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: -0.015em;
+}
+
+.config-setting-note {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+/* A native checkbox drawn as a switch. */
+.config-switch {
+  appearance: none;
+  box-sizing: border-box;
+  display: grid;
+  flex: 0 0 auto;
+  align-items: center;
+  width: 44px;
+  height: 26px;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid var(--form-border);
+  border-radius: 13px;
+  background: var(--ground);
+  cursor: pointer;
+}
+
+.config-switch::before {
+  content: '';
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--muted);
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.config-switch:checked {
+  border-color: var(--ink);
+  background: var(--polis);
+}
+
+.config-switch:checked::before {
+  justify-self: end;
+  border-color: var(--ink);
+  background: var(--ground);
+}
+
+.config-setting:hover .config-switch {
+  outline: 1px solid var(--ink);
+  outline-offset: 1px;
+}
+
+.config-setting .config-switch:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+/* System colours replace the drawn switch, so show the platform checkbox. */
+@media (forced-colors: active) {
+  .config-switch {
+    appearance: auto;
+    display: block;
+  }
+
+  .config-switch::before {
+    content: none;
+  }
+}
+
+.config-field {
+  min-width: 0;
+  margin-top: 22px;
+}
+
+.config-label {
+  margin-bottom: 7px;
+}
+
+.config-field .admin-input {
+  display: block;
+  width: 100%;
+  padding: 11px 13px;
+  field-sizing: content;
+  resize: vertical;
+  line-height: 1.5;
+  max-height: 45vh;
+}
+
+.config-field .config-topic {
+  font-size: 18px;
+  line-height: 1.45;
+}
+
+.config-field .config-description {
+  min-height: calc(4.5em + 24px);
+  font-size: 17px;
+}
+
+.config-group {
+  min-width: 0;
+  margin-top: 44px;
+}
+
+.config-heading {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ink);
+}
+
+.config-seeds {
+  min-width: 0;
+  margin-top: 18px;
+}
+
+.admin-config .config-important {
+  padding-block: 18px;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+@media (max-width: 740px) {
+  .config-setting {
+    gap: 14px;
+    padding-block: 15px;
+  }
+
+  .config-setting-name,
+  .config-label {
+    font-size: var(--size-body);
+  }
+
+  .config-field {
+    margin-top: 18px;
+  }
+
+  .config-field .config-topic,
+  .config-field .config-description {
+    font-size: var(--size-body);
+  }
+
+  .config-group {
+    margin-top: 34px;
+  }
+
+  .admin-config .config-important {
+    padding-block: 15px;
+  }
+}

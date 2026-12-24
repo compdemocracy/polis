@@ -59,14 +59,12 @@ describe('Client Admin: Share/Distribute', () => {
     it('should display "Distribute" heading and main sections', () => {
       navigateToConversationSection(conversationWithComments, 'distribute')
 
-      // Should have "Distribute" heading (as h3)
-      cy.get('h3').should('contain.text', 'Distribute')
+      // Should have "Distribute" heading
+      cy.get('h1').should('contain.text', 'Distribute')
 
-      // Should have "Share" section label
-      cy.get('body').should('contain.text', 'Share')
+      cy.contains('h2', 'Participant link').should('be.visible')
 
-      // Should have "Embed" section label
-      cy.get('body').should('contain.text', 'Embed')
+      cy.contains('h2', 'Embed on your site').should('be.visible')
 
       cy.log('✅ Page structure verified')
     })
@@ -179,8 +177,8 @@ describe('Client Admin: Share/Distribute', () => {
       cy.get('body').should('not.contain.text', 'This conversation has no comments')
 
       // Should still show the main distribute content
-      cy.get('h3').should('contain.text', 'Distribute')
-      cy.get('body').should('contain.text', 'Share')
+      cy.get('h1').should('contain.text', 'Distribute')
+      cy.contains('h2', 'Participant link').should('be.visible')
       cy.get('body').should('contain.text', 'Embed')
 
       cy.log('✅ No warning shown for conversation with comments')
@@ -191,7 +189,7 @@ describe('Client Admin: Share/Distribute', () => {
 
       // The component may show loading state briefly
       // This is harder to test reliably due to timing, so we'll just verify the page loads
-      cy.get('h3').should('contain.text', 'Distribute')
+      cy.get('h1').should('contain.text', 'Distribute')
 
       cy.log('✅ Component loads successfully')
     })

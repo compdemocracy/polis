@@ -1,8 +1,8 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Box, Text, Button, Link, Heading } from 'theme-ui'
 import { useSelector, useDispatch } from 'react-redux'
-import { useState, useRef } from 'react'
+import { useId, useRef } from 'react'
+import { useCsvFile } from './useCsvFile'
 import PropTypes from 'prop-types'
 
 import strings from '../../strings/strings'
@@ -16,8 +16,9 @@ const ModerateCommentsSeed = ({ params }) => {
   const dispatch = useDispatch()
   const { seedText, loading, success, error } = useSelector((state) => state.seed_comments)
 
-  const [csvText, setCsvText] = useState(undefined)
+  const { csvText, selectFile, fileError } = useCsvFile()
   const seedFormRef = useRef(null)
+  const id = useId()
 
   const handleSubmitSeed = () => {
     const comment = {
@@ -41,20 +42,6 @@ const ModerateCommentsSeed = ({ params }) => {
     )
   }
 
-  const handleFileChange = (e) => {
-    const file = e.target.files[0]
-    if (!file) {
-      return
-    }
-
-    const reader = new FileReader()
-    reader.onload = (event) => {
-      const text = event.target.result
-      setCsvText(text)
-    }
-    reader.readAsText(file)
-  }
-
   const handleTextareaChange = (e) => {
     dispatch(seedCommentChanged(e.target.value))
   }
@@ -74,71 +61,75 @@ const ModerateCommentsSeed = ({ params }) => {
   }
 
   return (
-    <Box sx={{ mb: [4] }}>
+    <div className="admin-seed">
       {params.uploadOnly ? null : (
-        <>
-          <Text sx={{ mb: [2] }}>
+        <div className="seed-single">
+          <p className="admin-muted">
             Add{' '}
-            <Link target="_blank" href="https://compdemocracy.org/seed-comments">
+            <a
+              className="admin-link"
+              target="_blank"
+              rel="noreferrer"
+              href="https://compdemocracy.org/seed-comments">
               seed comments or bulk upload as csv
-            </Link>{' '}
+            </a>{' '}
             for participants to vote on:
-          </Text>
-          <Box sx={{ mb: [2] }}>
-            <textarea
-              sx={{
-                fontFamily: 'body',
-                fontSize: [2],
-                width: ['100%', '100%', '35em'],
-                maxWidth: ['100%', '100%', '35em'],
-                height: '7em',
-                resize: 'none',
-                padding: [2],
-                borderRadius: 2,
-                border: '1px solid',
-                borderColor: 'mediumGray'
-              }}
-              onChange={handleTextareaChange}
-              maxLength="400"
-              data-testid="seed_form"
-              value={seedText}
-              ref={seedFormRef}
-            />
-          </Box>
-          <Box>
-            <Button onClick={handleSubmitSeed}>{getButtonText()}</Button>
-            {error ? <Text>{strings(error)}</Text> : null}
-          </Box>
-        </>
+          </p>
+          <label className="seed-label" htmlFor={`${id}-text`}>
+            Seed comment
+          </label>
+          <textarea
+            id={`${id}-text`}
+            className="admin-input seed-textarea"
+            aria-describedby={`${id}-count`}
+            dir="auto"
+            disabled={loading}
+            onChange={handleTextareaChange}
+            maxLength="400"
+            data-testid="seed_form"
+            value={seedText}
+            ref={seedFormRef}
+          />
+          <div className="seed-actions">
+            <button
+              type="button"
+              className="admin-button admin-primary"
+              disabled={loading || !seedText?.trim()}
+              onClick={handleSubmitSeed}>
+              {getButtonText()}
+            </button>
+            <span id={`${id}-count`} className="seed-count">
+              {seedText?.length ?? 0} / 400
+            </span>
+            {error ? (
+              <p className="admin-error seed-error" role="alert">
+                {strings(error)}
+              </p>
+            ) : null}
+          </div>
+        </div>
       )}
-      <Box sx={{ mt: 2, display: 'block' }}>
-        <Heading
-          as="h6"
-          sx={{
-            fontSize: [1, null, 2],
-            lineHeight: 'body',
-            my: [3, null, 4]
-          }}>
+      <div className="seed-csv">
+        <h3 id={`${id}-csv`} className="seed-label">
           Upload a CSV of seed comments
-        </Heading>
-        {params.uploadOnly ? (
-          <>
-            CSV Format:
-            <pre>
-              <code>
-                comment_text,original_id
-                <br />
-                This is sample comment one,550e8400-e29b-41d4-a716-446655440000
-                <br />
-                This is sample comment two,550e8400-e29b-41d4-a716-446655440000
-              </code>
-            </pre>
-            original_id MUST be a UUID.
-          </>
-        ) : (
-          <>
-            CSV Format:
-            <pre>
+        </h3>
+        <details className="import-format">
+          <summary>CSV format</summary>
+          {params.uploadOnly ? (
+            <>
+              <pre className="seed-example">
+                <code>
+                  comment_text,original_id
+                  <br />
+                  This is sample comment one,550e8400-e29b-41d4-a716-446655440000
+                  <br />
+                  This is sample comment two,550e8400-e29b-41d4-a716-446655440001
+                </code>
+              </pre>
+              <p className="admin-note">Each original_id must be a unique UUID.</p>
+            </>
+          ) : (
+            <pre className="seed-example">
               <code>
                 comment_text
                 <br />
@@ -147,20 +138,40 @@ const ModerateCommentsSeed = ({ params }) => {
                 This is sample comment two
               </code>
             </pre>
-          </>
-        )}
-        <Box sx={{ mt: 2, display: 'block' }}>
-          <input onChange={handleFileChange} type="file" id="csvFile" accept=".csv"></input>
-          <Button
+          )}
+        </details>
+        <div className="seed-actions">
+          <input
+            className="seed-file"
+            aria-labelledby={`${id}-csv`}
+            disabled={loading}
+            onChange={selectFile}
+            type="file"
+            id="csvFile"
+            accept=".csv"
+          />
+          <button
+            type="button"
+            className="admin-button admin-primary"
             disabled={loading || !csvText}
             onClick={handleSubmitSeedBulk}
             data-testid="upload-csv-button">
             {getButtonText()}
-          </Button>
-          {error ? <Text>{strings(error)}</Text> : null}
-        </Box>
-      </Box>
-    </Box>
+          </button>
+          {fileError && (
+            <p className="admin-error seed-error" role="alert">
+              {fileError}
+            </p>
+          )}
+          {/* Both forms show the shared error. Only one announces it. */}
+          {error ? (
+            <p className="admin-error seed-error" role={params.uploadOnly ? 'alert' : undefined}>
+              {strings(error)}
+            </p>
+          ) : null}
+        </div>
+      </div>
+    </div>
   )
 }
 

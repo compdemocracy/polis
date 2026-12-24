@@ -77,13 +77,11 @@ describe('Account', () => {
     expect(screen.getByText('Mary Jane Watson Parker')).toBeInTheDocument()
   })
 
-  it('displays heading with correct styling', () => {
+  it('identifies the account page with a top-level heading', () => {
     const store = createMockStore(mockUser)
     renderWithProviders(<Account />, { store })
 
-    const heading = screen.getByRole('heading', { name: 'Account' })
-    expect(heading).toBeInTheDocument()
-    expect(heading.tagName).toBe('H3')
+    expect(screen.getByRole('heading', { name: 'Account', level: 1 })).toBeVisible()
   })
 
   it('renders when user has empty email', () => {

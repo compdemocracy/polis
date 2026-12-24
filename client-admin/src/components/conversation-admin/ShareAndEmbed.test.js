@@ -69,14 +69,14 @@ describe('ShareAndEmbed', () => {
 
   it('displays share link', () => {
     renderWithProviders(<ShareAndEmbed />)
-    expect(screen.getByText('Share')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Participant link' })).toBeInTheDocument()
     const link = screen.getByRole('link', { name: /test123/ })
     expect(link).toHaveAttribute('href', expect.stringContaining('test123'))
   })
 
   it('displays embed code', () => {
     renderWithProviders(<ShareAndEmbed />)
-    expect(screen.getByText('Embed')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Embed on your site' })).toBeInTheDocument()
     expect(screen.getByText(/data-conversation_id='test123'/)).toBeInTheDocument()
   })
 

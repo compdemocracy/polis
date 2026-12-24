@@ -1,0 +1,234 @@
+/* The public pages retain the existing theme. */
+.admin-shell {
+  color-scheme: light;
+  --ground: #fff;
+  --ink: #15181d;
+  --muted: #505763;
+  --rule: #d3d8df;
+  --form-border: #7b8490;
+  --pale: #f0f2f5;
+  --hover: #383f4b;
+  --polis: #03a9f4;
+  --sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  --size-page: 40px;
+  --size-heading: 25px;
+  --size-lead: 19px;
+  --size-body: 16px;
+  --size-small: 14px;
+  color: var(--ink);
+  background: var(--ground);
+  font: var(--size-body) / 1.5 var(--sans);
+}
+
+/* Keep the viewport as the scroll container for the sticky table and navigation. */
+body:has(.admin-shell .admin-list, .admin-shell .nav-layout),
+#root:has(.admin-shell .admin-list, .admin-shell .nav-layout) {
+  overflow-x: clip;
+}
+
+.admin-shell,
+.admin-shell *,
+.admin-shell *::before,
+.admin-shell *::after {
+  box-sizing: border-box;
+}
+
+.admin-shell ::selection {
+  color: var(--ground);
+  background: var(--ink);
+}
+
+.admin-width {
+  width: min(1104px, 100% - 2 * clamp(16px, 4.2vw, 48px));
+  margin-inline: auto;
+}
+
+:where(.admin-shell) :where(h1, h2, h3, p) {
+  margin: 0;
+}
+
+:where(.admin-shell) :where(h1, h2) {
+  color: var(--ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+:where(.admin-shell) h1 {
+  font-size: var(--size-page);
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+:where(.admin-shell) h2 {
+  font-size: var(--size-heading);
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+}
+
+.admin-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-height: 77px;
+  padding: 12px 0 18px;
+  border-bottom: 1px solid var(--ink);
+  background: var(--ground);
+}
+
+.admin-note,
+.admin-muted {
+  color: var(--muted);
+  font-size: var(--size-small);
+  line-height: 1.5;
+}
+
+.admin-error {
+  padding: 8px 12px;
+  border-left: 3px solid var(--ink);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.admin-shell :where(button, input, select, textarea) {
+  font: inherit;
+  color: inherit;
+}
+
+.admin-shell :where(a, button, input, select, textarea, summary, [tabindex]) {
+  scroll-margin-block: 18px;
+}
+
+:where(.admin-shell) :focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.admin-button,
+.admin-input {
+  max-width: 100%;
+  min-height: 42px;
+  padding: 9px 12px;
+  border: 1px solid var(--form-border);
+  border-radius: 3px;
+  color: var(--ink);
+  background: var(--ground);
+  font-size: var(--size-body);
+  line-height: 1.4;
+}
+
+.admin-input {
+  min-width: 0;
+}
+
+.admin-input:is(:hover, :focus):enabled {
+  border-color: var(--ink);
+}
+
+.admin-input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.admin-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-inline: 16px;
+  font-size: 15px;
+  font-weight: 500;
+  text-decoration: none;
+  text-align: center;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.admin-button:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--pale);
+}
+
+.admin-button.admin-primary {
+  border-color: var(--ink);
+  color: var(--ground);
+  background: var(--ink);
+}
+
+.admin-button.admin-primary:hover:not(:disabled) {
+  border-color: var(--hover);
+  background: var(--hover);
+}
+
+.admin-link {
+  padding: 0;
+  border: 0;
+  color: var(--ink);
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: 0.19em;
+  text-decoration-thickness: 1px;
+  text-align: inherit;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.admin-link:hover:not(:disabled) {
+  text-decoration-thickness: 2px;
+}
+
+:is(.admin-button, .admin-link, .admin-input):disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.admin-button.admin-primary:disabled {
+  border-color: var(--rule);
+  background: var(--pale);
+  color: var(--muted);
+  opacity: 1;
+}
+
+.admin-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (min-width: 741px) and (min-height: 680px) {
+  .admin-title {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+
+  .admin-shell .nav-main :where(a, button, input, select, textarea, summary, [tabindex]) {
+    scroll-margin-top: 112px;
+  }
+}
+
+@media (max-width: 950px) {
+  .admin-shell {
+    --size-page: 35px;
+  }
+}
+
+@media (max-width: 740px) {
+  .admin-shell {
+    --size-page: 31px;
+    --size-heading: 24px;
+  }
+
+  .admin-title {
+    min-height: 0;
+    padding: 24px 0 14px;
+  }
+}

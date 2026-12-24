@@ -32,7 +32,7 @@ describe('NumberCard', () => {
 
   it('handles large numbers', () => {
     renderWithTheme(<NumberCard datum={1000000} subheading="Million" />)
-    expect(screen.getByText('1000000')).toBeInTheDocument()
+    expect(screen.getByText('1,000,000')).toBeInTheDocument()
   })
 
   it('renders datum with bold font weight', () => {

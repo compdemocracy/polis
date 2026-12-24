@@ -32,10 +32,10 @@ describe('Client Admin: Comment CSV Upload', () => {
           cy.visit(`/m/${testConversationId}`)
 
           // Wait for the page to load and verify we're on the configure page
-          cy.get('h3').should('contain.text', 'Configure')
+          cy.get('h1').should('contain.text', 'Configure')
 
           // Scroll down to find the CSV upload section
-          cy.get('h6').contains('Upload a CSV of seed comments').should('be.visible')
+          cy.get('h3').contains('Upload a CSV of seed comments').should('be.visible')
 
           // Set up intercept for the bulk comments API call
           cy.intercept('POST', '/api/v3/comments-bulk').as('bulkComments')
@@ -139,7 +139,7 @@ describe('Client Admin: Comment CSV Upload', () => {
           cy.visit(`/m/${testConversationId}`)
 
           // Wait for the page to load
-          cy.get('h3').should('contain.text', 'Configure')
+          cy.get('h1').should('contain.text', 'Configure')
 
           // Create an empty CSV file
           const emptyCsv = 'comment_text\n'
@@ -192,7 +192,7 @@ describe('Client Admin: Comment CSV Upload', () => {
           cy.visit(`/m/${testConversationId}`)
 
           // Wait for the page to load
-          cy.get('h3').should('contain.text', 'Configure')
+          cy.get('h1').should('contain.text', 'Configure')
 
           // First, add a manual comment
           const manualComment = 'This is a manually entered test comment'

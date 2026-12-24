@@ -1,0 +1,247 @@
+.admin-share {
+  container: admin-share / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Participant link */
+.admin-share .share-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 20px;
+  align-items: center;
+  padding-top: 20px;
+}
+
+.admin-share .share-link h2 {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.015em;
+}
+
+.admin-share .share-url {
+  grid-area: 2 / 1;
+  justify-self: start;
+  max-width: 100%;
+  color: var(--ink);
+  font-size: var(--size-lead);
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: -0.012em;
+  text-decoration: underline 1px var(--form-border);
+  text-underline-offset: 0.18em;
+}
+
+.admin-share .share-url:hover {
+  text-decoration-color: var(--polis);
+  text-decoration-thickness: 2px;
+}
+
+.admin-share .share-url:focus-visible,
+.admin-share .share-fold summary:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.admin-share .share-link .share-copy {
+  grid-area: 1 / 2 / 3 / 3;
+}
+
+/* Copy control: the button, then the message shown when text was selected */
+.admin-share .share-copy {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+  min-width: 0;
+}
+
+.admin-share .share-copy .admin-button {
+  min-width: 116px;
+}
+
+/* Comment check */
+.admin-share .share-loading {
+  margin-top: 18px;
+}
+
+.admin-share .share-notice {
+  margin-top: 18px;
+  padding: 12px 16px;
+  background: var(--pale);
+  border-left: 3px solid var(--polis);
+}
+
+/* Embed and participant identity */
+.admin-share .share-group {
+  margin-top: 44px;
+}
+
+.admin-share .share-group h2 {
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ink);
+  font-size: var(--size-heading);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+}
+
+.admin-share .share-text,
+.admin-share .share-embedded {
+  max-width: 66ch;
+  color: var(--muted);
+}
+
+.admin-share .share-embedded {
+  margin-top: 8px;
+}
+
+.admin-share .share-code {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px 20px;
+  align-items: center;
+  margin-top: 18px;
+}
+
+.admin-share .share-code pre {
+  min-width: 0;
+  margin: 0;
+  padding: 12px 14px;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--ground);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+}
+
+.admin-share .share-code code {
+  font: inherit;
+}
+
+.admin-share .share-download {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+
+.admin-share .share-download-error {
+  margin-top: 14px;
+}
+
+/* Disclosures */
+.admin-share .share-folds {
+  margin-top: 22px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.admin-share .share-fold {
+  border-top: 1px solid var(--rule);
+}
+
+.admin-share .share-fold[open] {
+  padding-bottom: 18px;
+}
+
+.admin-share .share-fold summary {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  min-height: 46px;
+  padding: 11px 0;
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+}
+
+.admin-share .share-fold summary::-webkit-details-marker {
+  display: none;
+}
+
+.admin-share .share-fold summary::before {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-left: 2px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  content: '';
+  transform: rotate(-45deg);
+}
+
+.admin-share .share-fold[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.admin-share .share-fold summary:hover {
+  text-decoration: underline var(--polis) 2px;
+  text-underline-offset: 4px;
+}
+
+.admin-share .share-fold h3 {
+  min-width: 0;
+  font-size: var(--size-body);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.admin-share .share-fold .share-code {
+  margin-top: 6px;
+}
+
+.admin-share .share-fold ul {
+  max-width: 68ch;
+  margin: 0;
+  padding-left: 24px;
+  color: var(--muted);
+}
+
+.admin-share .share-fold li + li,
+.admin-share .share-fold li > ul {
+  margin-top: 8px;
+}
+
+.admin-share .share-fold li code {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+}
+
+@container admin-share (max-width: 580px) {
+  .admin-share .share-code {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .admin-share .share-group {
+    margin-top: 34px;
+  }
+
+  .admin-share .share-group h2 {
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+  }
+}
+
+@container admin-share (max-width: 430px) {
+  .admin-share .share-link {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .admin-share .share-link .share-copy {
+    grid-area: auto;
+    margin-top: 10px;
+  }
+
+  .admin-share .share-code pre {
+    padding: 10px 12px;
+  }
+}

@@ -8,7 +8,7 @@ export const RECEIVE_USER = 'RECEIVE_USER'
 export const USER_FETCH_ERROR = 'USER_FETCH_ERROR'
 
 const CREATE_NEW_CONVERSATION = 'CREATE_NEW_CONVERSATION'
-const CREATE_NEW_CONVERSATION_SUCCESS = 'CREATE_NEW_CONVERSATION_SUCCESS'
+export const CREATE_NEW_CONVERSATION_SUCCESS = 'CREATE_NEW_CONVERSATION_SUCCESS'
 const CREATE_NEW_CONVERSATION_ERROR = 'CREATE_NEW_CONVERSATION_ERROR'
 
 export const REQUEST_CONVERSATIONS = 'REQUEST_CONVERSATIONS'
@@ -18,7 +18,7 @@ export const CONVERSATIONS_FETCH_ERROR = 'CONVERSATIONS_FETCH_ERROR'
 /* zid for clarity - this is conversation config */
 export const REQUEST_CONVERSATION_DATA = 'REQUEST_CONVERSATION_DATA'
 export const RECEIVE_CONVERSATION_DATA = 'RECEIVE_CONVERSATION_DATA'
-const CONVERSATION_DATA_FETCH_ERROR = 'CONVERSATION_DATA_FETCH_ERROR'
+export const CONVERSATION_DATA_FETCH_ERROR = 'CONVERSATION_DATA_FETCH_ERROR'
 export const CONVERSATION_DATA_RESET = 'CONVERSATION_DATA_RESET'
 
 export const UPDATE_CONVERSATION_DATA_STARTED = 'UPDATE_CONVERSATION_DATA_STARTED'
@@ -184,6 +184,8 @@ export const resetMetadataStore = () => {
   }
 }
 
+const pendingSaves = new Map()
+
 const fetchConversationData = (conversation_id) => {
   return PolisNet.polisGet('/api/v3/conversations', {
     conversation_id: conversation_id
@@ -192,78 +194,78 @@ const fetchConversationData = (conversation_id) => {
 
 export const populateConversationDataStore = (conversation_id) => {
   return (dispatch, getState) => {
-    const state = getState()
-    const { loading, conversation_id: current_conversation_id } = state.conversationData
-
-    // NOTE: if there are multiple calls outstanding this may be wrong.
-    const isLoadingThisConversation = current_conversation_id === conversation_id && loading
-
-    if (isLoadingThisConversation) {
-      return
-    }
-
-    // don't fetch again if we already have data loaded for that conversation.
-    if (current_conversation_id === conversation_id) {
-      return
-    }
+    const current = getState().conversationData
+    if (current.conversation_id === conversation_id && !current.loadFailed) return
 
     dispatch(requestConversationData(conversation_id))
-    return fetchConversationData(conversation_id).then(
-      (res) => dispatch(receiveConversationData(res)),
-      (err) => dispatch(conversationDataFetchError(err))
+    // A reset or a new route supersedes the pending request, even for the same ID.
+    const pending = getState().conversationData
+    const complete = (action) => {
+      if (getState().conversationData === pending) dispatch(action)
+    }
+    const saving = pendingSaves.get(conversation_id)
+    const load = () => fetchConversationData(conversation_id)
+    return (saving ? saving.then(load) : load()).then(
+      (res) =>
+        complete(
+          res instanceof Error ? conversationDataFetchError(res) : receiveConversationData(res)
+        ),
+      (err) => complete(conversationDataFetchError(err))
     )
   }
 }
 
 /* conversation data update */
 
-const updateConversationDataStarted = () => {
-  return {
-    type: UPDATE_CONVERSATION_DATA_STARTED
-  }
-}
-
-const updateConversationDataSuccess = (data) => {
-  return {
-    type: UPDATE_CONVERSATION_DATA_SUCCESS,
-    data: data
-  }
-}
-
-const updateConversationDataError = (err) => {
-  return {
-    type: UPDATE_CONVERSATION_DATA_ERROR,
-    data: err
-  }
-}
-
-const updateConversationData = (conversationData, field, value) => {
-  const data = {}
-  data[field] = value
-  const bodyData = Object.assign({}, conversationData, data)
-
-  return PolisNet.polisPut('/api/v3/conversations', bodyData)
-}
+// These switches default to false in the PUT handler when omitted. Include
+// their last saved values, but never send an unrelated, unsubmitted text edit.
+const updateConversationData = (saved, field, value) =>
+  PolisNet.polisPut('/api/v3/conversations', {
+    conversation_id: saved.conversation_id,
+    is_draft: saved.is_draft,
+    is_data_open: saved.is_data_open,
+    owner_sees_participation_stats: saved.owner_sees_participation_stats,
+    treevite_enabled: saved.treevite_enabled,
+    topics_enabled: saved.topics_enabled,
+    [field]: value
+  })
 
 export const handleConversationDataUpdate = (conversationData, field, value) => {
   return (dispatch) => {
-    dispatch(updateConversationDataStarted())
-    return updateConversationData(conversationData, field, value)
-      .then((res) => dispatch(updateConversationDataSuccess(res)))
-      .catch((err) => dispatch(updateConversationDataError(err)))
+    const { conversation_id } = conversationData
+    const change = { conversation_id, field, value }
+    dispatch({ type: UPDATE_CONVERSATION_DATA_STARTED, ...change })
+
+    // Each PUT returns the whole conversation. Apply changes in order, even
+    // when the user reaches the next field before the previous save finishes.
+    const send = async (saved) => {
+      let data
+      try {
+        data = await updateConversationData(saved, field, value)
+        // The network helper can resolve with an Error during a sign-in redirect.
+        if (data instanceof Error) throw data
+      } catch (error) {
+        dispatch({ type: UPDATE_CONVERSATION_DATA_ERROR, ...change, data: error })
+        return saved
+      }
+      dispatch({ type: UPDATE_CONVERSATION_DATA_SUCCESS, ...change, data })
+      return { ...saved, ...data }
+    }
+    const previous = pendingSaves.get(conversation_id)
+    const saving = previous ? previous.then(send) : send(conversationData)
+    pendingSaves.set(conversation_id, saving)
+    return saving.finally(() => {
+      if (pendingSaves.get(conversation_id) === saving) pendingSaves.delete(conversation_id)
+    })
   }
 }
 
-export const optimisticConversationDataUpdateOnTyping = (conversationData, field, value) => {
-  const nextZm = {
-    ...conversationData,
-    [field]: value
-  }
-  return {
-    type: OPTIMISTIC_CONVERSATION_DATA_UPDATE,
-    data: nextZm
-  }
-}
+export const optimisticConversationDataUpdateOnTyping = ({ conversation_id }, field, value) => ({
+  type: OPTIMISTIC_CONVERSATION_DATA_UPDATE,
+  conversation_id,
+  field,
+  value
+})
 
 /* seed comments submit */
 
@@ -348,33 +350,27 @@ const createConversationPostError = (err) => {
   }
 }
 
-const postCreateConversation = () => {
-  return PolisNet.polisPost('/api/v3/conversations', {
-    is_draft: true,
-    is_active: true
-  })
-}
-
-export const handleCreateConversationSubmit = (history) => {
-  return (dispatch) => {
+export const handleCreateConversationSubmit = (
+  navigate,
+  { topic, description, is_active = true } = {}
+) => {
+  return async (dispatch) => {
     dispatch(createConversationStart())
-    return postCreateConversation()
-      .then(
-        (res) => {
-          dispatch(createConversationPostSuccess(res))
-          return res
-        },
-        (err) => dispatch(createConversationPostError(err))
-      )
-      .then((res) => {
-        if (history && history.push) {
-          // Use React Router navigation to avoid full page reload
-          history.push('/m/' + res.conversation_id)
-        } else {
-          // Fallback to window.location if history is not available
-          window.location = '/m/' + res.conversation_id
-        }
+    let conversation
+    try {
+      conversation = await PolisNet.polisPost('/api/v3/conversations', {
+        is_draft: true,
+        is_active,
+        topic,
+        description
       })
+      if (!conversation?.conversation_id) throw new Error('Missing conversation ID')
+    } catch (error) {
+      dispatch(createConversationPostError(error))
+      throw error
+    }
+    dispatch(createConversationPostSuccess(conversation))
+    navigate('/m/' + conversation.conversation_id)
   }
 }
 
@@ -460,6 +456,14 @@ export const populateAllCommentStores = (conversation_id, limit = 50, offset = 0
   }
 }
 
+// All three queues are requested together. Keep their current page after an edit.
+const refreshModeration = (conversation_id) => (dispatch, getState) => {
+  const state = getState()
+  if (state.conversationData.conversation_id !== conversation_id) return
+  const page = state.mod_comments_unmoderated.pagination
+  return dispatch(populateAllCommentStores(conversation_id, page?.limit, page?.offset))
+}
+
 /* moderator clicked accept comment */
 
 const optimisticCommentAccepted = (comment) => {
@@ -503,7 +507,7 @@ export const changeCommentStatusToAccepted = (comment) => {
     return putCommentAccepted(comment).then(
       (res) => {
         dispatch(acceptCommentSuccess(res))
-        dispatch(populateAllCommentStores(comment.conversation_id))
+        dispatch(refreshModeration(comment.conversation_id))
       },
       (err) => dispatch(acceptCommentError(err))
     )
@@ -552,7 +556,7 @@ export const changeCommentStatusToRejected = (comment) => {
     return putCommentRejected(comment).then(
       (res) => {
         dispatch(rejectCommentSuccess(res))
-        dispatch(populateAllCommentStores(comment.conversation_id))
+        dispatch(refreshModeration(comment.conversation_id))
       },
       (err) => dispatch(rejectCommentError(err))
     )
@@ -601,7 +605,7 @@ export const changeCommentCommentIsMeta = (comment, is_meta) => {
     return putCommentCommentIsMetaChange(comment, is_meta).then(
       (res) => {
         dispatch(commentIsMetaChangeSuccess(res))
-        dispatch(populateAllCommentStores(comment.conversation_id))
+        dispatch(refreshModeration(comment.conversation_id))
       },
       (err) => dispatch(commentIsMetaChangeError(err))
     )

@@ -1,3 +1,4 @@
+import { getCreateReportButton } from '../../support/admin-helpers.js'
 import {
   createTestConversationAPI,
   addCommentsToConversationNoAuth,
@@ -73,7 +74,7 @@ describe('Reports - Admin Interface', () => {
       })
 
       // Verify the create button exists
-      cy.get('button').contains('Create report url').should('be.visible')
+      getCreateReportButton()
     })
 
     it('should create a new report', () => {
@@ -82,7 +83,7 @@ describe('Reports - Admin Interface', () => {
       cy.intercept('GET', '/api/v3/reports*').as('getReports')
 
       // Click create report button
-      cy.get('button').contains('Create report url').click()
+      getCreateReportButton().click()
 
       // Wait for the API calls
       cy.wait('@createReport').then((interception) => {
@@ -110,11 +111,11 @@ describe('Reports - Admin Interface', () => {
       cy.intercept('GET', '/api/v3/reports*').as('getReports')
 
       // Create multiple reports
-      cy.get('button').contains('Create report url').click()
+      getCreateReportButton().click()
       cy.wait('@createReport')
       cy.wait('@getReports')
 
-      cy.get('button').contains('Create report url').click()
+      getCreateReportButton().click()
       cy.wait('@createReport')
       cy.wait('@getReports')
 
@@ -130,7 +131,7 @@ describe('Reports - Admin Interface', () => {
       // Create a report if none exist
       cy.get('body').then(($body) => {
         if ($body.find('[data-testid="report-list-item"]').length === 0) {
-          cy.get('button').contains('Create report url').click()
+          getCreateReportButton().click()
           cy.wait('@createReport')
           cy.wait('@getReports')
         }
@@ -178,14 +179,13 @@ describe('Reports - Admin Interface', () => {
       }).as('createReportError')
 
       // Try to create report
-      cy.get('button').contains('Create report url').click()
+      getCreateReportButton().click()
 
       // Wait for error response
       cy.wait('@createReportError')
 
-      // The component should handle the error (though it doesn't show error UI currently)
-      // At minimum, the page shouldn't crash
-      cy.get('body').should('contain', 'Report')
+      cy.get('[role="alert"]').should('contain.text', 'Could not create the report link')
+      getCreateReportButton().should('be.enabled')
     })
 
     it('should refresh report list after successful creation', () => {
@@ -193,7 +193,7 @@ describe('Reports - Admin Interface', () => {
       cy.intercept('GET', '/api/v3/reports*').as('getReports')
 
       // Create a new report
-      cy.get('button').contains('Create report url').click()
+      getCreateReportButton().click()
 
       // Verify that reports list is refreshed
       cy.wait('@getReports')

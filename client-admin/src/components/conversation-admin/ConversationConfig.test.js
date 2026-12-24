@@ -10,6 +10,7 @@ import * as authUtils from '../../util/auth'
 import PolisNet from '../../util/net'
 import { Polis2AccessProvider } from '../../util/polis2Access'
 import ConversationConfig from './ConversationConfig'
+import conversationData from '../../reducers/conversation_data'
 import theme from '../../theme'
 
 // Mock Auth
@@ -40,6 +41,7 @@ jest.mock('../framework/Spinner', () => {
 
 // Mock actions
 jest.mock('../../actions', () => ({
+  ...jest.requireActual('../../actions'),
   handleConversationDataUpdate: jest.fn(),
   optimisticConversationDataUpdateOnTyping: jest.fn()
 }))
@@ -65,7 +67,8 @@ const createMockStore = (initialState = {}) => {
   }
 
   return configureStore({
-    reducer: () => defaultState
+    reducer: { conversationData },
+    preloadedState: defaultState
   })
 }
 
@@ -84,7 +87,9 @@ describe('ConversationConfig', () => {
   beforeEach(() => {
     jest.clearAllMocks()
     actions.handleConversationDataUpdate.mockReturnValue({ type: 'UPDATE_CONVERSATION' })
-    actions.optimisticConversationDataUpdateOnTyping.mockReturnValue({ type: 'OPTIMISTIC_UPDATE' })
+    actions.optimisticConversationDataUpdateOnTyping.mockImplementation(
+      jest.requireActual('../../actions').optimisticConversationDataUpdateOnTyping
+    )
   })
 
   it('renders the Configure heading', () => {
@@ -129,6 +134,7 @@ describe('ConversationConfig', () => {
     const store = createMockStore({ error: 'Something went wrong' })
     renderWithProviders(<ConversationConfig />, { store })
     expect(screen.getByText('Error Saving')).toBeInTheDocument()
+    expect(screen.queryByText('Up to date')).not.toBeInTheDocument()
   })
 
   it('does not show error message when there is no error', () => {
@@ -156,6 +162,29 @@ describe('ConversationConfig', () => {
         }),
         'topic',
         'New Topic'
+      )
+    })
+
+    it('does not save untouched fields when tabbing through the form', () => {
+      renderWithProviders(<ConversationConfig />)
+      for (const name of ['topic', 'description']) {
+        const field = screen.getByTestId(name)
+        fireEvent.focus(field)
+        fireEvent.blur(field)
+      }
+      expect(actions.handleConversationDataUpdate).not.toHaveBeenCalled()
+    })
+
+    it('wraps long topics and keeps pasted text on one logical line', () => {
+      renderWithProviders(<ConversationConfig />)
+      const topic = screen.getByRole('textbox', { name: 'Topic' })
+      fireEvent.focus(topic)
+      fireEvent.change(topic, { target: { value: 'Line one\nLine two' } })
+      expect(screen.getByRole('status')).toHaveTextContent('Editing')
+      expect(actions.optimisticConversationDataUpdateOnTyping).toHaveBeenCalledWith(
+        expect.any(Object),
+        'topic',
+        'Line one Line two'
       )
     })
 
@@ -246,9 +275,7 @@ describe('ConversationConfig', () => {
     it('renders is_active checkbox', () => {
       renderWithProviders(<ConversationConfig />)
       expect(screen.getByTestId('checkbox-is_active')).toBeInTheDocument()
-      expect(
-        screen.getByText(/Conversation is open. Unchecking disables both voting and commenting/)
-      ).toBeInTheDocument()
+      expect(screen.getByText('Closing stops both voting and commenting.')).toBeVisible()
     })
 
     it('renders vis_type checkbox', () => {
@@ -319,36 +346,83 @@ describe('ConversationConfig', () => {
     })
   })
 
-  describe('Special color field handling', () => {
-    it('sets default value for empty help_bgcolor', () => {
-      const store = createMockStore({ help_bgcolor: '' })
-      renderWithProviders(<ConversationConfig />, { store })
+  it('resumes an unsubmitted draft after leaving and returning to Configure', () => {
+    const store = createMockStore({ topic: 'My edit', drafts: { topic: 'My edit' } })
+    renderWithProviders(<ConversationConfig />, { store })
+    expect(screen.getByRole('status')).toHaveTextContent('Editing')
+    fireEvent.focus(screen.getByTestId('topic'))
+    fireEvent.blur(screen.getByTestId('topic'))
+    expect(actions.handleConversationDataUpdate).toHaveBeenCalledWith(
+      expect.any(Object),
+      'topic',
+      'My edit'
+    )
+  })
 
-      const topicInput = screen.getByTestId('topic')
-      // Simulate changing a field to trigger the string value handler
-      fireEvent.blur(topicInput, { target: { value: 'Test' } })
-
-      // The empty string handling would be tested in actual color field if it existed
-      // This test documents that the logic exists for help_bgcolor and help_color
+  it('keeps the form available and does not repeat a pending save', () => {
+    const store = createMockStore({
+      loading: true,
+      topic: 'My edit',
+      drafts: { topic: 'My edit' },
+      pending: [{ field: 'topic', value: 'My edit' }]
     })
+    renderWithProviders(<ConversationConfig />, { store })
+    expect(screen.getByRole('status')).toHaveTextContent('Saving')
+    fireEvent.blur(screen.getByTestId('topic'))
+    expect(actions.handleConversationDataUpdate).not.toHaveBeenCalled()
+  })
+
+  it('only warns about closing the tab while an edit or save is outstanding', () => {
+    const closing = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }))
+    const { unmount } = renderWithProviders(<ConversationConfig />)
+    expect(closing()).toBe(true)
+    fireEvent.change(screen.getByTestId('topic'), { target: { value: 'New text' } })
+    expect(closing()).toBe(false)
+    unmount()
+    expect(closing()).toBe(true)
+    const store = createMockStore({ pending: [{ field: 'is_active', value: false }] })
+    renderWithProviders(<ConversationConfig />, { store })
+    expect(closing()).toBe(false)
+  })
+
+  it('lets the user retry a refused text edit without retyping it', () => {
+    const store = createMockStore({
+      description: 'My edit',
+      drafts: { description: 'My edit' },
+      saveErrors: { description: { status: 503 } }
+    })
+    renderWithProviders(<ConversationConfig />, { store })
+    expect(screen.getByTestId('description')).toBeInvalid()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry saving description' }))
+    expect(actions.handleConversationDataUpdate).toHaveBeenCalledWith(
+      expect.any(Object),
+      'description',
+      'My edit'
+    )
+  })
+
+  it('leaves a refused allow-list setting on Participants', () => {
+    const error = { status: 409 }
+    const store = createMockStore({ error, saveErrors: { use_xid_whitelist: error } })
+    renderWithProviders(<ConversationConfig />, { store })
+    expect(screen.getByRole('status')).toHaveTextContent('Up to date')
   })
 
   describe('Layout and structure', () => {
     it('renders all major sections in correct order', () => {
       const { container } = renderWithProviders(<ConversationConfig />)
 
-      const headings = container.querySelectorAll('h3, h6')
-      const headingTexts = Array.from(headings).map((h) => h.textContent)
-
-      expect(headingTexts).toContain('Configure')
-      expect(headingTexts).toContain('Seed Comments')
-      expect(headingTexts).toContain('Customize the user interface')
+      expect(screen.getByRole('heading', { level: 1, name: 'Configure' })).toBeVisible()
+      expect(Array.from(container.querySelectorAll('h2'), (h) => h.textContent)).toEqual([
+        'Seed Comments',
+        'Customize the user interface',
+        'Moderation and invitations'
+      ])
     })
 
-    it('maintains proper spacing with margin bottom classes', () => {
+    it('includes the topic and description fields', () => {
       renderWithProviders(<ConversationConfig />)
 
-      // Verify that key elements are rendered (spacing is handled by theme-ui sx prop)
       expect(screen.getByTestId('topic')).toBeInTheDocument()
       expect(screen.getByTestId('description')).toBeInTheDocument()
     })
@@ -386,7 +460,10 @@ describe('ConversationConfig: the Topics Enabled checkbox follows the server ans
 
   const answer = (entitled) =>
     act(async () =>
-      pending[0].resolve({ status: 200, json: () => Promise.resolve({ delphi_entitled: entitled }) })
+      pending[0].resolve({
+        status: 200,
+        json: () => Promise.resolve({ delphi_entitled: entitled })
+      })
     )
 
   it('is hidden while the answer loads', async () => {

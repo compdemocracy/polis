@@ -100,6 +100,50 @@ describe('ParticipantManagement settings', () => {
     expect(screen.queryByTestId('use_xid_whitelist_error')).not.toBeInTheDocument()
   })
 
+  it('shows the effective XID requirement and preserves the standalone setting', async () => {
+    PolisNet.polisPut
+      .mockResolvedValueOnce({ ...conversationData, use_xid_whitelist: true })
+      .mockResolvedValueOnce(conversationData)
+    renderPage()
+    const required = screen.getByTestId('xid_required')
+    const allowList = screen.getByTestId('use_xid_whitelist')
+    fireEvent.click(allowList)
+    expect(required).toBeChecked()
+    expect(required).toBeDisabled()
+    fireEvent.click(allowList)
+    await waitFor(() => expect(PolisNet.polisPut).toHaveBeenCalledTimes(2))
+    expect(required).not.toBeChecked()
+    expect(required).toBeEnabled()
+    for (const [, body] of PolisNet.polisPut.mock.calls) {
+      expect(body).not.toHaveProperty('xid_required')
+    }
+  })
+
+  it.each(['xid_required', 'use_xid_whitelist'])(
+    'saves a quick undo of %s after the first response',
+    async (field) => {
+      let finish
+      PolisNet.polisPut
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve
+          })
+        )
+        .mockResolvedValueOnce(conversationData)
+      renderPage()
+      const checkbox = screen.getByTestId(field)
+      fireEvent.click(checkbox)
+      expect(checkbox).toBeChecked()
+      fireEvent.click(checkbox)
+      expect(checkbox).not.toBeChecked()
+      expect(PolisNet.polisPut).toHaveBeenCalledTimes(1)
+      finish({ ...conversationData, [field]: true })
+      await waitFor(() => expect(PolisNet.polisPut).toHaveBeenCalledTimes(2))
+      expect(PolisNet.polisPut.mock.calls[1][1][field]).toBe(false)
+      expect(checkbox).not.toBeChecked()
+    }
+  )
+
   it('shows nothing when the change is saved, and clears an earlier message', async () => {
     PolisNet.polisPut
       .mockRejectedValueOnce(whitelistFixed())

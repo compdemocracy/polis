@@ -1,0 +1,154 @@
+.admin-import {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-import .import-intro {
+  max-width: 64ch;
+  margin-block: 20px 28px;
+  text-wrap: pretty;
+}
+
+.admin-import .import-complete {
+  max-width: 56ch;
+  margin-top: 24px;
+  font-size: var(--size-lead);
+  line-height: 1.45;
+}
+
+.import-step {
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr);
+  align-items: baseline;
+  padding-block: 24px 28px;
+  border-top: 1px solid var(--rule);
+}
+
+.import-number {
+  color: var(--muted);
+  font-size: var(--size-heading);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.import-step h2 {
+  min-width: 0;
+  line-height: 1.2;
+}
+
+.import-body {
+  grid-column: 2;
+  min-width: 0;
+}
+
+/* No specificity, so the comment upload form's own styles take precedence. */
+:where(.import-body) :where(pre) {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+:where(.import-body) :where(input) {
+  max-width: 100%;
+}
+
+.admin-import .import-help {
+  max-width: 64ch;
+  margin-top: 9px;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+.import-help code,
+.import-format pre,
+.import-format pre code {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+}
+
+.import-format {
+  margin-top: 8px;
+}
+
+.import-format summary {
+  width: fit-content;
+  padding-block: 9px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.import-format summary:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.import-format summary:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.import-format pre {
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  background: var(--pale);
+  line-height: 1.5;
+}
+
+.import-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 14px 20px;
+  margin-top: 16px;
+}
+
+.import-file {
+  display: grid;
+  flex: 1 1 16rem;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 550;
+}
+
+.import-file input {
+  width: 100%;
+  min-width: 0;
+  color: var(--muted);
+  font: 400 var(--size-small) / 1.5 var(--sans);
+}
+
+.import-file input:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.import-file input::file-selector-button {
+  min-height: 42px;
+  margin: 0;
+  margin-inline-end: 14px;
+  padding: 8px 14px;
+  border: 1px solid var(--form-border);
+  border-radius: 3px;
+  background: var(--ground);
+  color: var(--ink);
+  font: 550 15px / 1.4 var(--sans);
+  cursor: pointer;
+}
+
+.import-file input:hover::file-selector-button {
+  border-color: var(--ink);
+  background: var(--pale);
+}
+
+.admin-import .import-error {
+  margin-top: 16px;
+}
+
+@media (max-width: 480px) {
+  .import-step {
+    grid-template-columns: 1.75rem minmax(0, 1fr);
+    padding-block: 20px 24px;
+  }
+}

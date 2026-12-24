@@ -233,16 +233,18 @@ describe('Clients load nothing from third-party hosts', () => {
 
     it('/ and the conversation pages', () => {
       cy.visit('/')
-      cy.contains('h3', 'All Conversations', { timeout: 20000 }).should('be.visible')
-      // The configure page shows the saved-state emoji; then the other tabs.
+      cy.contains('h1', 'Conversations', { timeout: 20000 }).should('be.visible')
+      // The signed-in header renders its mark inline and uses system fonts.
       cy.visit(`/m/${conversationId}`)
-      cy.contains('Up to date', { timeout: 20000 }).should('be.visible')
+      cy.contains('[role="status"]', 'Up to date', { timeout: 20000 })
+        .should('be.visible')
+        .and('have.css', 'font-family')
+        .and('match', /^system-ui\b/)
       expectSelfContained(seen, 'admin configure page')
-      expectEmojiImage('⚡')
-      expectFontLoaded('Space Mono')
+      cy.get('header .shell-mark svg').should('be.visible')
       for (const section of CONVERSATION_ADMIN_SECTIONS) {
         cy.visit(`/m/${conversationId}/${section}`)
-        cy.get('#root').children().should('have.length.greaterThan', 0)
+        cy.get('header .shell-mark svg', { timeout: 20000 }).should('be.visible')
       }
       expectSelfContained(seen, 'admin conversation pages')
     })

@@ -1,0 +1,236 @@
+.admin-mod {
+  container: admin-mod / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Comment status links */
+.admin-mod .mod-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 0 30px;
+  padding-top: 6px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.admin-mod .mod-tab {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 12px 0;
+  color: var(--muted);
+  font-size: var(--size-body);
+  font-weight: 450;
+  line-height: 1.5;
+  text-decoration: none;
+}
+
+.admin-mod .mod-tab:hover {
+  color: var(--ink);
+}
+
+.admin-mod .mod-tab:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.admin-mod .mod-tab[aria-current='page'] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.admin-mod .mod-tab[aria-current='page']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 3px;
+  background: var(--polis);
+}
+
+.admin-mod .mod-count {
+  min-width: 2ch;
+  color: var(--muted);
+  font-size: var(--size-small);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The status links and the list already draw the rules around the page controls */
+.admin-mod .mod-pager > * {
+  margin-top: 0;
+  padding-block: 14px;
+  border-top: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Comments */
+.admin-mod .mod-list {
+  border-top: 1px solid var(--ink);
+}
+
+.admin-mod .mod-tabs + div > .mod-list:first-child {
+  margin-top: 24px;
+}
+
+.admin-mod .mod-status {
+  padding-block: 26px;
+  color: var(--muted);
+  font-size: var(--size-body);
+}
+
+.admin-mod .mod-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 184px;
+  align-items: start;
+  gap: 14px 32px;
+  padding: 18px 0 20px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.admin-mod .mod-copy {
+  min-width: 0;
+  padding-top: 6px;
+}
+
+.admin-mod .mod-flag {
+  margin-bottom: 8px;
+  color: var(--ink);
+  font-size: var(--size-small);
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.admin-mod .mod-text {
+  color: var(--ink);
+  font-size: 18px;
+  line-height: 1.5;
+  letter-spacing: -0.01em;
+  white-space: pre-line;
+  text-wrap: pretty;
+}
+
+.admin-mod .mod-controls {
+  display: grid;
+  gap: 5px;
+}
+
+.admin-mod .mod-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.admin-mod .mod-decision {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 8px;
+  text-transform: capitalize;
+}
+
+.admin-mod .mod-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 8px;
+  min-height: 40px;
+  color: var(--muted);
+  font-size: var(--size-small);
+  cursor: pointer;
+}
+
+.admin-mod .mod-meta:has(input:checked) {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.admin-mod .mod-meta input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
+.admin-mod .mod-meta input:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.admin-mod .mod-meta-link {
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  text-transform: capitalize;
+}
+
+.admin-mod .mod-meta-link:hover {
+  color: var(--ink);
+}
+
+@container admin-mod (min-width: 640px) {
+  /* Accepted and rejected comments have a single decision */
+  .admin-mod .mod-row:has(.mod-decision:only-child) {
+    grid-template-columns: minmax(0, 1fr) 112px;
+  }
+}
+
+@container admin-mod (max-width: 639px) {
+  .admin-mod .mod-row {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 20px;
+  }
+
+  .admin-mod .mod-copy {
+    padding-top: 0;
+  }
+
+  .admin-mod .mod-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+  }
+
+  .admin-mod .mod-decision {
+    flex: 0 0 auto;
+    min-width: 86px;
+    min-height: 44px;
+  }
+
+  .admin-mod .mod-meta {
+    min-height: 44px;
+  }
+}
+
+@container admin-mod (max-width: 520px) {
+  .admin-mod .mod-tabs {
+    justify-content: space-between;
+    gap: 0 8px;
+  }
+
+  .admin-mod .mod-text {
+    font-size: 17px;
+  }
+}
+
+@container admin-mod (max-width: 400px) {
+  .admin-mod .mod-tab {
+    flex-direction: column;
+    flex-grow: 1;
+    align-items: center;
+    gap: 0;
+    padding: 8px 0;
+    font-size: var(--size-small);
+  }
+
+  .admin-mod .mod-count {
+    text-align: center;
+  }
+
+  .admin-mod .mod-decision {
+    min-width: 74px;
+  }
+}

@@ -1,8 +1,11 @@
-import { Box, Button, Text } from 'theme-ui'
 import PropTypes from 'prop-types'
 
 const Pagination = ({ pagination, onPageChange, loading = false }) => {
-  if (!pagination || pagination.total === 0) {
+  if (
+    !pagination ||
+    pagination.total === 0 ||
+    (pagination.offset === 0 && pagination.total <= pagination.limit)
+  ) {
     return null
   }
 
@@ -41,111 +44,53 @@ const Pagination = ({ pagination, onPageChange, loading = false }) => {
   const endItem = Math.min(offset + limit, total)
 
   return (
-    <Box
-      sx={{
-        display: 'flex',
-        flexDirection: ['column', 'row'],
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: [3, 0],
-        mt: [3],
-        pt: [3],
-        borderTop: '1px solid',
-        borderColor: 'lightGray'
-      }}>
-      <Text sx={{ fontSize: [1], mb: [3, 0] }}>
-        Showing {startItem}-{endItem} of {total} items
-      </Text>
+    <nav className="codes-pagination" aria-label="Pagination">
+      <p>
+        {offset >= total
+          ? `${total} items on earlier pages`
+          : `Showing ${startItem}-${endItem} of ${total} items`}
+      </p>
 
-      <Box
-        sx={{
-          display: 'flex',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          justifyContent: 'center',
-          gap: [2]
-        }}>
-        <Button
-          variant="outline"
-          size="small"
+      <div className="codes-pagination-controls">
+        <button
+          type="button"
+          className="admin-button"
           onClick={handleFirst}
-          disabled={offset === 0 || loading}
-          sx={{
-            fontSize: [0],
-            px: [2],
-            py: [1],
-            '&:disabled': {
-              backgroundColor: 'lightGray',
-              borderColor: 'mediumGray',
-              color: 'gray',
-              cursor: 'not-allowed'
-            }
-          }}>
+          disabled={offset === 0 || loading}>
           First
-        </Button>
+        </button>
 
-        <Button
-          variant="outline"
-          size="small"
+        <button
+          type="button"
+          className="admin-button"
           onClick={handlePrevious}
-          disabled={offset === 0 || loading}
-          sx={{
-            fontSize: [0],
-            px: [2],
-            py: [1],
-            '&:disabled': {
-              backgroundColor: 'lightGray',
-              borderColor: 'mediumGray',
-              color: 'gray',
-              cursor: 'not-allowed'
-            }
-          }}>
+          disabled={offset === 0 || loading}>
           Previous
-        </Button>
+        </button>
 
-        <Text sx={{ fontSize: [1], mx: [2] }}>
-          Page {currentPage} of {totalPages}
-        </Text>
+        {offset < total && (
+          <span className="codes-pagination-page">
+            Page {currentPage} of {totalPages}
+          </span>
+        )}
 
-        <Button
-          variant="outline"
-          size="small"
+        <button
+          type="button"
+          className="admin-button"
           onClick={handleNext}
-          disabled={!hasMore || loading}
-          sx={{
-            fontSize: [0],
-            px: [2],
-            py: [1],
-            '&:disabled': {
-              backgroundColor: 'lightGray',
-              borderColor: 'mediumGray',
-              color: 'gray',
-              cursor: 'not-allowed'
-            }
-          }}>
+          disabled={!hasMore || loading}>
           Next
-        </Button>
+        </button>
 
-        <Button
-          variant="outline"
-          size="small"
+        <button
+          type="button"
+          className="admin-button"
           onClick={handleLast}
-          disabled={!hasMore || loading}
-          sx={{
-            fontSize: [0],
-            px: [2],
-            py: [1],
-            '&:disabled': {
-              backgroundColor: 'lightGray',
-              borderColor: 'mediumGray',
-              color: 'gray',
-              cursor: 'not-allowed'
-            }
-          }}>
+          disabled={!hasMore || loading}>
           Last
-        </Button>
-      </Box>
-    </Box>
+        </button>
+      </div>
+    </nav>
   )
 }
 

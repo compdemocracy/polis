@@ -9,11 +9,6 @@ import { resetOpsAccessForTests } from './useOpsAccess'
 
 jest.mock('./opsApi', () => ({ opsGet: jest.fn() }))
 
-jest.mock('../InteriorHeader', () => {
-  const Header = ({ children }) => <div>{children}</div>
-  return Header
-})
-
 // Generated fixtures shaped like the server's /api/v3/ops responses.
 const WHOAMI = {
   ops: true,

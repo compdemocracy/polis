@@ -1,19 +1,18 @@
 import { BrowserRouter as Router } from 'react-router'
 import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { ThemeUIProvider } from 'theme-ui'
 
 import { mockAuth } from '../../../test-utils'
 import * as actions from '../../../actions'
 import CommentModeration from './index'
+import ModerateCommentsTodo from './ModerateCommentsTodo'
 import theme from '../../../theme'
 
 // Mock child components
 jest.mock('./ModerateCommentsTodo', () => {
-  return function MockModerateCommentsTodo() {
-    return <div data-testid="moderate-comments-todo">Unmoderated View</div>
-  }
+  return jest.fn(() => <div data-testid="moderate-comments-todo">Unmoderated View</div>)
 })
 
 jest.mock('./ModerateCommentsAccepted', () => {
@@ -193,6 +192,16 @@ describe('CommentModeration', () => {
     await waitFor(() => {
       expect(actions.populateAllCommentStores).toHaveBeenCalledTimes(3)
     })
+  })
+
+  it('polls the page currently being reviewed', () => {
+    renderWithProviders(<CommentModeration />)
+    const [props] = ModerateCommentsTodo.mock.calls.at(-1)
+    act(() => props.onPageChange(50, 50))
+    expect(actions.populateAllCommentStores).toHaveBeenLastCalledWith('test123', 50, 50)
+    actions.populateAllCommentStores.mockClear()
+    act(() => jest.advanceTimersByTime(60000))
+    expect(actions.populateAllCommentStores).toHaveBeenCalledWith('test123', 50, 50)
   })
 
   it('stops polling on unmount', () => {

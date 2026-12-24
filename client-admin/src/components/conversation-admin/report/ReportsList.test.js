@@ -263,10 +263,10 @@ describe('ReportsList', () => {
     renderWithProviders(<ReportsList />, { store })
 
     await waitFor(() => {
-      expect(screen.getByText('Create report url')).toBeInTheDocument()
+      expect(screen.getByText('Create report link')).toBeInTheDocument()
     })
 
-    const createButton = screen.getByText('Create report url')
+    const createButton = screen.getByText('Create report link')
     fireEvent.click(createButton)
 
     await waitFor(() => {
@@ -374,6 +374,97 @@ describe('ReportsList', () => {
   })
 })
 
+describe('ReportsList: failed requests', () => {
+  const LIST_ERROR = 'Could not load reports.'
+  const CREATE_ERROR = 'Could not create the report link. Please try again.'
+  const report = { report_id: 'report1', modified: String(Date.now()), mod_level: -2 }
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    mockAuth.isAuthenticated = true
+    mockAuth.isLoading = false
+  })
+
+  const renderAsModerator = () =>
+    renderWithProviders(<ReportsList />, {
+      store: createMockStore({
+        conversationData: { conversation_id: 'test123', is_mod: true, loading: false }
+      })
+    })
+
+  it('shows an error without its details when the list fails, and loads it on retry', async () => {
+    PolisNet.polisGet = jest.fn().mockRejectedValue(new Error('made-up server detail'))
+    renderAsModerator()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(LIST_ERROR)
+    expect(screen.queryByText(/made-up server detail/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Loading Reports...')).not.toBeInTheDocument()
+    expect(screen.queryByText('No reports yet.')).not.toBeInTheDocument()
+
+    PolisNet.polisGet.mockResolvedValue([report])
+    fireEvent.click(screen.getByText('Retry'))
+
+    expect(await screen.findByTestId('report-list-item')).toHaveTextContent('Report ID: report1')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('shows the error again when a retry fails', async () => {
+    PolisNet.polisGet = jest.fn().mockRejectedValue(new Error('made-up server detail'))
+    renderAsModerator()
+
+    fireEvent.click(await screen.findByText('Retry'))
+    expect(screen.getByText('Loading Reports...')).toBeInTheDocument()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(LIST_ERROR)
+    expect(screen.getByText('Retry')).toBeInTheDocument()
+  })
+
+  it('sends one creation request until the first one and its refresh finish', async () => {
+    let finishCreate
+    let finishRefresh
+    PolisNet.polisGet = jest.fn().mockResolvedValue([report])
+    PolisNet.polisPost = jest.fn(() => new Promise((resolve) => (finishCreate = resolve)))
+    renderAsModerator()
+    await screen.findByTestId('report-list-item')
+
+    const createButton = screen.getByText('Create report link')
+    fireEvent.click(createButton)
+    fireEvent.click(createButton)
+    expect(createButton).toBeDisabled()
+    expect(PolisNet.polisPost).toHaveBeenCalledTimes(1)
+
+    PolisNet.polisGet.mockImplementation(() => new Promise((resolve) => (finishRefresh = resolve)))
+    await act(async () => finishCreate({ report_id: 'report2' }))
+    expect(createButton).toBeDisabled()
+
+    await act(async () => finishRefresh([report, { ...report, report_id: 'report2' }]))
+    expect(createButton).toBeEnabled()
+    expect(screen.getAllByTestId('report-list-item')).toHaveLength(2)
+    expect(PolisNet.polisPost).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the list and does not report a failed creation when only the refresh fails', async () => {
+    PolisNet.polisGet = jest.fn().mockResolvedValue([report])
+    PolisNet.polisPost = jest.fn().mockResolvedValue({ report_id: 'report2' })
+    renderAsModerator()
+    await screen.findByTestId('report-list-item')
+
+    PolisNet.polisGet.mockRejectedValue(new Error('made-up server detail'))
+    fireEvent.click(screen.getByText('Create report link'))
+
+    expect(await screen.findByText(LIST_ERROR)).toBeInTheDocument()
+    expect(screen.queryByText(CREATE_ERROR)).not.toBeInTheDocument()
+    expect(screen.getByTestId('report-list-item')).toHaveTextContent('Report ID: report1')
+
+    PolisNet.polisGet.mockResolvedValue([report, { ...report, report_id: 'report2' }])
+    fireEvent.click(screen.getByText('Retry'))
+
+    await waitFor(() => expect(screen.getAllByTestId('report-list-item')).toHaveLength(2))
+    expect(screen.queryByText(LIST_ERROR)).not.toBeInTheDocument()
+    expect(PolisNet.polisPost).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('ReportsList: the Polis 2 controls follow the server answer', () => {
   let originalFetch
   let pending
@@ -420,7 +511,10 @@ describe('ReportsList: the Polis 2 controls follow the server answer', () => {
 
   const answer = (entitled) =>
     act(async () =>
-      pending[0].resolve({ status: 200, json: () => Promise.resolve({ delphi_entitled: entitled }) })
+      pending[0].resolve({
+        status: 200,
+        json: () => Promise.resolve({ delphi_entitled: entitled })
+      })
     )
 
   const expectNoTopicLinks = () => {
@@ -445,6 +539,41 @@ describe('ReportsList: the Polis 2 controls follow the server answer', () => {
     for (const title of TOPIC_LINKS) expect(screen.getByText(title)).toBeInTheDocument()
     expect(screen.queryByText(UPSELL)).not.toBeInTheDocument()
     expect(screen.queryByText(POLIS2_UNKNOWN_TEXT)).not.toBeInTheDocument()
+  })
+
+  it('keeps the selected comments after a failed creation and sends them again', async () => {
+    PolisNet.polisPost = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('made-up server detail'))
+      .mockResolvedValue({ report_id: 'r-made-up-2' })
+    await renderExpanded()
+    await answer(true)
+
+    const option = screen.getByLabelText('Include all comments except for moderation rejections')
+    fireEvent.click(option)
+    const loads = PolisNet.polisGet.mock.calls.length
+    const createButton = screen.getByText('Create report link')
+    fireEvent.click(createButton)
+
+    expect(
+      await screen.findByText('Could not create the report link. Please try again.')
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/made-up server detail/)).not.toBeInTheDocument()
+    expect(PolisNet.polisGet).toHaveBeenCalledTimes(loads)
+    expect(option).toBeChecked()
+    await waitFor(() => expect(createButton).toBeEnabled())
+
+    fireEvent.click(createButton)
+    await waitFor(() => expect(PolisNet.polisGet).toHaveBeenCalledTimes(loads + 1))
+    await waitFor(() => expect(createButton).toBeEnabled())
+    expect(PolisNet.polisPost).toHaveBeenCalledTimes(2)
+    expect(PolisNet.polisPost).toHaveBeenLastCalledWith('/api/v3/reports', {
+      conversation_id: 'test123',
+      mod_level: '-1'
+    })
+    expect(
+      screen.queryByText('Could not create the report link. Please try again.')
+    ).not.toBeInTheDocument()
   })
 
   it("shows the upsell link, unchanged, on 'no'", async () => {

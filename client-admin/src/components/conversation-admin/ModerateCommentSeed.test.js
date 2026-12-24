@@ -83,7 +83,10 @@ describe('ModerateCommentsSeed', () => {
     it('renders CSV upload section', () => {
       renderWithProviders(<ModerateCommentsSeed {...defaultProps} />)
       expect(screen.getByText('Upload a CSV of seed comments')).toBeInTheDocument()
-      expect(screen.getByText(/CSV Format:/)).toBeInTheDocument()
+      const example = screen.getByText('CSV format')
+      expect(example.closest('details')).not.toHaveAttribute('open')
+      fireEvent.click(example)
+      expect(example.closest('details')).toHaveAttribute('open')
     })
 
     it('renders CSV format example', () => {
@@ -175,6 +178,7 @@ describe('ModerateCommentsSeed', () => {
       // Mock FileReader
       mockFileReader = {
         readAsText: jest.fn(),
+        abort: jest.fn(),
         onload: null
       }
       global.FileReader = jest.fn(() => mockFileReader)
@@ -327,6 +331,7 @@ describe('ModerateCommentsSeed', () => {
     it('can submit single comment and then bulk upload in sequence', async () => {
       const mockFileReader = {
         readAsText: jest.fn(),
+        abort: jest.fn(),
         onload: null
       }
       global.FileReader = jest.fn(() => mockFileReader)

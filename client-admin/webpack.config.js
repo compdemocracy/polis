@@ -53,11 +53,15 @@ export default (env, argv) => {
   return {
     mode: isProduction ? 'production' : 'development',
     entry: './src/index.js',
+    experiments: { css: true },
     output: {
       path: path.join(__dirname, 'build'),
       filename: isProduction
         ? 'static/js/admin_bundle.[contenthash].js'
         : 'static/js/admin_bundle.js',
+      cssFilename: isProduction
+        ? 'static/css/admin_bundle.[contenthash].css'
+        : 'static/css/admin_bundle.css',
       publicPath: '/',
       clean: true
     },
@@ -85,10 +89,6 @@ export default (env, argv) => {
           test: /\.js$/,
           exclude: /node_modules/,
           use: ['babel-loader']
-        },
-        {
-          test: /\.css$/,
-          use: ['style-loader', 'css-loader']
         },
         {
           test: /\.mdx?$/,
@@ -191,6 +191,11 @@ export default (env, argv) => {
               'Content-Encoding': 'gzip',
               'Content-Type': 'application/javascript',
               'Cache-Control': 'no-transform,public,max-age=31536000,s-maxage=31536000'
+            })
+
+            writeHeadersJson('static/css/*.css', {
+              'Content-Type': 'text/css',
+              'Cache-Control': longCache
             })
 
             // Headers for the theme font and the emoji images (versioned paths)

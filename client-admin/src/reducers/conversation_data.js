@@ -2,65 +2,70 @@
 
 import * as types from '../actions'
 
-const zid = (
-  state = {
-    loading: false,
-    error: null,
-    optimistic: 0 /* `h4x0rz` trigger render because shallow comparison https://github.com/reactjs/redux/issues/585 */
-  },
-  action
-) => {
+const initialState = { loading: false, error: null, pending: [], drafts: {}, saveErrors: {} }
+
+const conversationData = (state = initialState, action) => {
   switch (action.type) {
     case types.REQUEST_CONVERSATION_DATA:
       return {
-        ...state,
+        ...initialState,
         conversation_id: action.data.conversation_id,
-        loading: true,
-        error: null
+        loading: true
       }
+    case types.CONVERSATION_DATA_FETCH_ERROR:
+      return { ...state, loading: false, loadFailed: true, error: action.data }
     case types.RECEIVE_CONVERSATION_DATA:
-      return {
-        ...state,
-        loading: false,
-        ...action.data,
-        error: null
-      }
+      return { ...state, ...action.data, loading: false, error: null }
     case types.CONVERSATION_DATA_RESET:
-      return {
-        loading: false,
-        error: null,
-        optimistic: 0
-      }
+      return initialState
     case types.OPTIMISTIC_CONVERSATION_DATA_UPDATE:
+      if (action.conversation_id !== state.conversation_id) return state
       return {
         ...state,
-        loading: false,
-        ...action.data,
-        error: null,
-        optimistic: Math.random()
+        [action.field]: action.value,
+        drafts: { ...state.drafts, [action.field]: action.value }
       }
-    case types.UPDATE_CONVERSATION_DATA_STARTED:
+    case types.UPDATE_CONVERSATION_DATA_STARTED: {
+      if (action.conversation_id !== state.conversation_id) return state
+      const { field, value } = action
+      const saveErrors = { ...state.saveErrors }
+      delete saveErrors[field]
       return {
         ...state,
+        pending: [...(state.pending || []), { field, value }],
         loading: true,
-        error: null
+        saveErrors,
+        error: Object.values(saveErrors)[0] || null
       }
+    }
     case types.UPDATE_CONVERSATION_DATA_SUCCESS:
+    case types.UPDATE_CONVERSATION_DATA_ERROR: {
+      if (action.conversation_id !== state.conversation_id || !state.pending?.length) return state
+      const pending = state.pending.slice(1)
+      const drafts = { ...state.drafts }
+      const saveErrors = { ...state.saveErrors }
+      const saved = action.type === types.UPDATE_CONVERSATION_DATA_SUCCESS
+      if (saved) {
+        // Never replace text being typed with an earlier server response.
+        if (drafts[action.field] === action.value) delete drafts[action.field]
+        delete saveErrors[action.field]
+      } else {
+        saveErrors[action.field] = action.data
+      }
       return {
         ...state,
-        loading: false,
-        ...action.data,
-        error: null
+        ...(saved ? action.data : {}),
+        ...drafts,
+        drafts,
+        pending,
+        loading: pending.length > 0,
+        saveErrors,
+        error: Object.values(saveErrors)[0] || null
       }
-    case types.UPDATE_CONVERSATION_DATA_ERROR:
-      return {
-        ...state,
-        loading: false,
-        error: action.data
-      }
+    }
     default:
       return state
   }
 }
 
-export default zid
+export default conversationData

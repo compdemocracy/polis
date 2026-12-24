@@ -1,0 +1,171 @@
+.admin-tree {
+  container: admin-tree / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-tree .tree-intro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding-top: 20px;
+}
+
+.admin-tree .tree-lead {
+  flex: 1 1 18em;
+  min-width: 0;
+  max-width: 60ch;
+  font-size: var(--size-lead);
+  line-height: 1.45;
+  letter-spacing: -0.012em;
+  text-wrap: pretty;
+}
+
+.admin-tree .tree-help {
+  margin-top: 10px;
+  max-width: 60ch;
+}
+
+.admin-tree .tree-help summary {
+  width: fit-content;
+  padding: 8px 0;
+  cursor: pointer;
+  font-weight: 550;
+}
+
+.admin-tree .tree-help p {
+  margin-top: 6px;
+  color: var(--muted);
+}
+
+.admin-tree .tree-section {
+  margin-top: 40px;
+}
+
+.admin-tree .tree-section > h2 {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ink);
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+}
+
+.admin-tree .tree-section > .admin-note,
+.admin-tree .tree-section > .admin-error {
+  margin-top: 16px;
+}
+
+.admin-tree .tree-waves {
+  width: 100%;
+  table-layout: auto;
+  border-collapse: collapse;
+  font-size: var(--size-body);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.admin-tree .tree-waves th,
+.admin-tree .tree-waves td {
+  padding: 11px 0 11px 10px;
+  border-bottom: 1px solid var(--rule);
+  font-weight: 400;
+  text-align: right;
+  vertical-align: baseline;
+}
+
+.admin-tree .tree-waves thead th {
+  padding-block: 8px;
+  overflow-wrap: normal;
+  color: var(--muted);
+  font-size: var(--size-small);
+  vertical-align: bottom;
+}
+
+.admin-tree .tree-waves tr > :first-child {
+  width: 13%;
+  padding-left: 0;
+  text-align: left;
+}
+
+.admin-tree .tree-waves tbody th {
+  font-weight: 550;
+}
+
+.admin-tree .tree-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
+  gap: 20px;
+  margin-top: 18px;
+}
+
+.admin-tree .tree-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  min-width: 0;
+}
+
+.admin-tree .tree-field label {
+  font-size: 15px;
+  font-weight: 550;
+  line-height: 1.35;
+}
+
+.admin-tree .tree-field .admin-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.admin-tree .tree-submit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  margin-top: 20px;
+}
+
+.admin-tree .tree-submit .admin-note {
+  flex: 1 1 18em;
+}
+
+.admin-tree .tree-feedback {
+  flex-basis: 100%;
+  min-width: 0;
+  font-weight: 550;
+}
+
+@container admin-tree (max-width: 34em) {
+  .admin-tree .tree-section {
+    margin-top: 32px;
+  }
+
+  .admin-tree .tree-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px 14px;
+  }
+
+  .admin-tree .tree-field-parent {
+    grid-column: 1 / -1;
+  }
+}
+
+@container admin-tree (max-width: 24em) {
+  .admin-tree .tree-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .admin-tree .tree-waves {
+    font-size: 14px;
+  }
+
+  .admin-tree .tree-waves thead th {
+    font-size: 13px;
+  }
+
+  .admin-tree .tree-waves th,
+  .admin-tree .tree-waves td {
+    padding-left: 6px;
+  }
+}

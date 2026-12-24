@@ -2,7 +2,7 @@ import { AuthContext } from 'react-oidc-context'
 import { MemoryRouter, Routes, Route } from 'react-router'
 import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { ThemeUIProvider } from 'theme-ui'
 import PropTypes from 'prop-types'
 
@@ -29,7 +29,7 @@ jest.mock('./ShareAndEmbed', () => {
 
 jest.mock('./comment-moderation/', () => {
   return function ModerateComments() {
-    return <div data-testid="moderate-comments">ModerateComments</div>
+    return <div data-testid="moderate-page">ModerateComments</div>
   }
 })
 
@@ -179,6 +179,32 @@ describe('ConversationAdminContainer', () => {
       expect(actions.populateConversationDataStore).toHaveBeenCalledWith('test-conv-123')
     })
 
+    it('offers a retry without revealing the conversation after a failed request', () => {
+      conversationDataUtils.useConversationData.mockReturnValue({
+        conversation_id: 'test-conv-123',
+        loadFailed: true,
+        error: { status: 503 }
+      })
+      renderWithProviders(<ConversationAdminContainer />)
+      expect(screen.getByRole('alert')).toHaveTextContent('Could not load this conversation')
+      expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
+      expect(authUtils.checkConvoPermissions).not.toHaveBeenCalled()
+      actions.populateConversationDataStore.mockClear()
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      expect(actions.populateConversationDataStore).toHaveBeenCalledWith('test-conv-123')
+    })
+
+    it('shows the permission message for a forbidden response', () => {
+      conversationDataUtils.useConversationData.mockReturnValue({
+        conversation_id: 'test-conv-123',
+        loadFailed: true,
+        error: { status: 403 }
+      })
+      renderWithProviders(<ConversationAdminContainer />)
+      expect(screen.getByTestId('no-permission')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
+    })
+
     it('resets metadata store on unmount', () => {
       const { unmount } = renderWithProviders(<ConversationAdminContainer />)
 
@@ -213,7 +239,7 @@ describe('ConversationAdminContainer', () => {
       renderWithProviders(<ConversationAdminContainer />)
 
       await waitFor(() => {
-        expect(screen.getByText('All')).toBeInTheDocument()
+        expect(screen.getByRole('navigation', { name: 'Conversation' })).toBeVisible()
         expect(screen.getByText('Configure')).toBeInTheDocument()
         expect(screen.getByText('Distribute')).toBeInTheDocument()
         expect(screen.getByText('Moderate')).toBeInTheDocument()
@@ -366,9 +392,8 @@ describe('ConversationAdminContainer', () => {
         route: '/m/test-conv-123/comments'
       })
 
-      await waitFor(() => {
-        expect(screen.getByTestId('moderate-comments')).toBeInTheDocument()
-      })
+      expect(await screen.findByTestId('moderate-page')).toBeInTheDocument()
+      expect(screen.getByTestId('moderate-comments')).toHaveAttribute('aria-current', 'page')
     })
 
     it('renders navigation at /stats route', async () => {
@@ -381,13 +406,14 @@ describe('ConversationAdminContainer', () => {
       })
     })
 
-    it('renders without crashing at /reports route', () => {
+    it('renders the Reports page and marks its navigation link as current', async () => {
       const { container } = renderWithProviders(<ConversationAdminContainer />, {
         route: '/m/test-conv-123/reports'
       })
 
       expect(container).toBeInTheDocument()
-      expect(screen.getByText('Reports')).toBeInTheDocument()
+      expect(await screen.findByTestId('reports')).toBeInTheDocument()
+      expect(screen.getByRole('link', { name: 'Reports' })).toHaveAttribute('aria-current', 'page')
     })
 
     // it('renders without crashing at /topics route', () => {
@@ -467,15 +493,12 @@ describe('ConversationAdminContainer', () => {
   })
 
   describe('Permission state management', () => {
-    it('calls checkConvoPermissions with user and conversation data', () => {
+    it('calls checkConvoPermissions with user and conversation data', async () => {
       jest.spyOn(authUtils, 'checkConvoPermissions').mockReturnValue(true)
 
       renderWithProviders(<ConversationAdminContainer />)
 
-      // Give it a moment for the effect to run
-      setTimeout(() => {
-        expect(authUtils.checkConvoPermissions).toHaveBeenCalled()
-      }, 100)
+      await waitFor(() => expect(authUtils.checkConvoPermissions).toHaveBeenCalled())
     })
 
     it('renders navigation after loading', async () => {
@@ -541,10 +564,6 @@ describe('ConversationAdmin: the Participants and Import links and the Participa
     actions.resetMetadataStore.mockReturnValue({ type: 'RESET_METADATA' })
     jest.spyOn(authUtils, 'useUser').mockReturnValue({ user: { uid: 4242 } })
     jest.spyOn(authUtils, 'checkConvoPermissions').mockReturnValue(true)
-    // A new object on each render, as the hook gives when the conversation's
-    // data changes after mount. With one object for the whole test the page's
-    // permission check (reset when the page mounts) never re-runs, the content
-    // area stays on its spinner, and no route is ever rendered.
     jest.spyOn(conversationDataUtils, 'useConversationData').mockImplementation(() => ({
       conversation_id: 'test-conv-123',
       loading: false,
@@ -578,7 +597,10 @@ describe('ConversationAdmin: the Participants and Import links and the Participa
 
   const answer = (entitled) =>
     act(async () =>
-      pending[0].resolve({ status: 200, json: () => Promise.resolve({ delphi_entitled: entitled }) })
+      pending[0].resolve({
+        status: 200,
+        json: () => Promise.resolve({ delphi_entitled: entitled })
+      })
     )
 
   // The content area has left its permission spinner, so a missing route is the
@@ -594,9 +616,6 @@ describe('ConversationAdmin: the Participants and Import links and the Participa
 
   it('shows neither link, and the Participants route renders nothing, while the answer loads', async () => {
     await renderAndAsk()
-    // Nothing re-renders the page before the answer here, so its content area is
-    // still on the permission spinner; the three tests below cover the route
-    // once the answer has arrived.
     expectNone()
     expect(screen.queryByTestId('no-permission')).not.toBeInTheDocument()
   })

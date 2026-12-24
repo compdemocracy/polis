@@ -1,0 +1,185 @@
+.admin-account,
+.account-integrate {
+  min-width: 0;
+  padding-block: clamp(24px, 4vw, 44px) 64px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.admin-account {
+  max-width: 640px;
+}
+
+.admin-account .account-title,
+.account-integrate .account-title {
+  margin-bottom: 26px;
+}
+
+/* Account details */
+
+.admin-account .account-greeting {
+  padding-bottom: 12px;
+  font-size: var(--size-lead);
+  font-weight: 550;
+  line-height: 26px;
+  letter-spacing: -0.023em;
+}
+
+.admin-account .account-details {
+  margin: 0;
+  border-top: 1px solid var(--ink);
+}
+
+.admin-account .account-row {
+  display: grid;
+  grid-template-columns: clamp(72px, 13vw, 104px) minmax(0, 1fr);
+  align-items: baseline;
+  padding-block: 18px;
+  border-bottom: 1px solid var(--rule);
+  line-height: 26px;
+}
+
+.admin-account .account-row dt {
+  color: var(--muted);
+  font-size: var(--size-small);
+  font-weight: 400;
+}
+
+.admin-account .account-row dd {
+  min-width: 0;
+  margin: 0;
+  font-size: 17px;
+}
+
+.admin-account .account-email {
+  hyphens: none;
+  -webkit-user-select: all;
+  user-select: all;
+}
+
+/* Embed instructions and code */
+
+.account-integrate .account-embed-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 9fr) minmax(0, 15fr);
+  gap: 24px clamp(32px, 5vw, 72px);
+  align-items: start;
+}
+
+.account-integrate .account-guide,
+.account-integrate .account-embed {
+  min-width: 0;
+}
+
+.account-integrate .account-guide-intro {
+  margin-bottom: 18px;
+  font-size: var(--size-lead);
+  font-weight: 550;
+  line-height: 26px;
+  letter-spacing: -0.023em;
+  text-wrap: balance;
+}
+
+.account-integrate .account-guide p + p {
+  margin-top: 16px;
+}
+
+.account-integrate .account-guide code {
+  font-family: var(--mono);
+  font-size: 0.95em;
+}
+
+.account-integrate .account-embed-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: 55px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ink);
+}
+
+.account-integrate .account-embed-title {
+  font-size: var(--size-lead);
+  font-weight: 550;
+  line-height: 26px;
+  letter-spacing: -0.023em;
+}
+
+.account-integrate .account-snippet {
+  margin: 0;
+  padding-block: 18px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.account-integrate .account-snippet,
+.account-integrate .account-snippet code {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 24px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  hyphens: none;
+}
+
+.account-integrate .account-snippet code {
+  display: block;
+  -webkit-user-select: all;
+  user-select: all;
+}
+
+.account-integrate .account-feedback {
+  min-height: 20px;
+  margin-top: 8px;
+  line-height: 20px;
+}
+
+@media (max-width: 860px) {
+  .admin-account .account-greeting {
+    font-size: 18px;
+    line-height: 24px;
+  }
+
+  .admin-account .account-row {
+    padding-block: 15px;
+    line-height: 24px;
+  }
+
+  .admin-account .account-row dd {
+    font-size: var(--size-body);
+  }
+
+  .account-integrate .account-embed-layout {
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 680px;
+  }
+
+  .account-integrate .account-guide-intro {
+    margin-bottom: 12px;
+    font-size: 18px;
+    line-height: 24px;
+    text-wrap: pretty;
+  }
+
+  .account-integrate .account-guide p + p {
+    margin-top: 12px;
+  }
+}
+
+@media (max-width: 480px) {
+  .admin-account .account-title,
+  .account-integrate .account-title {
+    margin-bottom: 18px;
+  }
+
+  .account-integrate .account-snippet {
+    padding-block: 15px;
+  }
+
+  .account-integrate .account-snippet,
+  .account-integrate .account-snippet code {
+    line-height: 22px;
+  }
+}

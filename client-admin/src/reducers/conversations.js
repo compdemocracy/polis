@@ -11,6 +11,10 @@ const conversations = (
   action
 ) => {
   switch (action.type) {
+    case types.CREATE_NEW_CONVERSATION_SUCCESS:
+    case types.UPDATE_CONVERSATION_DATA_SUCCESS:
+      // A return to the index should show newly created or edited conversations.
+      return { ...state, conversations: null, error: false }
     case types.REQUEST_CONVERSATIONS:
       return Object.assign({}, state, {
         loading: true,

@@ -1,4 +1,5 @@
 import { loginStandardUser, loginStandardUserAPI, logout } from '../../support/auth-helpers.js'
+import { getCreateReportButton } from '../../support/admin-helpers.js'
 import { createTestConversationAPI } from '../../support/conversation-helpers.js'
 
 describe('Client Report: Comment Report Generation', () => {
@@ -28,10 +29,10 @@ describe('Client Report: Comment Report Generation', () => {
         cy.visit(`/m/${testConversationId}`)
 
         // Wait for the page to load and verify we're on the configure page
-        cy.get('h3').should('contain.text', 'Configure')
+        cy.get('h1').should('contain.text', 'Configure')
 
         // Scroll down to find the CSV upload section
-        cy.get('h6').contains('Upload a CSV of seed comments').should('be.visible')
+        cy.get('h3').contains('Upload a CSV of seed comments').should('be.visible')
 
         // Set up intercept for the bulk comments API call with debugging
         cy.intercept('POST', '/api/v3/comments-bulk', (req) => {
@@ -98,13 +99,13 @@ describe('Client Report: Comment Report Generation', () => {
       cy.visit(`/m/${testConversationId}/reports`)
 
       // Wait for the page to load and verify we're on the report page
-      cy.get('h3').should('contain.text', 'Report')
+      cy.get('h1').should('contain.text', 'Report')
 
       // Set up intercept for the report creation API call
       cy.intercept('POST', '/api/v3/reports').as('createReport')
 
-      // Click the "Create report url" button
-      cy.get('button').contains('Create report url').click()
+      // Open the form when the conversation already has a report.
+      getCreateReportButton().click()
 
       // Wait for the API call to complete
       cy.wait('@createReport').then((interception) => {

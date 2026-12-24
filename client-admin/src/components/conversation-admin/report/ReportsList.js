@@ -1,6 +1,5 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Heading, Box, Button, Text, Flex } from 'theme-ui'
 import { useAuth } from 'react-oidc-context'
 import { useParams } from 'react-router'
 import { useState, useEffect } from 'react'
@@ -23,6 +22,12 @@ const modMap = {
   '-1': 'Showing moderated and unmoderated comments',
   '-2': 'Showing all comments, including those moderated out'
 }
+
+const modOptions = [
+  { value: -2, label: 'Include all comments' },
+  { value: -1, label: 'Include all comments except for moderation rejections' },
+  { value: 0, label: 'Include only moderator accepted comments' }
+]
 
 const formatTimestamp = (timestamp) => {
   const date = new Date(parseInt(timestamp))
@@ -50,37 +55,12 @@ const formatTimestamp = (timestamp) => {
 }
 
 const ReportLink = ({ title, href, urlPrefix }) => (
-  <Box
-    sx={{
-      display: 'flex',
-      flexDirection: ['column', 'row', 'row'],
-      alignItems: ['flex-start', 'center', 'center'],
-      mb: [2, 1, 1]
-    }}>
-    <Text
-      sx={{
-        fontSize: [1],
-        color: 'textSecondary',
-        mb: [1, 0, 0],
-        mr: [0, 2, 2]
-      }}>
-      {title}:
-    </Text>
-    <a
-      target="_blank"
-      rel="noreferrer"
-      href={href}
-      sx={{
-        color: 'primary',
-        textDecoration: 'none',
-        fontSize: [0, 1, 1],
-        '&:hover': {
-          textDecoration: 'underline'
-        }
-      }}>
+  <li className="reports-link">
+    <span className="reports-link-title">{title}:</span>
+    <a className="admin-link reports-link-url" target="_blank" rel="noreferrer" href={href}>
       {urlPrefix}
     </a>
-  </Box>
+  </li>
 )
 
 ReportLink.propTypes = {
@@ -100,22 +80,35 @@ const ReportsList = () => {
   const [state, setState] = useState({
     loading: true,
     reports: [],
-    dataLoaded: false
+    dataLoaded: false,
+    error: false
   })
+
+  const [creating, setCreating] = useState(false)
+  const [createError, setCreateError] = useState(false)
 
   const [expandedReports, setExpandedReports] = useState(new Set())
 
+  // Null until the create section is first toggled; until then it is open only for an empty list.
+  const [createOpen, setCreateOpen] = useState(null)
+
+  // Handles its own failure, so a failed refresh is never reported as a failed creation.
   const getData = () => {
     const reportsPromise = PolisNet.polisGet('/api/v3/reports', {
       conversation_id: params.conversation_id
     })
-    reportsPromise.then((reports) => {
-      setState({
-        loading: false,
-        reports: reports,
-        dataLoaded: true
+    return reportsPromise
+      .then((reports) => {
+        setState({
+          loading: false,
+          reports: reports,
+          dataLoaded: true,
+          error: false
+        })
       })
-    })
+      .catch(() => {
+        setState((prev) => ({ ...prev, loading: false, error: true }))
+      })
   }
 
   useEffect(() => {
@@ -125,13 +118,22 @@ const ReportsList = () => {
     }
   }, [conversationData, isAuthenticated, userContext, state.dataLoaded])
 
+  const retryClicked = () => {
+    setState((prev) => ({ ...prev, loading: prev.reports.length === 0, error: false }))
+    getData()
+  }
+
   const createReportClicked = () => {
+    if (creating) return
+    setCreating(true)
+    setCreateError(false)
     PolisNet.polisPost('/api/v3/reports', {
       conversation_id: params.conversation_id,
       mod_level
-    }).then(() => {
-      getData()
     })
+      .then(() => getData())
+      .catch(() => setCreateError(true))
+      .finally(() => setCreating(false))
   }
 
   const toggleReportExpansion = (reportId) => {
@@ -147,172 +149,169 @@ const ReportsList = () => {
   }
 
   if (state.loading) {
-    return <div>Loading Reports...</div>
+    return (
+      <div className="admin-reports">
+        <div className="admin-title">
+          <h1>Reports</h1>
+        </div>
+        <p className="admin-note reports-status" role="status">
+          Loading Reports...
+        </p>
+      </div>
+    )
   }
 
+  const hasReports = state.reports.length > 0
+
   return (
-    <Box>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        Reports
-      </Heading>
-      <Box sx={{ mb: [3, null, 4] }}>
-        {polis2Access === POLIS2_YES && (
-          <Box>
-            Select which comments will be visible in this report:
-            <select
-              defaultValue={-2}
-              onChange={(e) => setModLevel(e.target.value)}
-              style={{ display: 'block', margin: '1em 0' }}>
-              <option value={-2}>Include all comments</option>
-              <option value={-1}>Include all comments except for moderation rejections</option>
-              <option value={0}>Include only moderator accepted comments</option>
-            </select>
-          </Box>
+    <div className="admin-reports">
+      <div className="admin-title">
+        <h1>Reports</h1>
+      </div>
+
+      <section className="reports-list" aria-labelledby="reports-list-heading">
+        <h2 id="reports-list-heading">Report links</h2>
+        {state.error && (
+          <div className="reports-status" role="alert">
+            <p className="admin-error">
+              Could not load reports.{' '}
+              <button type="button" className="admin-link" onClick={retryClicked}>
+                Retry
+              </button>
+            </p>
+          </div>
         )}
-        <Button onClick={createReportClicked}>Create report url</Button>
-      </Box>
-      {state.reports
-        .sort((a, b) => parseInt(b.modified) - parseInt(a.modified))
-        .map((report) => {
-          const isExpanded = expandedReports.has(report.report_id)
-          const handleCardClick = () => {
-            toggleReportExpansion(report.report_id)
-          }
+        {!hasReports && !state.error && (
+          <p className="admin-note reports-status">No reports yet.</p>
+        )}
+        {hasReports && (
+          <ul className="reports-rows">
+            {state.reports
+              .sort((a, b) => parseInt(b.modified) - parseInt(a.modified))
+              .map((report) => {
+                const isExpanded = expandedReports.has(report.report_id)
+                const panelId = `reports-links-${report.report_id}`
+                const scope =
+                  polis2Access === POLIS2_YES &&
+                  (modMap[String(report.mod_level)] || modMap[Number(report.mod_level)])
 
-          return (
-            <Box key={report.report_id} sx={{ mb: [3] }}>
-              <Box
-                data-testid="report-list-item"
-                sx={{
-                  variant: 'cards.primary',
-                  cursor: 'pointer',
-                  transition: 'all 0.2s ease',
-                  '&:hover': {
-                    boxShadow: 'md',
-                    transform: 'translateY(-2px)'
-                  }
-                }}
-                onClick={handleCardClick}>
-                <Flex sx={{ flexDirection: 'column', mb: [2] }}>
-                  <Text
-                    sx={{
-                      fontSize: [2, 3],
-                      fontWeight: 'bold',
-                      color: 'text',
-                      mb: [1]
-                    }}>
-                    Modified {formatTimestamp(report.modified)}
-                  </Text>
-                  <Text
-                    sx={{
-                      fontSize: [1],
-                      color: 'textSecondary',
-                      fontStyle: 'italic'
-                    }}>
-                    Report ID: {report.report_id}
-                  </Text>
-                </Flex>
+                return (
+                  <li key={report.report_id} className="reports-row">
+                    <button
+                      type="button"
+                      className="reports-toggle"
+                      data-testid="report-list-item"
+                      aria-expanded={isExpanded}
+                      aria-controls={isExpanded ? panelId : undefined}
+                      onClick={() => toggleReportExpansion(report.report_id)}>
+                      {scope && <span className="reports-scope">{scope}</span>}
+                      <span className="reports-when">
+                        Modified {formatTimestamp(report.modified)}
+                      </span>
+                      <span className="reports-id">Report ID: {report.report_id}</span>
+                    </button>
 
-                {polis2Access === POLIS2_YES && (
-                  <Box sx={{ mt: [2] }}>
-                    <Text
-                      sx={{
-                        fontSize: [1],
-                        color: 'textSecondary',
-                        fontStyle: 'italic'
-                      }}>
-                      {modMap[String(report.mod_level)] || modMap[Number(report.mod_level)]}
-                    </Text>
-                  </Box>
-                )}
-              </Box>
+                    {isExpanded && (
+                      <div id={panelId} className="reports-panel">
+                        <h3 className="reports-panel-title">Report URLs</h3>
+                        <ul className="reports-links">
+                          <ReportLink
+                            title="Standard Report"
+                            href={`${Url.reportUrlPrefix}report/${report.report_id}`}
+                            urlPrefix={`${Url.reportUrlPrefix}report/${report.report_id}`}
+                          />
+                          <ReportLink
+                            title="Data Export"
+                            href={`${Url.reportUrlPrefix}exportReport/${report.report_id}`}
+                            urlPrefix={`${Url.reportUrlPrefix}exportReport/${report.report_id}`}
+                          />
+                          {polis2Access === POLIS2_YES && (
+                            <>
+                              <ReportLink
+                                title="Topic"
+                                href={`${Url.reportUrlPrefix}topicReport/${report.report_id}`}
+                                urlPrefix={`${Url.reportUrlPrefix}topicReport/${report.report_id}`}
+                              />
+                              <ReportLink
+                                title="Topics Viz"
+                                href={`${Url.reportUrlPrefix}topicsVizReport/${report.report_id}`}
+                                urlPrefix={`${Url.reportUrlPrefix}topicsVizReport/${report.report_id}`}
+                              />
+                              <ReportLink
+                                title="Topic Stats"
+                                href={`${Url.reportUrlPrefix}topicStats/${report.report_id}`}
+                                urlPrefix={`${Url.reportUrlPrefix}topicStats/${report.report_id}`}
+                              />
+                              <ReportLink
+                                title="Topic Map Narrative"
+                                href={`${Url.reportUrlPrefix}topicMapNarrativeReport/${report.report_id}`}
+                                urlPrefix={`${Url.reportUrlPrefix}topicMapNarrativeReport/${report.report_id}`}
+                              />
+                            </>
+                          )}
+                          {polis2Access === POLIS2_NO && (
+                            <ReportLink
+                              title="Analysis & Insights"
+                              href="https://pro.pol.is/"
+                              urlPrefix="Discover more with Delphi - advanced data analysis and AI"
+                            />
+                          )}
+                        </ul>
+                        {polis2Access === POLIS2_UNKNOWN && (
+                          <p className="admin-note reports-access">{POLIS2_UNKNOWN_TEXT}</p>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                )
+              })}
+          </ul>
+        )}
+      </section>
 
-              {/* Expandable Panel */}
-              {isExpanded && (
-                <Box
-                  sx={{
-                    variant: 'cards.compact',
-                    mt: [2],
-                    overflowX: 'auto',
-                    animation: 'slideDown 0.3s ease-out',
-                    '@keyframes slideDown': {
-                      from: {
-                        opacity: 0,
-                        transform: 'translateY(-10px)',
-                        maxHeight: 0
-                      },
-                      to: {
-                        opacity: 1,
-                        transform: 'translateY(0)',
-                        maxHeight: '200px'
-                      }
-                    }
-                  }}>
-                  <Text
-                    sx={{
-                      fontSize: [1],
-                      fontWeight: 'bold',
-                      color: 'text',
-                      mb: [2]
-                    }}>
-                    Report URLs
-                  </Text>
-                  <ReportLink
-                    title="Standard Report"
-                    href={`${Url.reportUrlPrefix}report/${report.report_id}`}
-                    urlPrefix={`${Url.reportUrlPrefix}report/${report.report_id}`}
+      <details
+        className="reports-new"
+        open={createOpen ?? !hasReports}
+        onToggle={(e) => {
+          const { open } = e.currentTarget
+          if (open !== (createOpen ?? !hasReports)) setCreateOpen(open)
+        }}>
+        <summary>
+          <h2>Create a report</h2>
+        </summary>
+        <div className="reports-create">
+          {polis2Access === POLIS2_YES && (
+            <fieldset className="reports-levels">
+              <legend>Select which comments will be visible in this report:</legend>
+              {modOptions.map(({ value, label }) => (
+                <label key={value}>
+                  <input
+                    type="radio"
+                    name="reports-mod-level"
+                    value={value}
+                    checked={Number(mod_level) === value}
+                    onChange={(e) => setModLevel(e.target.value)}
                   />
-                  <ReportLink
-                    title="Data Export"
-                    href={`${Url.reportUrlPrefix}exportReport/${report.report_id}`}
-                    urlPrefix={`${Url.reportUrlPrefix}exportReport/${report.report_id}`}
-                  />
-                  {polis2Access === POLIS2_YES && (
-                    <>
-                      <ReportLink
-                        title="Topic"
-                        href={`${Url.reportUrlPrefix}topicReport/${report.report_id}`}
-                        urlPrefix={`${Url.reportUrlPrefix}topicReport/${report.report_id}`}
-                      />
-                      <ReportLink
-                        title="Topics Viz"
-                        href={`${Url.reportUrlPrefix}topicsVizReport/${report.report_id}`}
-                        urlPrefix={`${Url.reportUrlPrefix}topicsVizReport/${report.report_id}`}
-                      />
-                      <ReportLink
-                        title="Topic Stats"
-                        href={`${Url.reportUrlPrefix}topicStats/${report.report_id}`}
-                        urlPrefix={`${Url.reportUrlPrefix}topicStats/${report.report_id}`}
-                      />
-                      <ReportLink
-                        title="Topic Map Narrative"
-                        href={`${Url.reportUrlPrefix}topicMapNarrativeReport/${report.report_id}`}
-                        urlPrefix={`${Url.reportUrlPrefix}topicMapNarrativeReport/${report.report_id}`}
-                      />
-                    </>
-                  )}
-                  {polis2Access === POLIS2_NO && (
-                    <ReportLink
-                      title="Analysis & Insights"
-                      href="https://pro.pol.is/"
-                      urlPrefix="Discover more with Delphi - advanced data analysis and AI"
-                    />
-                  )}
-                  {polis2Access === POLIS2_UNKNOWN && (
-                    <Text sx={{ fontSize: [1], color: 'textSecondary' }}>{POLIS2_UNKNOWN_TEXT}</Text>
-                  )}
-                </Box>
-              )}
-            </Box>
-          )
-        })}
-    </Box>
+                  <span>{label}</span>
+                </label>
+              ))}
+            </fieldset>
+          )}
+          <button
+            type="button"
+            className="admin-button admin-primary"
+            disabled={creating}
+            onClick={createReportClicked}>
+            Create report link
+          </button>
+          {createError && (
+            <div className="reports-status" role="alert">
+              <p className="admin-error">Could not create the report link. Please try again.</p>
+            </div>
+          )}
+        </div>
+      </details>
+    </div>
   )
 }
 
