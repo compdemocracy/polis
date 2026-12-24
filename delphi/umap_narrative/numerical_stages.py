@@ -30,7 +30,9 @@ def _seed_evoc(seed):
     also build a smaller nearest-neighbour forest (it takes 4 to 8 trees from the
     thread count), so the forest keeps the size this machine's thread count
     gives. Returns the function that puts NumPy's global state, the thread count
-    and the forest size back.
+    and the forest size back, and the list of the tree counts EVōC's knn_graph
+    is called with while seeded (knn_graph builds its forest with a count it is
+    given as it is), one entry per call.
     """
     global _numba_seed
     import functools
@@ -48,7 +50,13 @@ def _seed_evoc(seed):
     state = np.random.get_state()
     np.random.seed(seed)
     _numba_seed(seed)
-    clustering.knn_graph = functools.partial(knn_graph, n_trees=max(4, min(8, threads)))
+    trees = []
+
+    def knn_graph_noting_trees(*args, **kwargs):
+        trees.append(kwargs.get("n_trees"))
+        return knn_graph(*args, **kwargs)
+
+    clustering.knn_graph = functools.partial(knn_graph_noting_trees, n_trees=max(4, min(8, threads)))
     numba.set_num_threads(1)
 
     def restore():
@@ -56,7 +64,7 @@ def _seed_evoc(seed):
         clustering.knn_graph = knn_graph
         np.random.set_state(state)
 
-    return restore
+    return restore, trees
 
 
 def project_and_cluster(document_vectors, seed=DEFAULT_SEED):
@@ -112,6 +120,10 @@ def _cluster(document_vectors, seed, facts):
     from polismath import step_log
 
     facts["fallback"] = False
+    # The tree count EVōC's knn_graph was called with, which builds the
+    # nearest-neighbour forest with it as it is; None when EVōC raised before
+    # calling it.
+    facts["n_trees"] = None
     step_log.note("clustering", algorithm="evoc", package_version=getattr(evoc, "__version__", None),
                   min_samples=5, seed=seed)
 
@@ -119,7 +131,7 @@ def _cluster(document_vectors, seed, facts):
     # refuses, or a failure to seed it, raises instead of falling back to KMeans.
     logger.info(f"Clustering with EVōC (seed {seed})...")
     clusterer = evoc.EVoC(min_samples=5)  # Set min_samples to avoid empty clusters
-    restore = _seed_evoc(seed)
+    restore, trees = _seed_evoc(seed)
     try:
         cluster_labels = clusterer.fit_predict(document_vectors)
         cluster_layers = clusterer.cluster_layers_
@@ -167,6 +179,8 @@ def _cluster(document_vectors, seed, facts):
         )
     finally:
         restore()
+        if len(set(trees)) == 1:
+            facts["n_trees"] = trees[0]
 
     return cluster_layers
 
