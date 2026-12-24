@@ -282,7 +282,9 @@ of:
   read as no gap) and `other_code` (a result compared, or one the chain
   descends from since this build last seeded it, was stored by other code, or a
   k-means chain's first job was admitted otherwise than this build admits it,
-  until this build seeds the chain again);
+  or a PCA or k-means job continued from a result with a missing update after
+  it, whatever its code digest and skip count, until this build seeds the
+  chain again);
 - `differs_in_window`: something differs and `window_reasons` explains each
   difference: the chain was seeded, or seeded again, at most four updates ago;
   its row order was not Python's; it passed over Python updates; and so on. A

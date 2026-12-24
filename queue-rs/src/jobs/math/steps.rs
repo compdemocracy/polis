@@ -328,7 +328,9 @@ struct Bound {
     /// PCA and k-means: the chain holds a result of other code since this
     /// build last seeded it (the result this job continues from is one, or
     /// carries the fact), or this k-means chain's first job was admitted
-    /// otherwise than this build admits it (`observe::OTHER_CODE`).
+    /// otherwise than this build admits it, or the result this job continues
+    /// from (its previous result or its PCA start) is not at the update right
+    /// before its own (`observe::OTHER_CODE`).
     other_code: bool,
     /// A PCA chain's first job seeded again: the superseded chain's newest
     /// PCA output (`Manifest::pca_start`), whose components start the
@@ -507,6 +509,16 @@ impl MathStep {
             admission::root_gap(tx, env, zid, key, root)
                 .map_err(|_| StepFailure::retry("math_reads_failed"))
         };
+        // The result a job continues from (`previous`, or a PCA chain's
+        // `pca_start`) is at the update right before this job's, or an
+        // update of the conversation lies between that no link of the chain
+        // holds. This build never binds such a link: an update passed over
+        // seeds the chain again, and a seed after a gap binds no start
+        // (`admission`). So another build admitted it, whatever code digest
+        // and skip count the rows carry, and what the chain held at the
+        // update passed over is not known: `other_code`, from this job on.
+        let crosses_a_missing_update =
+            |row: &store::ResultRow| row.order_key < m.capture.math_tick - 1;
         let start = if self.kind == MathKind::Repness {
             Start::Nothing
         } else if let Some(p) = &m.previous {
@@ -519,7 +531,9 @@ impl MathStep {
             )?;
             // Other code's result, or one after it: what that code carried
             // is not known, until this build seeds the chain again.
-            other_code = row.code_digest != code_digest() || row.facts[observe::OTHER_CODE] == true;
+            other_code = row.code_digest != code_digest()
+                || row.facts[observe::OTHER_CODE] == true
+                || crosses_a_missing_update(&row);
             if self.kind == MathKind::Kmeans {
                 gap_not_found = row.facts[observe::GAP_NOT_FOUND] == true;
             }
@@ -544,17 +558,17 @@ impl MathStep {
             return Err(permanent("math_manifest_unreadable"));
         };
         let pca_start = match &m.pca_start {
-            Some(p) if self.kind == MathKind::Pca => Some(
-                result(
+            Some(p) if self.kind == MathKind::Pca => {
+                let (row, _) = result(
                     &mut tx,
                     &p.job_id,
                     &p.output_sha256,
                     "math_pca_start_missing",
                     "math_pca_start_mismatch",
-                )?
-                .0
-                .output,
-            ),
+                )?;
+                other_code = other_code || crosses_a_missing_update(&row);
+                Some(row.output)
+            }
             Some(_) => return Err(permanent("math_manifest_mismatch")),
             None => None,
         };

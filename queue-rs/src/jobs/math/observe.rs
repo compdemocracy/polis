@@ -249,8 +249,11 @@ pub const GAP_NOT_FOUND: &str = "gap_not_found";
 /// The key of the PCA and k-means results' fact that their chain, since this
 /// build last seeded it, holds a result stored by other code (another code
 /// digest), or, for a k-means chain, a first job admitted otherwise than this
-/// build admits it: `true` on every result of the chain after it, absent on
-/// every other, and cleared by the chain's next first job of this build.
+/// build admits it, or, for either chain, a job bound to continue from a
+/// result (its previous result or its PCA start) that a missing update lies
+/// after (another build admitted it: this build seeds the chain again
+/// instead): `true` on every result of the chain after it, absent on every
+/// other, and cleared by the chain's next first job of this build.
 /// What other code carried (a gap behind the chain, its marker) is not known,
 /// so k, the groups and their centres are not judged on such a chain
 /// (`other_code`); the PCA and the base clusters are, as ever. The

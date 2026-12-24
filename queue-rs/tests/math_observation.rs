@@ -1428,6 +1428,156 @@ fn another_build_rerunning_a_queued_seed_leaves_k_unjudged() {
     );
 }
 
+/// The due job of `kind` admitted as another build admits it when the chain's
+/// newest job is not at the update before: the chain goes on from that job,
+/// with no new seed for the update between (this build seeds the chain again
+/// there). The admission is this build's own, told the chain's newest job is
+/// at the update before (the manifest's tick for it is the simulation's; the
+/// rows hold the job's own, which is what the step reads).
+fn admitted_across_a_missing_update(r: &mut Replay, kind: MathKind) {
+    let s = settings(&[ZID]);
+    let mut login = r.db.login();
+    let mut d = due::due(&mut login, &s)
+        .unwrap()
+        .due
+        .into_iter()
+        .find(|d| d.view.kind == kind)
+        .unwrap();
+    let tick = d.view.source_tick().unwrap();
+    let Some(due::Start::After(p)) = &mut d.start else {
+        panic!("{kind:?} continues its chain: {d:?}");
+    };
+    assert!(p.tick < tick - 1, "a missing update lies between: {d:?}");
+    p.tick = tick - 1;
+    if let Some(tail) = d.view.chain.as_mut().and_then(|c| c.tail.as_mut()) {
+        tail.tick = tick - 1;
+    }
+    if let Some(up) = d.view.upstream.as_mut() {
+        up.between = 0;
+    }
+    let acted = math::admission::act(&mut login, &s, &d).unwrap();
+    assert!(
+        !matches!(acted.outcome, math::admission::Outcome::Skipped(_)),
+        "{acted:?}"
+    );
+}
+
+/// The stored result of `kind` at `tick` was bound to continue from the
+/// result of `kind` at `from` (its previous result, or for a PCA chain
+/// seeded again its PCA start), completes no seed, and was stored by this
+/// build with the fact `other_code`.
+fn bound_across(r: &mut Replay, kind: MathKind, tick: i64, from: i64) -> Manifest {
+    let (m, _) = r.db.bound(kind, tick);
+    assert!(!m.completes_a_seed(), "{m:?}");
+    let link = m.previous.clone().or(m.pca_start.clone()).unwrap();
+    assert_eq!(link.job_id, r.db.result(kind, from).job_id.to_string());
+    let row = r.db.result(kind, tick);
+    assert_eq!(row.code_digest, math::steps::code_digest());
+    assert_eq!(row.facts[observe::OTHER_CODE], true, "{}", row.facts);
+    m
+}
+
+/// A line on a chain that continued across a missing update: `other_code`
+/// named, never `agrees` (where nothing differs, `agrees_in_part` or
+/// `equal_unjudged`; at the seed of a chain itself, `agrees_at_seed`, which
+/// is never judged), k, the groups and their centres never unexplained, and
+/// any difference in the PCA or the base clusters judged as ever. Whether k
+/// was apart.
+fn across_a_missing_update(line: &Value) -> usize {
+    let k_apart = after_other_code(line);
+    let unexplained = names(line, "unexplained");
+    if names(line, "differing").is_empty() && line["updates_since_seed"] == 0 {
+        assert_eq!(line["verdict"], "agrees_at_seed", "{line}");
+        assert_eq!(line["judged"], 0, "{line}");
+    } else if names(line, "differing").is_empty() {
+        assert!(
+            ["agrees_in_part", "equal_unjudged"].contains(&line["verdict"].as_str().unwrap()),
+            "{line}"
+        );
+    } else if !unexplained.is_empty() {
+        assert_eq!(line["verdict"], "differs", "{line}");
+        assert_eq!(line["judged"], 1, "{line}");
+    }
+    k_apart
+}
+
+/// Python's k switches through update `last`; the PCA jobs of the next two
+/// run alone; another build admits the k-means job of the second from the
+/// k-means result of `last` (one update between, which this build would
+/// seed the chain again for) and this build runs it and the rest. Every line
+/// from there names `other_code` and leaves k unjudged. The build before this
+/// said `differs` and judged k 2 against Python's 3 at 10 after 3 to 5, and
+/// `agrees` at 9 and 10 after 2 to 4.
+#[test]
+fn a_kmeans_job_admitted_across_a_missing_update_leaves_k_unjudged() {
+    for (last, k_apart_by_10) in [(3, true), (2, false)] {
+        let mut r = Replay::new(KSWITCH);
+        r.run(1, last);
+        r.cut = true;
+        pca_alone(&mut r, last + 1);
+        pca_alone(&mut r, last + 2);
+        admitted_across_a_missing_update(&mut r, MathKind::Kmeans);
+        assert!(matches!(
+            r.w.pass().unwrap(),
+            Pass::Ran {
+                outcome: Outcome::Succeeded,
+                ..
+            }
+        ));
+        let at = last as i64 + 2;
+        bound_across(&mut r, MathKind::Kmeans, at, last as i64);
+        let line = representativeness_line(&mut r);
+        assert_eq!(line["math_tick"], at, "{line}");
+        let mut k_apart = across_a_missing_update(&line);
+        for tick in last + 3..=10 {
+            let line = r.update(tick, |_| {});
+            k_apart += across_a_missing_update(&line);
+            let facts = r.db.result(MathKind::Kmeans, tick as i64).facts;
+            assert_eq!(facts[observe::OTHER_CODE], true, "update {tick}");
+        }
+        if k_apart_by_10 {
+            assert!(k_apart > 0, "k apart at some update after {last}");
+        }
+    }
+}
+
+/// Python restarts before update `at`; this build follows update `at` - 2
+/// and Python writes `at` - 1 and `at`; another build admits the PCA job of
+/// `at`, a new chain whose iteration starts from the result of `at` - 2
+/// (`pca_start`, one update between, with no update counted: this build
+/// would complete Python's seed instead), and this build runs it and the
+/// rest. Every line from `at` names `other_code`, never `agrees`, and every
+/// PCA result from `at` carries the fact. The build before this said
+/// `agrees`, judged, at 8 to 10 after a restart at 3, and `agrees` at 7 to
+/// 10 after one at 6.
+#[test]
+fn a_pca_chain_started_across_a_missing_update_leaves_k_unjudged() {
+    for (recording, at) in [(RESTART_3, 3), (RESTART, 6)] {
+        let mut r = Replay::new(recording);
+        r.run(1, at - 2);
+        r.cut = true;
+        r.python_writes(at - 1, |_| {});
+        r.python_writes(at, |_| {});
+        admitted_across_a_missing_update(&mut r, MathKind::Pca);
+        let before = r.lines.lock().unwrap().len();
+        drive(&mut r.w, &settings(&[ZID]), 3);
+        let m = bound_across(&mut r, MathKind::Pca, at as i64, at as i64 - 2);
+        assert!(m.pca_start.is_some() && m.reseed.is_some(), "{m:?}");
+        assert_eq!(m.skipped_updates, 0, "{m:?}");
+        let line: Value = serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap();
+        assert_eq!(line["math_tick"], at as i64, "{line}");
+        across_a_missing_update(&line);
+        for tick in at..=10 {
+            if tick > at {
+                across_a_missing_update(&r.update(tick, |_| {}));
+            }
+            let pca = r.db.result(MathKind::Pca, tick as i64);
+            assert_eq!(pca.code_digest, math::steps::code_digest());
+            assert_eq!(pca.facts[observe::OTHER_CODE], true, "update {tick}");
+        }
+    }
+}
+
 /// A conversation that Python updates faster than its chains follow: every
 /// second update is written and passed over. The next admission seeds again
 /// (an update was passed over; at 5, 7 and 9 the row order had parted too),
