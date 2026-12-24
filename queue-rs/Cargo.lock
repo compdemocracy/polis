@@ -1683,6 +1683,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-topic-probe-reader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "polis-migrate",
+ "polis-queue-adapter",
+ "postgres",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
+name = "polis-topic-probe-runner"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "polis-vote-factors"
 version = "0.1.0"
 dependencies = [

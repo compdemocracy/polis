@@ -1,0 +1,17 @@
+{
+  "Id": "@IMAGE_ID@",
+  "RepoTags": [
+    "@IMAGE@"
+  ],
+  "Config": {
+    "Env": [
+      "PATH=/usr/local/bin:/usr/bin:/bin",
+      "LANG=C.UTF-8"
+    ],
+    "Cmd": [
+      "true"
+    ],
+    "WorkingDir": "/",
+    "Labels": null
+  }
+}
