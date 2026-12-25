@@ -71,7 +71,8 @@
 //! chosen and the smoother's count: the chosen k is not judged on any update
 //! of that k-means chain (`alternatives_unseeded`, from the fact
 //! `observe::RESEEDED_WARM`, which every k-means chain carries but one
-//! begun cold at Python's first update: `observe::carried::KmeansStart`).
+//! begun cold at the first update of a source declared to compute it from
+//! empty state: `kmeans_start::KmeansStart`).
 //!
 //! **An update passed over is a parting too.** One job is in flight per
 //! chain, so when Python writes two updates while a job runs, the chain has

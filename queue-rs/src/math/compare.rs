@@ -131,14 +131,16 @@
 //!   differs there never says `agrees`: it says `agrees_in_part` and is
 //!   judged for the fields no reason covers (`equal_unjudged` when a reason
 //!   covers every one).
-//! - Every other start of a k-means chain but one, a cold start with Python
-//!   at the conversation's first update (whose k-means computes that update
-//!   from nothing, as Python's did: `jobs::math::steps`), re-runs its own update from
-//!   Python's document of a running state: a seed again as parted or as
-//!   rebuilt, a first chain begun after Python's first update, a chain seeded
+//! - Every other start of a k-means chain but one, a cold start at the first
+//!   update of a source declared to compute it from empty state (whose
+//!   k-means computes that update from nothing, as Python's did:
+//!   `jobs::math::steps`), re-runs its own update from Python's document of
+//!   a running state: a seed again as parted or as rebuilt, a first chain
+//!   from a source not so declared (production: at update 0 too), a first
+//!   chain begun after Python's first update, a chain seeded
 //!   again because its history was not whole (or its job died, or the tick
 //!   went down), a k-means chain begun after its PCA chain's first update
-//!   (`jobs::math::observe::carried::KmeansStart`). The same two things are
+//!   (`jobs::math::kmeans_start::KmeansStart`). The same two things are
 //!   missing (the groupings of the k not chosen, the smoother's count), and
 //!   the best k can move between two values for as long as the chain lives,
 //!   so no count of updates ends the split. Its k-means chain names
@@ -169,12 +171,14 @@
 //!   its groupings of the k not chosen start cold while the chain's stay warm.
 //!   A lone `differs` in k and groups, with everything before them equal, is
 //!   read with that in mind.
-//! - Python's first update is told by its `math_tick` alone (0, its
-//!   counter's first value). A conversation whose Python row was written
-//!   otherwise than by Python's own counter (a row copied from another
-//!   label with its tick, a counter reset to 0 under a warm state) cannot be
-//!   told apart: a chain begun at tick 0 there is read as cold and judges k
-//!   after the window.
+//! - A first computation from empty state cannot be told from the capture:
+//!   a row numbered 0 may hold a computation that restored earlier state (a
+//!   staged label's second publication promoted to an empty label is
+//!   numbered 0 there). So a chain is cold, and its k judged, only where the
+//!   daemon was told that its source computes the first update from empty
+//!   state, and at which number (`jobs::math::kmeans_start::FirstUpdate`):
+//!   the controlled replays. With nothing declared (production) no k-means
+//!   chain is cold, and k, the groups and their centres are judged on none.
 //! - A k-means assignment decided by the last bit of a distance can go either
 //!   way in the two engines (the crate's README names the case). It is a
 //!   `differs` in the base clusters or the groups with no reason.

@@ -48,6 +48,7 @@
 //! contain because that crate depends on this one.
 pub mod admission;
 pub mod due;
+pub mod kmeans_start;
 pub mod observe;
 pub mod pace;
 pub mod phase;
@@ -374,9 +375,10 @@ pub struct Worker {
     settle_wait: Duration,
     /// Conversation of the most recent confirmed math job success in `pass()`.
     last_succeeded_math: Option<i32>,
-    /// The `math_tick` Python gives a conversation's first update
-    /// (`observe::carried::PYTHON_FIRST_TICK`).
-    python_first_tick: i64,
+    /// What this daemon was told of the source of Python's updates it
+    /// follows (`kmeans_start::FirstUpdate`): nothing, unless a controlled
+    /// replay declares it.
+    first_update: kmeans_start::FirstUpdate,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -444,7 +446,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         after_commit: None,
         settle_wait: store::SETTLE_WAIT,
         last_succeeded_math: None,
-        python_first_tick: observe::carried::PYTHON_FIRST_TICK,
+        first_update: kmeans_start::FirstUpdate::Undeclared,
         cfg: cfg.clone(),
     })
 }
@@ -474,11 +476,15 @@ impl Worker {
         self.computing
     }
 
-    /// The `math_tick` Python gave the conversation's first update, for a
-    /// replay of Python's documents numbered from another value than Python's
-    /// own counter (`observe::carried::PYTHON_FIRST_TICK`, the default).
-    pub fn python_first_tick(&mut self, tick: i64) {
-        self.python_first_tick = tick;
+    /// Declares that the source of Python's updates this daemon follows
+    /// computes each conversation's first update directly from empty state,
+    /// and numbers that update `tick` (`kmeans_start::FirstUpdate::FromEmptyAt`):
+    /// a k-means chain begun there, at its PCA chain's first job, with no
+    /// class and nothing passed over, is then cold. Only the controlled
+    /// replays declare it; with nothing declared (production) every chain is
+    /// warm.
+    pub fn declare_first_update_from_empty(&mut self, tick: i64) {
+        self.first_update = kmeans_start::FirstUpdate::FromEmptyAt(tick);
     }
 
     /// Sends the comparison's lines (`observe`) to `to` in place of standard
@@ -680,11 +686,12 @@ impl Worker {
     pub fn run_claimed(&mut self, lease: &Lease) -> Result<Outcome> {
         let _phase = phase::enter(phase::Phase::Capture);
         self.transition(lease, "queued", "running", None);
-        // The step reads the first tick this daemon was told from the context
-        // (a k-means chain begun cold with Python computes from nothing).
-        let first_tick = self.python_first_tick;
-        let context = store::job_context(self.db()?, lease)
-            .map(|c| c.map(|c| c.told_python_first_tick(first_tick)));
+        // The step reads what this daemon was told of the source of Python's
+        // updates from the context (a k-means chain begun cold computes from
+        // nothing).
+        let first = self.first_update;
+        let context =
+            store::job_context(self.db()?, lease).map(|c| c.map(|c| c.told_first_update(first)));
         let ctx = match context {
             Ok(Some(ctx)) => ctx,
             Ok(None) => {
@@ -789,12 +796,8 @@ impl Worker {
             Ok(out) => {
                 // The comparison's history, in memory, from the predecessor
                 // the step bound: no statement, and never a failure.
-                let carried = store::carried_facts(
-                    &ctx,
-                    previous.as_ref(),
-                    out.facts,
-                    self.python_first_tick,
-                );
+                let carried =
+                    store::carried_facts(&ctx, previous.as_ref(), out.facts, self.first_update);
                 became = carried.new_mark;
                 let out = Output {
                     facts: carried.facts,

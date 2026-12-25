@@ -276,9 +276,12 @@ of:
   in `window_reasons` covers were compared and equal, the others were not
   judged), or `equal_unjudged` (not judged) when a reason covers every field
   compared. k, the groups and their centres are judged only on a k-means
-  chain that started cold with Python at the conversation's first update
-  (Python's `math_tick` 0, bound to its PCA chain's first job, no reseed).
-  Every other start (a first chain begun later, a chain seeded again as parted
+  chain that started cold: at the first update of a source the math job
+  daemon was told computes it directly from empty state (only the controlled
+  replays declare it; in production nothing is declared, so no chain is cold,
+  since a row numbered 0 may hold a promoted computation from restored
+  state), bound to its PCA chain's first job, no reseed. Every other start (a
+  first chain from a source not so declared, a first chain begun later, a chain seeded again as parted
   or rebuilt or because its history was not whole, a k-means chain begun after
   its PCA chain's first update) names `alternatives_unseeded` on every k-means
   line too, from its own fact `reseeded_warm`: its seed is Python's document

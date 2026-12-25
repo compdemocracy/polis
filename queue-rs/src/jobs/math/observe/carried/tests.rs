@@ -152,78 +152,116 @@ fn after(class: Option<Reseed>) -> Option<Option<Reseed>> {
     }
 }
 
+/// What the daemon can be told of the source of Python's updates, walked by
+/// a successor matched with no wildcard: a declaration added to
+/// `FirstUpdate` does not compile here until it is given its place.
+fn declared_after(first: FirstUpdate, tick: i64) -> Option<FirstUpdate> {
+    match first {
+        FirstUpdate::Undeclared => Some(FirstUpdate::FromEmptyAt(tick)),
+        FirstUpdate::FromEmptyAt(_) => None,
+    }
+}
+
 /// Every way a k-means chain's first job can be admitted, by what its
 /// manifest binds (each class or none, updates passed over or not, bound to
-/// its PCA chain's first job or a later one, at Python's first update or a
-/// later one): exactly one is cold, the chain's first job at Python's first
-/// update, at its PCA chain's first job, with no class and nothing passed
-/// over. Every other is warm and carries `reseeded_warm`. A start the
-/// admission or the due rule gains later binds one of these, or a field or a
-/// class `KmeansStart::of` names with no wildcard, so it cannot be added
-/// without being classified.
+/// its PCA chain's first job or a later one, at the source's first update or
+/// a later one) and by what the daemon was told of the source (nothing, or
+/// that it computes its first update from empty state): 48 starts, and
+/// exactly one is cold, the chain's first job at the first update of a
+/// source declared to compute it from empty state, at its PCA chain's first
+/// job, with no class and nothing passed over. Every other is warm and
+/// carries `reseeded_warm`; with nothing declared, none is cold, at any
+/// update. A start the admission or the due rule gains later binds one of
+/// these, or a field, a class or a declaration `KmeansStart::of` names with
+/// no wildcard, so it cannot be added without being classified.
 #[test]
-fn every_kmeans_start_but_a_cold_one_at_pythons_first_update_is_warm() {
+fn every_kmeans_start_but_a_declared_cold_one_is_warm() {
     const FIRST: i64 = 1;
     let mut seen = 0;
     let mut cold = vec![];
-    let mut class = Some(None);
-    while let Some(c) = class {
-        for passed in [0, 2] {
-            for at_pca_root in [true, false] {
-                for tick in [FIRST, FIRST + 3] {
-                    let bytes = kmeans_first(tick, at_pca_root, c, passed);
-                    let m = Manifest::parse(&bytes).unwrap();
-                    let start = KmeansStart::of(&m, FIRST);
-                    let want = match (c, passed > 0) {
-                        (_, true) => KmeansStart::AfterAGap,
-                        (Some(Reseed::Parted), false) => KmeansStart::Parted,
-                        (Some(Reseed::Rebuilt), false) => KmeansStart::Rebuilt,
-                        (None, _) if !at_pca_root => KmeansStart::AfterItsPcaChain,
-                        (None, _) if tick != FIRST => KmeansStart::AfterPythonsFirstUpdate,
-                        (None, _) => KmeansStart::Cold,
-                    };
-                    assert_eq!(start, want, "{c:?} {passed} {at_pca_root} {tick}");
-                    let ctx = kmeans_ctx(ROOT, bytes);
-                    assert_eq!(
-                        reseeded_warm(&ctx, None, FIRST),
-                        start.is_warm(),
-                        "{start:?}"
-                    );
-                    if !start.is_warm() {
-                        cold.push((c, passed, at_pca_root, tick));
+    let mut first = Some(FirstUpdate::Undeclared);
+    while let Some(f) = first {
+        let mut class = Some(None);
+        while let Some(c) = class {
+            for passed in [0, 2] {
+                for at_pca_root in [true, false] {
+                    for tick in [FIRST, FIRST + 3] {
+                        let bytes = kmeans_first(tick, at_pca_root, c, passed);
+                        let m = Manifest::parse(&bytes).unwrap();
+                        let start = KmeansStart::of(&m, f);
+                        let want = match (c, passed > 0) {
+                            (_, true) => KmeansStart::AfterAGap,
+                            (Some(Reseed::Parted), false) => KmeansStart::Parted,
+                            (Some(Reseed::Rebuilt), false) => KmeansStart::Rebuilt,
+                            (None, _) if !at_pca_root => KmeansStart::AfterItsPcaChain,
+                            (None, _) if f == FirstUpdate::Undeclared => KmeansStart::Undeclared,
+                            (None, _) if tick != FIRST => KmeansStart::AfterPythonsFirstUpdate,
+                            (None, _) => KmeansStart::Cold,
+                        };
+                        assert_eq!(start, want, "{f:?} {c:?} {passed} {at_pca_root} {tick}");
+                        assert_eq!(kmeans_start::begins_cold(&m, f), !start.is_warm());
+                        let ctx = kmeans_ctx(ROOT, bytes);
+                        assert_eq!(reseeded_warm(&ctx, None, f), start.is_warm(), "{start:?}");
+                        if !start.is_warm() {
+                            cold.push((f, c, passed, at_pca_root, tick));
+                        }
+                        seen += 1;
                     }
-                    seen += 1;
                 }
             }
+            class = after(c);
         }
-        class = after(c);
+        first = declared_after(f, FIRST);
     }
-    assert_eq!(seen, 24);
-    assert_eq!(cold, [(None, 0, true, FIRST)]);
-    // Python's own numbering: its first update is 0.
+    assert_eq!(seen, 48);
+    assert_eq!(
+        cold,
+        [(FirstUpdate::FromEmptyAt(FIRST), None, 0, true, FIRST)]
+    );
+    // Nothing declared (production): a chain's first job at update 0, at its
+    // PCA chain's first job, with no class and nothing passed over (the row
+    // a promotion to an empty label numbers 0, whatever Python computed it
+    // from) is warm, and so at every other number: the decision does not
+    // depend on how the updates are numbered.
+    for tick in 0..=5 {
+        let bytes = kmeans_first(tick, true, None, 0);
+        let m = Manifest::parse(&bytes).unwrap();
+        assert_eq!(
+            KmeansStart::of(&m, FirstUpdate::Undeclared),
+            KmeansStart::Undeclared,
+            "{tick}"
+        );
+        assert!(reseeded_warm(
+            &kmeans_ctx(ROOT, bytes),
+            None,
+            FirstUpdate::default()
+        ));
+    }
+    // A source declared with Python's own numbering: its first update is 0.
     let at_zero = kmeans_first(PYTHON_FIRST_TICK, true, None, 0);
+    let declared = FirstUpdate::FromEmptyAt(PYTHON_FIRST_TICK);
     assert!(!reseeded_warm(
         &kmeans_ctx(ROOT, at_zero.clone()),
         None,
-        PYTHON_FIRST_TICK
+        declared
     ));
     assert!(reseeded_warm(
         &kmeans_ctx(ROOT, kmeans_first(1, true, None, 0)),
         None,
-        PYTHON_FIRST_TICK
+        declared
     ));
     // No PCA job bound at all: not known to be at its PCA chain's first job.
     let mut none = Manifest::parse(&at_zero).unwrap();
     none.upstream = None;
     assert_eq!(
-        KmeansStart::of(&none, PYTHON_FIRST_TICK),
+        KmeansStart::of(&none, declared),
         KmeansStart::AfterItsPcaChain
     );
     // A manifest that does not parse is read as warm.
     assert!(reseeded_warm(
         &kmeans_ctx(ROOT, b"not a manifest".to_vec()),
         None,
-        FIRST
+        FirstUpdate::FromEmptyAt(FIRST)
     ));
 }
 
@@ -234,18 +272,31 @@ fn every_kmeans_start_but_a_cold_one_at_pythons_first_update_is_warm() {
 /// never the other fact.
 #[test]
 fn a_warm_kmeans_chain_carries_the_fact_for_its_life() {
+    const DECLARED: FirstUpdate = FirstUpdate::FromEmptyAt(1);
     let carrying = json!({ RESEEDED_WARM: true });
     let gap = json!({ ALTERNATIVES_UNSEEDED: true });
-    assert!(reseeded_warm(&kmeans_ctx(JOB, vec![]), Some(&carrying), 1));
-    assert!(!reseeded_warm(&kmeans_ctx(JOB, vec![]), Some(&gap), 1));
-    assert!(!reseeded_warm(&kmeans_ctx(JOB, vec![]), None, 1));
+    assert!(reseeded_warm(
+        &kmeans_ctx(JOB, vec![]),
+        Some(&carrying),
+        DECLARED
+    ));
+    assert!(!reseeded_warm(
+        &kmeans_ctx(JOB, vec![]),
+        Some(&gap),
+        DECLARED
+    ));
+    assert!(!reseeded_warm(&kmeans_ctx(JOB, vec![]), None, DECLARED));
     let pca = reseeded(MathKind::Pca, 7, Reseed::Parted, None);
-    assert!(!reseeded_warm(&ctx(ROOT, 7, pca), None, 1));
-    assert!(!reseeded_warm(&ctx(JOB, 7, vec![]), Some(&carrying), 1));
+    assert!(!reseeded_warm(&ctx(ROOT, 7, pca), None, DECLARED));
+    assert!(!reseeded_warm(
+        &ctx(JOB, 7, vec![]),
+        Some(&carrying),
+        DECLARED
+    ));
     assert!(reseeded_warm(
         &kmeans_ctx(ROOT, kmeans_reseeded(1)),
         None,
-        1
+        DECLARED
     ));
     assert!(alternatives_unseeded(
         &kmeans_ctx(ROOT, kmeans_reseeded(1)),
@@ -254,7 +305,7 @@ fn a_warm_kmeans_chain_carries_the_fact_for_its_life() {
     assert!(reseeded_warm(
         &kmeans_ctx(ROOT, kmeans_reseeded(0)),
         None,
-        1
+        DECLARED
     ));
     assert!(!alternatives_unseeded(
         &kmeans_ctx(ROOT, kmeans_reseeded(0)),

@@ -241,12 +241,13 @@ pub const VERDICTS: [&str; 8] = [
 /// history as before.
 pub const ALTERNATIVES_UNSEEDED: &str = "alternatives_unseeded";
 
-/// The key of the k-means results' fact that their chain did not start
-/// cold with Python at the conversation's first update
-/// (`carried::KmeansStart::is_warm`: every start but a chain's first job at
-/// Python's first update, bound to its PCA chain's first job, with no class
-/// and nothing passed over). Every other start, a first chain begun after
-/// Python's first update, a chain seeded again for any reason (parted,
+/// The key of the k-means results' fact that their chain did not begin cold
+/// (`kmeans_start::begins_cold`: every start but a chain's first job at the
+/// first update of a source declared to compute it from empty state, bound
+/// to its PCA chain's first job, with no class and nothing passed over; with
+/// nothing declared, as in production, every start). Every other start, a
+/// first chain from a source not so declared (at update 0 too), a first
+/// chain begun after Python's first update, a chain seeded again for any reason (parted,
 /// rebuilt, after a gap, a history not whole, a job that died, a tick that
 /// went down) and a k-means chain begun after its PCA chain's first update,
 /// takes Python's document of a running state, which holds neither the

@@ -552,9 +552,9 @@ fn a_rerun_of_each_job_gives_equal_stored_bytes() {
         // The stored facts are the step's, byte for byte, beside the chain's
         // history for the comparison with Python (a PCA or k-means result
         // only), which the first result of a chain carries from its own facts,
-        // and, on the k-means result, the fact that its chain did not start
-        // cold with Python at the conversation's first update (Python numbers
-        // that update 0; this one is 1).
+        // and, on the k-means result, the fact that its chain did not begin
+        // cold (nothing is declared here of the source of Python's updates,
+        // so no chain begins cold).
         let mut facts = stored.facts.clone();
         let carried = facts.as_object_mut().unwrap().remove(carried::KEY);
         let warm = facts

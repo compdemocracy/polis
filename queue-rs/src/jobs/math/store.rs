@@ -15,6 +15,7 @@
 //! the finish begins only after it returns. These tables are read by no
 //! vote, comment or next-comment request.
 use super::MathKind;
+use super::kmeans_start::FirstUpdate;
 use super::observe::{self, carried};
 use crate::jobs::sha256_hex;
 use anyhow::{Result, anyhow, bail, ensure};
@@ -1298,7 +1299,7 @@ impl Lease {
 ///         manifest: vec![],
 ///         config_sha256: String::new(),
 ///         input_sha256: String::new(),
-///         python_first_tick: 0,
+///         first_update: Default::default(),
 ///     }
 /// }
 /// ```
@@ -1318,13 +1319,12 @@ pub struct JobContext {
     manifest: Vec<u8>,
     config_sha256: String,
     input_sha256: String,
-    /// The `math_tick` Python gives a conversation's first update, as the
-    /// daemon that claimed the job was told (`Worker::python_first_tick`;
-    /// `observe::carried::PYTHON_FIRST_TICK` unless a replay says
-    /// otherwise). Not stored and not read from the database: the k-means
-    /// step reads it to tell a chain begun cold with Python at the
-    /// conversation's first update (`observe::carried::KmeansStart::Cold`).
-    python_first_tick: i64,
+    /// What the daemon that claimed the job was told of the source of
+    /// Python's updates (`Worker::declare_first_update_from_empty`; nothing,
+    /// unless a controlled replay declares it). Not stored and not read from
+    /// the database: the k-means step and the finish read it to tell a chain
+    /// begun cold (`kmeans_start::begins_cold`).
+    first_update: FirstUpdate,
 }
 
 impl JobContext {
@@ -1368,17 +1368,17 @@ impl JobContext {
         &self.manifest
     }
 
-    /// The `math_tick` Python gives a conversation's first update, as the
-    /// daemon that claimed the job was told.
-    pub fn python_first_tick(&self) -> i64 {
-        self.python_first_tick
+    /// What the daemon that claimed the job was told of the source of
+    /// Python's updates.
+    pub fn first_update(&self) -> FirstUpdate {
+        self.first_update
     }
 
-    /// The same context, as a daemon told that Python's first update is
-    /// `tick` claims it (`Worker::python_first_tick`).
-    pub(crate) fn told_python_first_tick(self, tick: i64) -> Self {
+    /// The same context, as a daemon told `first` of the source of Python's
+    /// updates claims it (`Worker::declare_first_update_from_empty`).
+    pub(crate) fn told_first_update(self, first: FirstUpdate) -> Self {
         Self {
-            python_first_tick: tick,
+            first_update: first,
             ..self
         }
     }
@@ -1412,7 +1412,7 @@ impl JobContext {
             manifest,
             config_sha256: String::new(),
             input_sha256: String::new(),
-            python_first_tick: carried::PYTHON_FIRST_TICK,
+            first_update: FirstUpdate::Undeclared,
         }
     }
 }
@@ -1466,7 +1466,7 @@ pub fn job_context(db: &mut Client, lease: &Lease) -> Result<Option<JobContext>>
         manifest,
         config_sha256: lease.config_sha256.clone(),
         input_sha256: lease.input_sha256.clone(),
-        python_first_tick: carried::PYTHON_FIRST_TICK,
+        first_update: FirstUpdate::Undeclared,
     }))
 }
 
@@ -1813,9 +1813,8 @@ pub fn carries(kind: MathKind) -> bool {
 /// over, `observe::ALTERNATIVES_UNSEEDED` (`carried::alternatives_unseeded`;
 /// the step sets it itself when it read it again from the chain's first
 /// manifest, `steps`), and for a k-means result of a chain whose first job
-/// did not start cold with Python at the conversation's first update (with
-/// `first_tick` the update Python numbers first,
-/// `carried::PYTHON_FIRST_TICK`), `observe::RESEEDED_WARM`
+/// did not begin cold (with `first` what the daemon was told of the source
+/// of Python's updates, `kmeans_start::begins_cold`), `observe::RESEEDED_WARM`
 /// (`carried::reseeded_warm`), and the mark it
 /// carries when that mark is new; any other kind's as they are. `previous` is
 /// the facts of the result the job continued from, as its step bound them
@@ -1826,7 +1825,7 @@ pub fn carried_facts(
     ctx: &JobContext,
     previous: Option<&Value>,
     facts: Value,
-    first_tick: i64,
+    first: FirstUpdate,
 ) -> CarriedFacts {
     if !carries(ctx.kind) || !facts.is_object() {
         return CarriedFacts {
@@ -1836,7 +1835,7 @@ pub fn carried_facts(
     }
     let (history, new_mark) = carried::build(ctx, previous, &facts);
     let unseeded = carried::alternatives_unseeded(ctx, previous);
-    let warm = carried::reseeded_warm(ctx, previous, first_tick);
+    let warm = carried::reseeded_warm(ctx, previous, first);
     let mut facts = facts;
     if let (Some(object), Ok(value)) = (facts.as_object_mut(), serde_json::to_value(&history)) {
         object.insert(carried::KEY.to_owned(), value);

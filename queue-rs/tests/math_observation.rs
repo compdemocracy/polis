@@ -34,6 +34,7 @@ use polis_queue_adapter::{
             self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
             admission::{Manifest, Reseed},
             due::{self, MathSettings},
+            kmeans_start::FirstUpdate,
             observe::PastUpdate,
             observe::{
                 self, MAX_LINE_BYTES, WINDOW,
@@ -103,6 +104,9 @@ const STEPPED: &str =
 /// Votes get distinct `created` values from here, one millisecond apart in
 /// the export's time order, so each update's T is exact.
 const EPOCH_MS: i64 = 1_700_000_000_000;
+/// What the vw replays' daemons are told (`Db::from_empty`): their first
+/// update, numbered 1, is computed from empty state.
+const VW_FROM_EMPTY: FirstUpdate = FirstUpdate::FromEmptyAt(1);
 static BUILT: Mutex<bool> = Mutex::new(false);
 
 fn admin_url() -> String {
@@ -208,11 +212,17 @@ struct Db {
     su: Client,
     /// Where the worker connects instead of the server itself.
     through: Option<String>,
-    /// The `math_tick` these updates give Python's first update, which each
-    /// math job daemon made here is told (`math::Worker::python_first_tick`): the vw
+    /// The `math_tick` these updates give Python's first update: the vw
     /// recordings are numbered from 1 (`Replay::python_writes`), the stepped
     /// recording from 0, the engine's own counter (`Replay::stepped`).
     first_tick: i64,
+    /// Each math job daemon made here is told that these updates' source
+    /// computes the conversation's first update directly from empty state,
+    /// at `first_tick` (`math::Worker::declare_first_update_from_empty`):
+    /// these replays are controlled, and every recording's first document is
+    /// Python's first computation. False: nothing is declared, as in
+    /// production.
+    from_empty: bool,
 }
 
 impl Db {
@@ -237,6 +247,7 @@ impl Db {
             su,
             through: None,
             first_tick: 1,
+            from_empty: true,
         }
     }
 
@@ -269,7 +280,9 @@ impl Db {
             Load::Disabled => panic!("disabled"),
         };
         let mut w = math::start(&cfg, steps).unwrap_or_else(|e| panic!("{e:?}"));
-        w.python_first_tick(self.first_tick);
+        if self.from_empty {
+            w.declare_first_update_from_empty(self.first_tick);
+        }
         w
     }
 
@@ -4127,7 +4140,7 @@ fn a_kmeans_chain_begun_cold_at_the_first_update_computes_it_from_nothing() {
     r.update(1, |_| {});
     let (m, _) = r.db.bound(MathKind::Kmeans, 1);
     assert_eq!(
-        observe::carried::KmeansStart::of(&m, 1),
+        observe::carried::KmeansStart::of(&m, VW_FROM_EMPTY),
         observe::carried::KmeansStart::Cold
     );
     let stored = read_kmeans(&r.db.result(MathKind::Kmeans, 1).output).unwrap();
@@ -4189,7 +4202,7 @@ fn a_kmeans_chain_begun_warm_still_starts_from_pythons_document() {
     r.python_writes(2, |_| {});
     r.update(3, |_| {});
     let (m, _) = r.db.bound(MathKind::Kmeans, 3);
-    let start = observe::carried::KmeansStart::of(&m, 1);
+    let start = observe::carried::KmeansStart::of(&m, VW_FROM_EMPTY);
     assert_eq!(
         start,
         observe::carried::KmeansStart::AfterPythonsFirstUpdate
@@ -4208,6 +4221,107 @@ fn a_kmeans_chain_begun_warm_still_starts_from_pythons_document() {
         "the two starts give two results"
     );
     assert_eq!(stored, from_the_seed, "copied from Python's document");
+}
+
+/// Python publishes twice under a staged label, its second computation
+/// restoring the first one's base clusters, and the second is promoted to an
+/// empty target label, where the target's own counter numbers it 0. Both
+/// Rust roots then start at a row numbered 0 that was not computed from empty
+/// state, with no Rust history, no reseed and nothing passed over. Here the
+/// target holds the recording's update 2 as its update 0 (and 3 to 10 as 1
+/// to 8), and nothing is declared of the source, as in production. The
+/// k-means chain's first job starts from Python's document (the update from
+/// the seed, never from nothing), every k-means result carries
+/// `reseeded_warm`, and no line judges the group count. The rule before
+/// this, which read update 0 as proof of a first computation, called this
+/// root cold. The control: the same recording's direct first computation,
+/// from a source declared to compute it from empty state, is cold.
+#[test]
+fn a_promoted_update_numbered_0_with_nothing_declared_starts_warm_and_leaves_k_unjudged() {
+    // The recording's update u is the target's update u - 2: the document
+    // index of a target update is its number + 1.
+    let mut r = Replay::with(KSWITCH, |db| {
+        db.from_empty = false;
+        db.first_tick = -1;
+        Steps::built()
+    });
+    assert!(
+        !r.documents[1]["base-clusters"]["id"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "the promoted document holds the base clusters its computation restored"
+    );
+    let mut lines = vec![];
+    for target in 0..=(r.documents.len() as i64 - 2) {
+        let u = (target + 1) as usize;
+        r.db.python_document(target, r.cuts[u], &r.documents[u]);
+        let before = r.lines.lock().unwrap().len();
+        drive(&mut r.w, &settings(&[ZID]), 3);
+        let got = r.lines.lock().unwrap();
+        assert_eq!(got.len(), before + 1, "one line per update: {target}");
+        let line: Value = serde_json::from_str(got.last().unwrap()).unwrap();
+        assert_eq!(line["math_tick"], target, "{line}");
+        lines.push(line);
+    }
+    let (m, _) = r.db.bound(MathKind::Kmeans, 0);
+    assert_eq!(
+        (m.reseed, m.skipped_updates, m.capture.math_tick),
+        (None, 0, 0)
+    );
+    let up = m.upstream.as_ref().unwrap();
+    assert_eq!(up.job_id, up.root_job_id, "at its PCA chain's first job");
+    assert_eq!(
+        observe::carried::KmeansStart::of(&m, FirstUpdate::Undeclared),
+        observe::carried::KmeansStart::Undeclared
+    );
+    assert_eq!(
+        observe::carried::KmeansStart::of(&m, FirstUpdate::FromEmptyAt(0)),
+        observe::carried::KmeansStart::Cold,
+        "the row a promotion numbers 0 is the start update 0 alone cannot tell"
+    );
+    // The warm computation.
+    let stored = read_kmeans(&r.db.result(MathKind::Kmeans, 0).output).unwrap();
+    let seed = kmeans_seed(&mut r, 0);
+    assert!(
+        seed.kmeans.chosen_k.is_some(),
+        "the seed holds Python's groups"
+    );
+    let from_the_seed = kmeans_of_update(&mut r, 0, &seed.kmeans.state);
+    let from_nothing = kmeans_of_update(&mut r, 0, &cold_kmeans().state);
+    assert_ne!(
+        from_the_seed, from_nothing,
+        "the two starts give two results"
+    );
+    assert_eq!(stored, from_the_seed, "copied from Python's document");
+    for line in &lines {
+        assert_eq!(line["chain"], lines[0]["chain"], "{line}");
+    }
+    // The carried warm fact on every k-means result, and no judgment of the
+    // group count on any line.
+    let past = k_unjudged_from(&mut r, &lines, 0);
+    assert!(!past.is_empty());
+    for line in &lines {
+        assert!(
+            !(line["judged"] == 1
+                && !names(line, "window_reasons").contains(&"alternatives_unseeded".to_owned())),
+            "k judged on a chain begun at a promoted update 0: {line}"
+        );
+    }
+
+    // The control: a direct first computation, declared.
+    let mut c = Replay::new(KSWITCH);
+    c.update(1, |_| {});
+    let (m, _) = c.db.bound(MathKind::Kmeans, 1);
+    assert_eq!(
+        observe::carried::KmeansStart::of(&m, VW_FROM_EMPTY),
+        observe::carried::KmeansStart::Cold
+    );
+    let stored = read_kmeans(&c.db.result(MathKind::Kmeans, 1).output).unwrap();
+    let from_nothing = kmeans_of_update(&mut c, 1, &cold_kmeans().state);
+    assert_eq!(stored, from_nothing, "computed from nothing");
+    let facts = c.db.result(MathKind::Kmeans, 1).facts;
+    assert_eq!(facts.get(observe::RESEEDED_WARM), None);
 }
 
 /// Every k-means result at and after update `from` carries `reseeded_warm`,
@@ -4272,7 +4386,7 @@ fn a_first_chain_begun_after_pythons_first_update_leaves_k_unjudged() {
         (None, 0, 3)
     );
     assert_eq!(
-        observe::carried::KmeansStart::of(&m, 1),
+        observe::carried::KmeansStart::of(&m, VW_FROM_EMPTY),
         observe::carried::KmeansStart::AfterPythonsFirstUpdate
     );
     for line in &lines {
@@ -4305,7 +4419,7 @@ fn a_chain_seeded_again_because_its_history_was_not_whole_leaves_k_unjudged() {
     let up = m.upstream.as_ref().unwrap();
     assert_eq!(up.job_id, up.root_job_id, "at its PCA chain's first job");
     assert_eq!(
-        observe::carried::KmeansStart::of(&m, 1),
+        observe::carried::KmeansStart::of(&m, VW_FROM_EMPTY),
         observe::carried::KmeansStart::AfterPythonsFirstUpdate
     );
     for line in &first {
@@ -4349,7 +4463,7 @@ fn a_kmeans_chain_begun_after_its_pca_chains_first_update_leaves_k_unjudged() {
     let up = m.upstream.as_ref().unwrap();
     assert_ne!(up.job_id, up.root_job_id, "after its PCA chain's first job");
     assert_eq!(
-        observe::carried::KmeansStart::of(&m, 1),
+        observe::carried::KmeansStart::of(&m, VW_FROM_EMPTY),
         observe::carried::KmeansStart::AfterItsPcaChain
     );
     lines.extend(r.run(3, r.documents.len()));

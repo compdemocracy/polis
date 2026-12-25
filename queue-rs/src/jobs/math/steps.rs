@@ -14,14 +14,16 @@
 //! representativeness reads the k-means and, through the k-means run's own
 //! record, the PCA whose order the votes are folded in). Every result is
 //! checked against the output digest the manifest names. One first job
-//! reads no seed for its k-means: a k-means chain begun cold with Python at
-//! the conversation's first update (`observe::carried::KmeansStart::Cold`,
-//! by the manifest and the first tick the daemon was told,
-//! `JobContext::python_first_tick`) computes that update from nothing,
-//! exactly as the library's first update of a conversation does
+//! reads no seed for its k-means: a k-means chain begun cold
+//! (`kmeans_start::begins_cold`, by the manifest and what the daemon was
+//! told of the source of Python's updates, `JobContext::first_update`: only
+//! at the first update of a source declared to compute it from empty state,
+//! which only the controlled replays declare) computes that update from
+//! nothing, exactly as the library's first update of a conversation does
 //! (`polis_pca_kmeans::state::cold_kmeans`): no groups, no k, the smoother
 //! as at a conversation's start, so its k and groups are its own; its PCA
-//! still starts from the seed. The votes up to T
+//! still starts from the seed. With nothing declared (production) every
+//! k-means chain starts from the seed. The votes up to T
 //! come through the one votes reader (`crate::math::votes`), decoded by the
 //! storage convention; nothing here states a vote's sign.
 //!
@@ -63,7 +65,8 @@
 //! **The code identity** ([`code_digest`]): the SHA-256 over the source of
 //! everything that decides a stored byte: the library's computation and
 //! stored forms, polis-contracts' vote module, the votes reader, the
-//! capture, the canonical JSON and this file; and the `serde_json`
+//! capture, the canonical JSON, the k-means start rule (`kmeans_start`)
+//! and this file; and the `serde_json`
 //! dependency line of each Cargo.toml in the steps' build that sets
 //! `float_roundtrip` (this package's, polis-pca-kmeans' and
 //! polis-contracts'): the seed's and the capture's floats are exact only
@@ -77,6 +80,7 @@
 //! (`serde_json_reads_every_float_correctly_rounded`) fails if the feature
 //! is lost. A comment change in a covered file changes the digest.
 use super::admission::{self, Manifest, Reseed, RootGap};
+use super::kmeans_start;
 use super::observe;
 use super::store::{self, JobContext, Output};
 use super::{MathKind, Read, Step, StepFailure, Steps};
@@ -104,7 +108,7 @@ use std::sync::OnceLock;
 pub const RUN_SCHEMA: &str = "polis-math.step-run/1";
 
 /// The source the code identity covers, by name, in this order.
-const CODE: [(&str, &[u8]); 17] = [
+const CODE: [(&str, &[u8]); 18] = [
     (
         "polis-pca-kmeans/src/lib.rs",
         include_bytes!("../../../polis-pca-kmeans/src/lib.rs"),
@@ -165,6 +169,10 @@ const CODE: [(&str, &[u8]); 17] = [
     (
         "src/math/canonical.rs",
         include_bytes!("../../math/canonical.rs"),
+    ),
+    (
+        "src/jobs/math/kmeans_start.rs",
+        include_bytes!("kmeans_start.rs"),
     ),
     ("src/jobs/math/steps.rs", include_bytes!("steps.rs")),
 ];
@@ -324,9 +332,9 @@ struct Bound {
     /// A chain's first job seeded again after updates passed over
     /// (`Manifest::completes_a_seed`): the seed is stored as the result.
     completes: bool,
-    /// k-means: the chain's first job, begun cold with Python at the
-    /// conversation's first update (`observe::carried::KmeansStart::Cold`):
-    /// it computes from nothing, never from the seed.
+    /// k-means: the chain's first job, begun cold (`kmeans_start::begins_cold`:
+    /// at the first update of a source declared to compute it from empty
+    /// state): it computes from nothing, never from the seed.
     from_empty: bool,
     /// k-means: the chain's first job completed a seed after updates passed
     /// over, read from that job's manifest because the result this job
@@ -566,11 +574,8 @@ impl MathStep {
             let doc: Value =
                 serde_json::from_slice(&bytes).map_err(|_| permanent("math_seed_refused"))?;
             let seed = seed_from_document(&doc).map_err(|_| permanent("math_seed_refused"))?;
-            from_empty = self.kind == MathKind::Kmeans
-                && matches!(
-                    observe::carried::KmeansStart::of(&m, job.python_first_tick()),
-                    observe::carried::KmeansStart::Cold
-                );
+            from_empty =
+                self.kind == MathKind::Kmeans && kmeans_start::begins_cold(&m, job.first_update());
             Start::Seed(s.sha256.clone(), Box::new(seed))
         } else {
             return Err(permanent("math_manifest_unreadable"));
@@ -807,9 +812,10 @@ impl MathStep {
                     Start::Previous(_, bytes) => {
                         read_kmeans(&bytes).map_err(|_| permanent("math_previous_unreadable"))?
                     }
-                    // A chain begun cold with Python at the conversation's
-                    // first update computes it from nothing, as Python did:
-                    // the seed's groups and its count of 1 are not read.
+                    // A chain begun cold (at the first update of a source
+                    // declared to compute it from empty state) computes it
+                    // from nothing, as Python did: the seed's groups and its
+                    // count of 1 are not read.
                     // After a rebuild Python's smoother starts cold: the
                     // seed counts the stored choice as it does. After a
                     // parting, a pending switch the document cannot show
