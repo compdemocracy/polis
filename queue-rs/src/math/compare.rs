@@ -56,7 +56,7 @@
 //!
 //! | reason | holds when | covers, by the PCA chain's facts | covers, by the k-means chain's facts |
 //! |---|---|---|---|
-//! | `seeded` | a chain started in the window from Python's document (no class) | PCA components, k-means fields | k-means fields |
+//! | `seeded` | a chain started in the window from Python's document (no class); a seed completed after updates passed over only at its own update | PCA components, k-means fields | k-means fields |
 //! | `reseeded_rebuilt`, `reseeded_parted` | the same, seeded again, by its class | the same | the same |
 //! | `row_order` | the PCA result's `row_order` fact is `differs` in the window | row order, base clusters, k, groups | nothing |
 //! | `skipped_updates` | the chain passed over Python updates in the window | column and row orders, PCA components, k-means fields; the in-conversation set while it can move | k-means fields; the in-conversation set while it can move |
@@ -65,6 +65,9 @@
 //! | `restart_small_conversation` | seeded again as rebuilt in the window, and the new k-means chain's first in-conversation set had at most 15 participants | nothing | the in-conversation set, base clusters |
 //! | `consensus_tie` | the consensus lists hold the same comments with the same counts, in another order among entries of exactly equal rank | consensus, by the comparison itself | |
 //! | `history_incomplete` | the chain's carried history is not whole (the result it was carried from was stored before histories were carried, or its history did not parse or carried a mark), so its seed, its updates passed over and its first update's facts are not known | everything the reasons above cover by the PCA chain, the in-conversation set included | everything the reasons above cover by the k-means chain, the in-conversation set included |
+//! | `alternatives_unseeded` | the k-means chain's first job completed a seed after updates passed over (`Manifest::completes_a_seed`), or did not start cold with Python at the conversation's first update (any other start takes Python's document of a warm state, `jobs::math::observe::RESEEDED_WARM`): at every update of that chain, not only in the window | nothing | k, groups, group centres |
+//! | `other_code` | a result the comparison reads, or one its chain descends from since this build's last seed of that chain, was stored by other code (another code digest), or a k-means chain's first job was admitted otherwise than this build admits it (it does not complete the seed after a gap its PCA root completed), or a PCA or k-means job of the chain was bound to continue from a result (its previous result or its PCA start) with a missing update after it: what that code carried is not known, so this build cannot prove there is no gap behind the chain; until this build seeds the chain again | nothing | k, groups, group centres |
+//! | `gap_not_found` | the k-means chain started after its PCA chain's first update, and the PCA chain's first job's admission (whether it completed a seed after updates passed over) was not found within the read's bound (`store::root_manifest`): read exactly as `alternatives_unseeded`, at every update of that chain, never as no gap | nothing | k, groups, group centres |
 //!
 //! **While it can move** ([`in_conv_can_move`]): the chain's first update had
 //! fewer than 7 comments, or fewer than 15 participants in conversation. A
@@ -90,9 +93,60 @@
 //!   whoever an update admitted. They stay until the chain is seeded again,
 //!   hence `skipped_since_seed`. When both are equal nothing is left of the
 //!   update passed over once the window is past, and the reason is not named.
+//!   A third effect does not fade either, and no reason excuses it past the
+//!   window: Python's k-means starts each update from the one before, so the
+//!   base clusters of a chain that went on past such an update stay other
+//!   than Python's (a few participants, at every later update, on the public
+//!   biodiversity export). So a chain no longer goes on past one: the
+//!   admission seeds it again at the next update from Python's finished
+//!   result of it (`jobs::math::admission`). That seed's own line says
+//!   `reseeded_parted` (or `reseeded_rebuilt`) and `skipped_updates`; the
+//!   lines after it are not in a window (below). A chain's facts give
+//!   `skipped_updates` past its first update, and `skipped_since_seed`, only
+//!   on results stored before that.
 //! - After a restart Python has no in-conversation set and rebuilds it from
 //!   the threshold and the floor of 15. The floor acts only when fewer than 15
 //!   are over the threshold, and then the rebuilt set has at most 15.
+//! - A seed after updates passed over is Python's finished result of its
+//!   update, stored intact (`jobs::math::admission`): its PCA, base clusters
+//!   and grouping at Python's k are Python's own, so the next update starts
+//!   from exactly Python's state for them, and nothing in the window is
+//!   excused by the seed (its own line says `seed`, see `jobs::math::observe`).
+//!   What a document does not hold is still missing: the groupings of the k
+//!   not chosen and the smoother's count start cold while Python's stay warm,
+//!   and that lasts for no number of updates (the chain's best k can stay
+//!   another than Python's for as long as the chain lives). So every line of
+//!   such a k-means chain names `alternatives_unseeded`, which explains k,
+//!   the groups, their centres and what follows from changed groups (the
+//!   representativeness), and nothing else: a `differs` in the PCA, the base
+//!   clusters, the in-conversation set or any other field stays unexplained,
+//!   and such a line is still judged (`jobs::math::observe`,
+//!   `Judged::is_judged`), whatever other reason holds: no reason takes a
+//!   whole line's judgment away on such a chain. Nor does an older seed of
+//!   the PCA chain above it (a PCA chain seeded before the k-means chain's
+//!   gap, still in its window) excuse a k-means field there: the k-means
+//!   chain started from Python's own state, so a reason the PCA chain's facts
+//!   give covers the PCA chain's own fields only, and a k-means field is
+//!   explained through them (`Field::computed_from`). A line where nothing
+//!   differs there never says `agrees`: it says `agrees_in_part` and is
+//!   judged for the fields no reason covers (`equal_unjudged` when a reason
+//!   covers every one).
+//! - Every other start of a k-means chain but one, a cold start at the first
+//!   update of a source declared to compute it from empty state (whose
+//!   k-means computes that update from nothing, as Python's did:
+//!   `jobs::math::steps`), re-runs its own update from Python's document of
+//!   a running state: a seed again as parted or as rebuilt, a first chain
+//!   from a source not so declared (production: at update 0 too), a first
+//!   chain begun after Python's first update, a chain seeded
+//!   again because its history was not whole (or its job died, or the tick
+//!   went down), a k-means chain begun after its PCA chain's first update
+//!   (`jobs::math::kmeans_start::KmeansStart`). The same two things are
+//!   missing (the groupings of the k not chosen, the smoother's count), and
+//!   the best k can move between two values for as long as the chain lives,
+//!   so no count of updates ends the split. Its k-means chain names
+//!   `alternatives_unseeded` on every line too, read the same way. Because
+//!   it ran its update, the reasons of its window (`reseeded_parted` and the
+//!   others) cover what they covered before, by either chain's facts.
 //! - The consensus rank is `p-success * p-test`; an x86 Python may order
 //!   exactly tied entries otherwise (`polis_pca_kmeans::repness`, "No
 //!   floating-point sum"). Another comment, or other counts, is never a tie.
@@ -117,8 +171,14 @@
 //!   its groupings of the k not chosen start cold while the chain's stay warm.
 //!   A lone `differs` in k and groups, with everything before them equal, is
 //!   read with that in mind.
-//! - A grouping of a k not chosen that started cold at a seed while Python's
-//!   was warm can still differ when that k is chosen after the window.
+//! - A first computation from empty state cannot be told from the capture:
+//!   a row numbered 0 may hold a computation that restored earlier state (a
+//!   staged label's second publication promoted to an empty label is
+//!   numbered 0 there). So a chain is cold, and its k judged, only where the
+//!   daemon was told that its source computes the first update from empty
+//!   state, and at which number (`jobs::math::kmeans_start::FirstUpdate`):
+//!   the controlled replays. With nothing declared (production) no k-means
+//!   chain is cold, and k, the groups and their centres are judged on none.
 //! - A k-means assignment decided by the last bit of a distance can go either
 //!   way in the two engines (the crate's README names the case). It is a
 //!   `differs` in the base clusters or the groups with no reason.
@@ -134,7 +194,8 @@
 //! - A chain's updates passed over since its seed are the ticks it has no
 //!   result for. An import raises the conversation's tick too
 //!   (`server/src/workers/import-processor.ts`), so one counts as an update
-//!   passed over although Python may have written no document at that tick.
+//!   passed over although Python may have written no document at that tick,
+//!   and the chain is seeded again at the next update as after any other.
 //!   Nothing deletes results today; once something does, a deleted result
 //!   counts as an update passed over.
 
@@ -290,10 +351,13 @@ pub enum Reason {
     RestartSmallConversation,
     ConsensusTie,
     HistoryIncomplete,
+    AlternativesUnseeded,
+    GapNotFound,
+    OtherCode,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 9] = [
+    pub const ALL: [Reason; 12] = [
         Self::Seeded,
         Self::ReseededRebuilt,
         Self::ReseededParted,
@@ -303,6 +367,9 @@ impl Reason {
         Self::RestartSmallConversation,
         Self::ConsensusTie,
         Self::HistoryIncomplete,
+        Self::AlternativesUnseeded,
+        Self::GapNotFound,
+        Self::OtherCode,
     ];
 
     pub fn name(self) -> &'static str {
@@ -316,6 +383,9 @@ impl Reason {
             Self::RestartSmallConversation => "restart_small_conversation",
             Self::ConsensusTie => "consensus_tie",
             Self::HistoryIncomplete => "history_incomplete",
+            Self::AlternativesUnseeded => "alternatives_unseeded",
+            Self::GapNotFound => "gap_not_found",
+            Self::OtherCode => "other_code",
         }
     }
 
@@ -378,6 +448,15 @@ impl Reason {
                     Self::RestartSmallConversation,
                 ] {
                     fields.extend(reason.covers(chain, true));
+                }
+            }
+            // The k not chosen and the smoother's count, which the seed did
+            // not restore: what k-means chooses from them. A gap not found
+            // within the read's bound is read as one, and so is a chain
+            // other code wrote to, which may have carried one.
+            Self::AlternativesUnseeded | Self::GapNotFound | Self::OtherCode => {
+                if !pca {
+                    fields.extend([Field::K, Field::Groups, Field::GroupCenters]);
                 }
             }
         }

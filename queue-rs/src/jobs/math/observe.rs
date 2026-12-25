@@ -33,6 +33,25 @@
 //! **The verdict.** "Agrees" is said only where something was tested.
 //! - `agrees`: every exact value equal and every float within its tolerance,
 //!   at least one update after the younger of the two chains was seeded.
+//!   Never on a chain seeded after updates passed over
+//!   (`alternatives_unseeded`), or one that did not start cold with Python
+//!   at the conversation's first update, from Python's document of a warm
+//!   state (the same reason, from the fact [`RESEEDED_WARM`]), or one whose
+//!   PCA root's gap could not be
+//!   read within its bound (`gap_not_found`, read the same), or one other
+//!   code wrote to since this build last seeded it (`other_code`, read the
+//!   same: what that code carried is not known), whose k,
+//!   groups and group centres no line judges; there it is one of the next
+//!   two.
+//! - `agrees_in_part`: the same on such a chain: every field compared, and
+//!   equal, and those no reason in `window_reasons` covers were judged (the
+//!   reasons and the fields each covers are `math::compare`'s table).
+//! - `equal_unjudged`: the same where a reason covers every field compared:
+//!   nothing on the line was judged.
+//! - `seed`: nothing differs at a seed completed after updates passed over
+//!   (`admission::Manifest::completes_a_seed`): the PCA and k-means results
+//!   there are Python's own document of that update, so their being equal is
+//!   a copy, not an agreement.
 //! - `agrees_at_seed`: the same at a chain's first update. There the
 //!   in-conversation set, both orders, the base clusters and the groups all
 //!   started from Python's own document of that same update, so their agreement
@@ -59,7 +78,17 @@
 //!
 //! **A judged update** (`"judged":1`, [`Judged::is_judged`]) is one that can be
 //! counted as evidence: `agrees` or `differs`, at least one update after the
-//! seed, and no reason in `window_reasons`. A conversation whose updates come
+//! seed, and no reason in `window_reasons`, except on a chain seeded after
+//! updates passed over, or begun from Python's warm state
+//! (`alternatives_unseeded`), where no reason takes the
+//! whole line's judgment away: that reason explains k, the groups and what
+//! follows from them, each other reason the fields it covers, and a
+//! `differs` there (in the PCA, the base clusters, any field none of them
+//! explains) is judged, and so is an `agrees_in_part` (the fields no reason
+//! covers, judged equal). There a reason the PCA chain's facts give covers no
+//! k-means field directly: the k-means chain started from Python's own state. The reason is the k-means
+//! results' own fact ([`ALTERNATIVES_UNSEEDED`]), carried from result to
+//! result beside the history. A conversation whose updates come
 //! faster than its chains follow is seeded again and again and may never have
 //! one. It then appears as many short chains, so the line also names the
 //! conversation by an id that says nothing about it and outlives a new seed:
@@ -85,12 +114,12 @@
 use super::MathKind;
 use super::admission::{Manifest, Reseed};
 use super::due;
-use super::steps::RunRecord;
+use super::steps::{self, RunRecord};
 use super::store::{self, ChainKey, JobContext, ResultRow};
 use crate::math::capture::Capture;
 use crate::math::compare::{
-    Chain, Compared, Field, Held, PythonUpdate, Reason, RustUpdate, compare, in_conv_can_move,
-    unexplained,
+    Chain, Compared, Field, Held, KMEANS_FIELDS, PythonUpdate, Reason, RustUpdate, compare,
+    in_conv_can_move, unexplained,
 };
 use polis_pca_kmeans::kmeans::IN_CONV_GREEDY_N;
 use polis_pca_kmeans::smoother::GROUP_K_BUFFER;
@@ -194,13 +223,83 @@ impl From<postgres::Error> for NotCompared {
 }
 
 /// The verdict's names, in the order of the module's notes.
-pub const VERDICTS: [&str; 5] = [
+pub const VERDICTS: [&str; 8] = [
     "agrees",
     "agrees_at_seed",
     "differs_in_window",
     "differs",
     "not_compared",
+    "seed",
+    "agrees_in_part",
+    "equal_unjudged",
 ];
+
+/// The key of the k-means results' fact that their chain's first job
+/// completed a seed after updates passed over (`Manifest::completes_a_seed`):
+/// `true` on every result of such a chain, absent on every other. Outside
+/// the carried history, so a build that does not know it reads every
+/// history as before.
+pub const ALTERNATIVES_UNSEEDED: &str = "alternatives_unseeded";
+
+/// The key of the k-means results' fact that their chain did not begin cold
+/// (`kmeans_start::begins_cold`: every start but a chain's first job at the
+/// first update of a source declared to compute it from empty state, bound
+/// to its PCA chain's first job, with no class and nothing passed over; with
+/// nothing declared, as in production, every start). Every other start, a
+/// first chain from a source not so declared (at update 0 too), a first
+/// chain begun after Python's first update, a chain seeded again for any reason (parted,
+/// rebuilt, after a gap, a history not whole, a job that died, a tick that
+/// went down) and a k-means chain begun after its PCA chain's first update,
+/// takes Python's document of a running state, which holds neither the
+/// groupings of the k not chosen nor the smoother's count. `true` on every
+/// result of such a chain, absent on every other. Its lines name the reason
+/// `alternatives_unseeded`, which leaves k, the groups and their centres
+/// unjudged on every line of the chain. Kept apart from
+/// [`ALTERNATIVES_UNSEEDED`] (which a seed after a gap carries beside it)
+/// because the other starts re-run their own update (they are not Python's
+/// finished result), so the reasons the PCA chain's facts give in the window
+/// after them still cover the k-means fields they covered before
+/// ([`reasons`]); after a gap they do not.
+pub const RESEEDED_WARM: &str = "reseeded_warm";
+
+/// The key of the k-means results' fact that their chain started after its
+/// PCA chain's first update and that PCA chain's first job's admission was
+/// not found within the read's bound (`admission::RootGap::NotFound`):
+/// `true` on every result of such a chain, absent on every other. Read
+/// exactly as [`ALTERNATIVES_UNSEEDED`] (k, the groups and their centres are
+/// not judged on any line of the chain), with a reason of its own
+/// (`gap_not_found`): a gap that cannot be read is never read as none.
+pub const GAP_NOT_FOUND: &str = "gap_not_found";
+
+/// The key of the PCA and k-means results' fact that their chain, since this
+/// build last seeded it, holds a result stored by other code (another code
+/// digest), or, for a k-means chain, a first job admitted otherwise than this
+/// build admits it, or, for either chain, a job bound to continue from a
+/// result (its previous result or its PCA start) that a missing update lies
+/// after (another build admitted it: this build seeds the chain again
+/// instead): `true` on every result of the chain after it, absent on every
+/// other, and cleared by the chain's next first job of this build.
+/// What other code carried (a gap behind the chain, its marker) is not known,
+/// so k, the groups and their centres are not judged on such a chain
+/// (`other_code`); the PCA and the base clusters are, as ever. The
+/// comparison also reads a result it compares that has another code digest
+/// as other code's. A history written wholly by this build never holds it.
+pub const OTHER_CODE: &str = "other_code";
+
+/// The reasons under which a line judges neither k, the groups nor their
+/// centres, and no reason takes the whole line's judgment away
+/// ([`Judged::is_judged`]).
+const K_UNJUDGED: [Reason; 3] = [
+    Reason::AlternativesUnseeded,
+    Reason::GapNotFound,
+    Reason::OtherCode,
+];
+
+/// A chain's first result that completed a seed after updates passed over:
+/// its own update's entry, by the facts its step wrote.
+pub fn completed_a_seed(u: &PastUpdate) -> bool {
+    u.root && u.reseed.is_some() && u.skipped > 0
+}
 
 /// One of a chain's last results, as its facts tell it. Also the form an
 /// entry of the carried history takes in a result's facts ([`carried`]).
@@ -250,6 +349,24 @@ pub struct ChainPast {
     /// PCA: the chain began in the window and its first job's start vectors
     /// are older than the update before it (`Manifest::pca_start`).
     pub started_from_an_older_update: bool,
+    /// k-means: the chain's first job completed a seed after updates passed
+    /// over, at any update of the chain (the result's
+    /// [`ALTERNATIVES_UNSEEDED`] fact).
+    pub alternatives_unseeded: bool,
+    /// k-means: whether the chain's PCA root completed a seed after updates
+    /// passed over was not found within the read's bound (the result's
+    /// [`GAP_NOT_FOUND`] fact): read as [`Self::alternatives_unseeded`].
+    pub gap_not_found: bool,
+    /// k-means: the chain did not start cold with Python at the
+    /// conversation's first update, so it started from Python's document of
+    /// a warm state, at any update of the chain (the result's
+    /// [`RESEEDED_WARM`] fact): k, the groups and their centres are read as
+    /// under [`Self::alternatives_unseeded`], the window's reasons as before.
+    pub reseeded_warm: bool,
+    /// The chain holds a result of other code since this build last seeded
+    /// it (the result's [`OTHER_CODE`] fact), or the result read is itself
+    /// of other code (its code digest is not this build's).
+    pub other_code: bool,
     /// The carried history could not be built whole (`carried::Incomplete`):
     /// the counts since the seed and the root's facts are not known, and
     /// `recent` holds only the updates since. The chain is then read as
@@ -265,20 +382,47 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     let mut hold = |reason: Reason, covered: BTreeSet<Field>| {
         held.entry(reason).or_default().extend(covered);
     };
+    // A seed completed after updates passed over is Python's own result of
+    // its update: it explains nothing after that update, so its entry counts
+    // only at its own (the newest entry).
+    let counted = |past: &ChainPast| -> Vec<PastUpdate> {
+        past.recent
+            .iter()
+            .enumerate()
+            .filter(|(i, u)| *i == 0 || !completed_a_seed(u))
+            .map(|(_, u)| u.clone())
+            .collect()
+    };
+    let (pca_recent, kmeans_recent) = (counted(pca), counted(kmeans));
     // A k-means chain admitted after its PCA chain's first update carries no
     // class of its own; the PCA chain's is the one that counts then.
-    let class = pca
-        .recent
+    let class = pca_recent
         .iter()
-        .chain(&kmeans.recent)
+        .chain(&kmeans_recent)
         .find_map(|u| u.reseed);
     let seeded = match class {
         None => Reason::Seeded,
         Some(Reseed::Rebuilt) => Reason::ReseededRebuilt,
         Some(Reseed::Parted) => Reason::ReseededParted,
     };
-    for (chain, past) in [(Chain::Pca, pca), (Chain::Kmeans, kmeans)] {
-        let any = |fact: fn(&PastUpdate) -> bool| past.recent.iter().any(fact);
+    // A k-means chain seeded after updates passed over started from Python's
+    // own state of its first update, whatever the PCA chain above it did
+    // before: a reason the PCA chain's facts give (its own older seed, its
+    // row order, its history) covers no k-means field of it directly. A
+    // k-means field that differs because a PCA field differs is explained
+    // through that field (`Field::computed_from`), and only then.
+    let after_a_gap = kmeans.alternatives_unseeded || kmeans.gap_not_found;
+    let by = |chain: Chain, mut covered: BTreeSet<Field>| {
+        if chain == Chain::Pca && after_a_gap {
+            covered.retain(|f| !KMEANS_FIELDS.contains(f));
+        }
+        covered
+    };
+    for (chain, past, recent) in [
+        (Chain::Pca, pca, &pca_recent),
+        (Chain::Kmeans, kmeans, &kmeans_recent),
+    ] {
+        let any = |fact: fn(&PastUpdate) -> bool| recent.iter().any(fact);
         for (holds, reason) in [
             (any(|u| u.root), seeded),
             (any(|u| u.row_order_differs), Reason::RowOrder),
@@ -286,14 +430,13 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
             (past.skipped_since_seed > 0, Reason::SkippedSinceSeed),
         ] {
             if holds {
-                hold(reason, reason.covers(chain, can_move));
+                hold(reason, by(chain, reason.covers(chain, can_move)));
             }
         }
     }
     let floor = i64::try_from(IN_CONV_GREEDY_N).unwrap_or(i64::MAX);
     if class == Some(Reseed::Rebuilt)
-        && kmeans
-            .recent
+        && kmeans_recent
             .iter()
             .any(|u| u.root && u.in_conv.is_some_and(|n| n <= floor))
     {
@@ -303,8 +446,28 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     for (chain, past) in [(Chain::Pca, pca), (Chain::Kmeans, kmeans)] {
         if past.history_incomplete {
             let reason = Reason::HistoryIncomplete;
-            hold(reason, reason.covers(chain, can_move));
+            hold(reason, by(chain, reason.covers(chain, can_move)));
         }
+    }
+    // A k-means chain that did not start cold with Python at the
+    // conversation's first update started from Python's document of a warm
+    // state and lacks what a seed after a gap lacks: the same reason, for
+    // the life of the chain. Unless it was a seed after a gap, it re-ran its
+    // own update, so the window's reasons above are as they were
+    // (`after_a_gap` is not set by it).
+    if kmeans.alternatives_unseeded || kmeans.reseeded_warm {
+        let reason = Reason::AlternativesUnseeded;
+        hold(reason, reason.covers(Chain::Kmeans, can_move));
+    }
+    if kmeans.gap_not_found {
+        let reason = Reason::GapNotFound;
+        hold(reason, reason.covers(Chain::Kmeans, can_move));
+    }
+    // Either chain: what the comparison reads of the k-means descends from
+    // the PCA chain too.
+    if pca.other_code || kmeans.other_code {
+        let reason = Reason::OtherCode;
+        hold(reason, reason.covers(Chain::Kmeans, can_move));
     }
     if pca.started_from_an_older_update {
         // Only where the new chain's power iteration began: what a seed of the
@@ -312,7 +475,7 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
         // which the seed gave.
         hold(
             Reason::SkippedUpdates,
-            Reason::Seeded.covers(Chain::Pca, false),
+            by(Chain::Pca, Reason::Seeded.covers(Chain::Pca, false)),
         );
     }
     held
@@ -397,7 +560,7 @@ impl Reading<'_, '_> {
         self.in_time()?;
         let limit = i64::try_from(WINDOW + 1).unwrap_or(i64::MAX);
         let rows = self.tx.query(
-            "SELECT job_id,input_digest,facts FROM public.math_job_results \
+            "SELECT job_id,input_digest,facts,code_digest FROM public.math_job_results \
              WHERE env=$1 AND chain_key=$2 AND root_job_id=$3 AND order_key<=$4 \
              ORDER BY order_key DESC,job_id LIMIT $5",
             &[&self.env, &key.as_str(), &root, &tick, &limit],
@@ -434,9 +597,16 @@ impl Reading<'_, '_> {
             skipped_since_seed: (tick - root_tick - updates_since_seed).max(0),
             ..ChainPast::default()
         };
-        for row in &rows {
+        for (i, row) in rows.iter().enumerate() {
             let (job, digest, facts): (Uuid, Option<String>, Value) =
                 (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+            if i == 0 {
+                past.alternatives_unseeded = facts[ALTERNATIVES_UNSEEDED] == true;
+                past.gap_not_found = facts[GAP_NOT_FOUND] == true;
+                past.reseeded_warm = facts[RESEEDED_WARM] == true;
+                let code: String = row.try_get(3)?;
+                past.other_code = of_other_code(&facts, &code);
+            }
             let update = PastUpdate::of_facts(job == root, &facts);
             if update.root && update.reseed.is_some() {
                 let record = self.run_record(digest.as_deref())?;
@@ -458,7 +628,21 @@ impl Reading<'_, '_> {
 /// one the row carries, from the row alone. A row that carries none (stored
 /// before histories were carried) or one that does not parse is a history not
 /// known: read as incomplete, never counted from older rows.
-fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
+pub fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
+    let mut past = carried_past(row, tick);
+    past.alternatives_unseeded = row.facts[ALTERNATIVES_UNSEEDED] == true;
+    past.gap_not_found = row.facts[GAP_NOT_FOUND] == true;
+    past.reseeded_warm = row.facts[RESEEDED_WARM] == true;
+    past.other_code = of_other_code(&row.facts, &row.code_digest);
+    past
+}
+
+/// A result with the fact [`OTHER_CODE`], or stored by other code.
+fn of_other_code(facts: &Value, code_digest: &str) -> bool {
+    facts[OTHER_CODE] == true || code_digest != steps::code_digest()
+}
+
+fn carried_past(row: &ResultRow, tick: i64) -> ChainPast {
     match carried::Stored::of(&row.facts) {
         carried::Stored::Present(c) => c.past(tick),
         stored => {
@@ -615,12 +799,49 @@ pub struct Judged {
     /// Either chain's carried history is incomplete: the two counts since
     /// the seed are not known, and the line says null for them.
     pub history_incomplete: bool,
+    /// The update is a seed completed after updates passed over, of the
+    /// younger chain: its results are Python's own (`completed_a_seed`).
+    pub at_completed_seed: bool,
 }
 
 impl Judged {
+    /// k, the groups and their centres are judged on no line of this
+    /// k-means chain: it was seeded after updates passed over, or it did not
+    /// start cold with Python at the conversation's first update
+    /// (`alternatives_unseeded`), or whether it was could not be read
+    /// (`gap_not_found`), or other code wrote to it or to its PCA chain
+    /// since this build last seeded it (`other_code`).
+    fn after_a_gap(&self) -> bool {
+        K_UNJUDGED.iter().any(|r| self.reasons.contains_key(r))
+    }
+
+    /// The fields compared here (each with something to compare) that no
+    /// reason that holds covers: those a line judges.
+    pub fn judged_fields(&self) -> BTreeSet<Field> {
+        self.compared
+            .outcomes
+            .iter()
+            .filter(|(f, o)| o.said(**f).is_some())
+            .map(|(f, _)| *f)
+            .filter(|f| !self.reasons.values().any(|covered| covered.contains(f)))
+            .collect()
+    }
+
     pub fn verdict(&self) -> &'static str {
         if self.compared.differing().is_empty() {
-            VERDICTS[usize::from(self.updates_since_seed == 0)]
+            if self.updates_since_seed == 0 {
+                if self.at_completed_seed {
+                    VERDICTS[5]
+                } else {
+                    VERDICTS[1]
+                }
+            } else if !self.after_a_gap() {
+                VERDICTS[0]
+            } else if self.judged_fields().is_empty() {
+                VERDICTS[7]
+            } else {
+                VERDICTS[6]
+            }
         } else if self.unexplained.is_empty() {
             VERDICTS[2]
         } else {
@@ -630,11 +851,28 @@ impl Judged {
 
     /// Whether this update says something about the engines that no seed and no
     /// other reason had a part in: `agrees` or `differs`, at least one update
-    /// after the seed, and no reason at all.
+    /// after the seed, and no reason. On a chain seeded after updates passed
+    /// over (`alternatives_unseeded` holds) no reason takes the whole line's
+    /// judgment away: each reason explains the fields it covers and nothing
+    /// else, so a `differs` there (a field no reason explains) is judged,
+    /// whatever else holds, unless a chain's history is not known
+    /// (`history_incomplete`: where the seed was is then not known either).
+    ///
+    /// There, where nothing differs, the line never says `agrees`: the
+    /// fields a reason covers (k, the groups and their centres at least) were
+    /// not judged. It says `agrees_in_part`, judged: every field no reason
+    /// covers was compared and equal; or `equal_unjudged`, not judged, when
+    /// a reason covers every field compared.
     pub fn is_judged(&self) -> bool {
-        [VERDICTS[0], VERDICTS[3]].contains(&self.verdict())
-            && self.updates_since_seed >= 1
-            && self.reasons.is_empty()
+        let verdict = self.verdict();
+        if self.updates_since_seed < 1 {
+            return false;
+        }
+        if self.after_a_gap() {
+            // A history not known says nothing of where the seed was.
+            return !self.history_incomplete && [VERDICTS[3], VERDICTS[6]].contains(&verdict);
+        }
+        [VERDICTS[0], VERDICTS[3]].contains(&verdict) && self.reasons.is_empty()
     }
 }
 
@@ -665,16 +903,21 @@ pub fn judge(m: &Material) -> Result<Judged, NotCompared> {
         reasons.insert(tie, tie.covers(Chain::Pca, false));
     }
     let just_before = |past: &ChainPast| past.recent.first().map_or(0, |u| u.skipped);
+    let updates_since_seed = pca.updates_since_seed.min(kmeans.updates_since_seed);
+    let at_completed_seed = [pca, kmeans].iter().any(|p| {
+        p.updates_since_seed == updates_since_seed && p.recent.first().is_some_and(completed_a_seed)
+    });
     Ok(Judged {
         unexplained: unexplained(&differing, &reasons, compared.repness_tie),
         compared,
         reasons,
         chain: m.pca.root_job_id,
         code_digest: m.repness.code_digest.clone(),
-        updates_since_seed: pca.updates_since_seed.min(kmeans.updates_since_seed),
+        updates_since_seed,
         skipped_updates: just_before(pca).max(just_before(kmeans)),
         skipped_since_seed: pca.skipped_since_seed.max(kmeans.skipped_since_seed),
         history_incomplete: pca.history_incomplete || kmeans.history_incomplete,
+        at_completed_seed,
     })
 }
 

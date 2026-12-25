@@ -62,6 +62,257 @@ fn reseeded(kind: MathKind, tick: i64, class: Reseed, start: Option<i64>) -> Vec
     .unwrap()
 }
 
+/// A k-means job's context with its manifest.
+fn kmeans_ctx(job: Uuid, manifest: Vec<u8>) -> JobContext {
+    JobContext::for_unit_test(
+        "test".into(),
+        job,
+        1,
+        MathKind::Kmeans,
+        ROOT,
+        ChainKey::of(b"key"),
+        format!("tick:7;capture:{}", "e".repeat(64)),
+        7,
+        (job != ROOT).then_some(JOB),
+        manifest,
+    )
+}
+
+/// A chain's first k-means job seeded again after `passed` updates passed
+/// over.
+fn kmeans_reseeded(passed: i64) -> Vec<u8> {
+    let mut m = Manifest::parse(&reseeded(MathKind::Kmeans, 7, Reseed::Parted, None)).unwrap();
+    m.skipped_updates = passed;
+    m.bytes().unwrap()
+}
+
+#[test]
+fn a_kmeans_chain_whose_first_job_completed_a_seed_carries_the_fact_for_its_life() {
+    // Its first job: from its own manifest.
+    assert!(alternatives_unseeded(
+        &kmeans_ctx(ROOT, kmeans_reseeded(1)),
+        None
+    ));
+    assert!(!alternatives_unseeded(
+        &kmeans_ctx(ROOT, kmeans_reseeded(0)),
+        None
+    ));
+    assert!(!alternatives_unseeded(
+        &kmeans_ctx(ROOT, b"not a manifest".to_vec()),
+        None
+    ));
+    // Later jobs: from the result they continued from, whatever their own
+    // manifest says.
+    let carrying = json!({ ALTERNATIVES_UNSEEDED: true });
+    let not = json!({ "chosen_k": 2 });
+    assert!(alternatives_unseeded(
+        &kmeans_ctx(JOB, vec![]),
+        Some(&carrying)
+    ));
+    assert!(!alternatives_unseeded(&kmeans_ctx(JOB, vec![]), Some(&not)));
+    assert!(!alternatives_unseeded(&kmeans_ctx(JOB, vec![]), None));
+    // Never on a PCA result.
+    let pca = reseeded(MathKind::Pca, 7, Reseed::Parted, None);
+    let mut m = Manifest::parse(&pca).unwrap();
+    m.skipped_updates = 1;
+    assert!(!alternatives_unseeded(
+        &ctx(ROOT, 7, m.bytes().unwrap()),
+        None
+    ));
+    assert!(!alternatives_unseeded(
+        &ctx(JOB, 7, vec![]),
+        Some(&carrying)
+    ));
+}
+
+/// A chain's first k-means job's manifest at update `tick`: bound to its PCA
+/// chain's first job when `at_pca_root`, with `class` and `passed` updates
+/// passed over.
+fn kmeans_first(tick: i64, at_pca_root: bool, class: Option<Reseed>, passed: i64) -> Vec<u8> {
+    let mut m = Manifest::parse(&reseeded(MathKind::Kmeans, tick, Reseed::Parted, None)).unwrap();
+    m.reseed = class;
+    m.skipped_updates = passed;
+    m.upstream = Some(JobRef {
+        root_job_id: Uuid::from_u128(0x99).to_string(),
+        job_id: Uuid::from_u128(if at_pca_root { 0x99 } else { 0x98 }).to_string(),
+        output_sha256: "a".repeat(64),
+        math_tick: tick,
+    });
+    m.bytes().unwrap()
+}
+
+/// The classes a manifest can bind, and none, walked by a successor matched
+/// with no wildcard: a class added to `Reseed` does not compile here until it
+/// is given its place, and then the test below classifies its starts.
+fn after(class: Option<Reseed>) -> Option<Option<Reseed>> {
+    match class {
+        None => Some(Some(Reseed::Rebuilt)),
+        Some(Reseed::Rebuilt) => Some(Some(Reseed::Parted)),
+        Some(Reseed::Parted) => None,
+    }
+}
+
+/// What the daemon can be told of the source of Python's updates, walked by
+/// a successor matched with no wildcard: a declaration added to
+/// `FirstUpdate` does not compile here until it is given its place.
+fn declared_after(first: FirstUpdate, tick: i64) -> Option<FirstUpdate> {
+    match first {
+        FirstUpdate::Undeclared => Some(FirstUpdate::FromEmptyAt(tick)),
+        FirstUpdate::FromEmptyAt(_) => None,
+    }
+}
+
+/// Every way a k-means chain's first job can be admitted, by what its
+/// manifest binds (each class or none, updates passed over or not, bound to
+/// its PCA chain's first job or a later one, at the source's first update or
+/// a later one) and by what the daemon was told of the source (nothing, or
+/// that it computes its first update from empty state): 48 starts, and
+/// exactly one is cold, the chain's first job at the first update of a
+/// source declared to compute it from empty state, at its PCA chain's first
+/// job, with no class and nothing passed over. Every other is warm and
+/// carries `reseeded_warm`; with nothing declared, none is cold, at any
+/// update. A start the admission or the due rule gains later binds one of
+/// these, or a field, a class or a declaration `KmeansStart::of` names with
+/// no wildcard, so it cannot be added without being classified.
+#[test]
+fn every_kmeans_start_but_a_declared_cold_one_is_warm() {
+    const FIRST: i64 = 1;
+    let mut seen = 0;
+    let mut cold = vec![];
+    let mut first = Some(FirstUpdate::Undeclared);
+    while let Some(f) = first {
+        let mut class = Some(None);
+        while let Some(c) = class {
+            for passed in [0, 2] {
+                for at_pca_root in [true, false] {
+                    for tick in [FIRST, FIRST + 3] {
+                        let bytes = kmeans_first(tick, at_pca_root, c, passed);
+                        let m = Manifest::parse(&bytes).unwrap();
+                        let start = KmeansStart::of(&m, f);
+                        let want = match (c, passed > 0) {
+                            (_, true) => KmeansStart::AfterAGap,
+                            (Some(Reseed::Parted), false) => KmeansStart::Parted,
+                            (Some(Reseed::Rebuilt), false) => KmeansStart::Rebuilt,
+                            (None, _) if !at_pca_root => KmeansStart::AfterItsPcaChain,
+                            (None, _) if f == FirstUpdate::Undeclared => KmeansStart::Undeclared,
+                            (None, _) if tick != FIRST => KmeansStart::AfterPythonsFirstUpdate,
+                            (None, _) => KmeansStart::Cold,
+                        };
+                        assert_eq!(start, want, "{f:?} {c:?} {passed} {at_pca_root} {tick}");
+                        assert_eq!(kmeans_start::begins_cold(&m, f), !start.is_warm());
+                        let ctx = kmeans_ctx(ROOT, bytes);
+                        assert_eq!(reseeded_warm(&ctx, None, f), start.is_warm(), "{start:?}");
+                        if !start.is_warm() {
+                            cold.push((f, c, passed, at_pca_root, tick));
+                        }
+                        seen += 1;
+                    }
+                }
+            }
+            class = after(c);
+        }
+        first = declared_after(f, FIRST);
+    }
+    assert_eq!(seen, 48);
+    assert_eq!(
+        cold,
+        [(FirstUpdate::FromEmptyAt(FIRST), None, 0, true, FIRST)]
+    );
+    // Nothing declared (production): a chain's first job at update 0, at its
+    // PCA chain's first job, with no class and nothing passed over (the row
+    // a promotion to an empty label numbers 0, whatever Python computed it
+    // from) is warm, and so at every other number: the decision does not
+    // depend on how the updates are numbered.
+    for tick in 0..=5 {
+        let bytes = kmeans_first(tick, true, None, 0);
+        let m = Manifest::parse(&bytes).unwrap();
+        assert_eq!(
+            KmeansStart::of(&m, FirstUpdate::Undeclared),
+            KmeansStart::Undeclared,
+            "{tick}"
+        );
+        assert!(reseeded_warm(
+            &kmeans_ctx(ROOT, bytes),
+            None,
+            FirstUpdate::default()
+        ));
+    }
+    // A source declared with Python's own numbering: its first update is 0.
+    let at_zero = kmeans_first(PYTHON_FIRST_TICK, true, None, 0);
+    let declared = FirstUpdate::FromEmptyAt(PYTHON_FIRST_TICK);
+    assert!(!reseeded_warm(
+        &kmeans_ctx(ROOT, at_zero.clone()),
+        None,
+        declared
+    ));
+    assert!(reseeded_warm(
+        &kmeans_ctx(ROOT, kmeans_first(1, true, None, 0)),
+        None,
+        declared
+    ));
+    // No PCA job bound at all: not known to be at its PCA chain's first job.
+    let mut none = Manifest::parse(&at_zero).unwrap();
+    none.upstream = None;
+    assert_eq!(
+        KmeansStart::of(&none, declared),
+        KmeansStart::AfterItsPcaChain
+    );
+    // A manifest that does not parse is read as warm.
+    assert!(reseeded_warm(
+        &kmeans_ctx(ROOT, b"not a manifest".to_vec()),
+        None,
+        FirstUpdate::FromEmptyAt(FIRST)
+    ));
+}
+
+/// The fact is carried for the chain's life from its first job; later jobs
+/// read it from the result they continued from, whatever their own manifest
+/// says; a PCA result never carries it; and a seed after a gap carries it
+/// beside `alternatives_unseeded`, a warm start that is not one after a gap
+/// never the other fact.
+#[test]
+fn a_warm_kmeans_chain_carries_the_fact_for_its_life() {
+    const DECLARED: FirstUpdate = FirstUpdate::FromEmptyAt(1);
+    let carrying = json!({ RESEEDED_WARM: true });
+    let gap = json!({ ALTERNATIVES_UNSEEDED: true });
+    assert!(reseeded_warm(
+        &kmeans_ctx(JOB, vec![]),
+        Some(&carrying),
+        DECLARED
+    ));
+    assert!(!reseeded_warm(
+        &kmeans_ctx(JOB, vec![]),
+        Some(&gap),
+        DECLARED
+    ));
+    assert!(!reseeded_warm(&kmeans_ctx(JOB, vec![]), None, DECLARED));
+    let pca = reseeded(MathKind::Pca, 7, Reseed::Parted, None);
+    assert!(!reseeded_warm(&ctx(ROOT, 7, pca), None, DECLARED));
+    assert!(!reseeded_warm(
+        &ctx(JOB, 7, vec![]),
+        Some(&carrying),
+        DECLARED
+    ));
+    assert!(reseeded_warm(
+        &kmeans_ctx(ROOT, kmeans_reseeded(1)),
+        None,
+        DECLARED
+    ));
+    assert!(alternatives_unseeded(
+        &kmeans_ctx(ROOT, kmeans_reseeded(1)),
+        None
+    ));
+    assert!(reseeded_warm(
+        &kmeans_ctx(ROOT, kmeans_reseeded(0)),
+        None,
+        DECLARED
+    ));
+    assert!(!alternatives_unseeded(
+        &kmeans_ctx(ROOT, kmeans_reseeded(0)),
+        None
+    ));
+}
+
 fn entry(skipped: i64) -> PastUpdate {
     PastUpdate::of_facts(false, &json!({"skipped_updates": skipped, "in_conv": 30}))
 }
@@ -81,6 +332,10 @@ fn a_chains_first_result_carries_its_own_facts_and_tick() {
             comments_at_root: Some(12),
             in_conv_at_root: Some(40),
             started_from_an_older_update: false,
+            alternatives_unseeded: false,
+            gap_not_found: false,
+            reseeded_warm: false,
+            other_code: false,
             history_incomplete: false,
         }
     );

@@ -165,3 +165,34 @@ Regenerate:
   ... --ticks 10 --restart-at 6 --out vw-restart-documents.json
   ... --ticks 5 --restart-at 2 --out vw-restart2-documents.json
   ... --ticks 10 --restart-at 3 --out vw-restart3-documents.json
+
+The stepped biodiversity documents (for queue-rs/tests/math_observation.rs,
+the tests of an update the math chains pass over): the same script with
+--order production --documents, on the biodiversity export named above,
+with explicit --cuts and --moderation. Both are in the file itself: each
+update's "n_votes_so_far", and "moderation_spec". 105 updates, numbered 0
+to 104 in the tests (the script's tick minus one), in the shape the engine
+gives a conversation whose votes arrive 500 at a time while comments are
+moderated between them: 60 updates take the votes up to a multiple of 500
+(the last to 29,802), less one for each update that follows before the
+next such step; each of the 45 others brings the single next vote and a
+longer moderated-out list. The script gives the engine no update without
+a vote, so that one vote stands where the service would have run an
+update for the moderation alone. The list given at such an update is
+every comment the export's comments file records as moderated out
+(moderated = -1) among the comments below an id that grows with the
+updates; 162 comments at the end. Update 26 is one of the 45: 6,500 votes
+where update 25 had 6,499, the same 138 participants in conversation,
+five more comments moderated out (134, 137, 138, 139, 140, none voted
+on), and 100 base clusters where update 25 had 99. The smoother chooses
+k = 3 at updates 0 to 14 and k = 2 from update 15. Recorded on a local
+x86 build box (x86_64 Linux, Python 3.12.16, numpy 1.26.4, pandas 2.3.3,
+scipy 1.16.3, scikit-learn 1.7.2, one BLAS thread), on delphi/polismath
+as of this folder's commit. No vote is in it.
+  biodiversity-stepped-documents.json
+Regenerate (CUTS: the 105 values of "n_votes_so_far", joined by commas;
+SPEC: the file's "moderation_spec"):
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I make_recorded_witness.py \
+    --delphi delphi --votes-csv <the biodiversity votes.csv> \
+    --order production --documents --cuts "$CUTS" --moderation "$SPEC" \
+    --out biodiversity-stepped-documents.json

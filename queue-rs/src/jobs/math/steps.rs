@@ -13,9 +13,31 @@
 //! upstream job's result (k-means reads the PCA of the same update;
 //! representativeness reads the k-means and, through the k-means run's own
 //! record, the PCA whose order the votes are folded in). Every result is
-//! checked against the output digest the manifest names. The votes up to T
+//! checked against the output digest the manifest names. One first job
+//! reads no seed for its k-means: a k-means chain begun cold
+//! (`kmeans_start::begins_cold`, by the manifest and what the daemon was
+//! told of the source of Python's updates, `JobContext::first_update`: only
+//! at the first update of a source declared to compute it from empty state,
+//! which only the controlled replays declare) computes that update from
+//! nothing, exactly as the library's first update of a conversation does
+//! (`polis_pca_kmeans::state::cold_kmeans`): no groups, no k, the smoother
+//! as at a conversation's start, so its k and groups are its own; its PCA
+//! still starts from the seed. With nothing declared (production) every
+//! k-means chain starts from the seed. The votes up to T
 //! come through the one votes reader (`crate::math::votes`), decoded by the
 //! storage convention; nothing here states a vote's sign.
+//!
+//! **A seed after a gap is stored, not run.** The first PCA and k-means jobs
+//! of a chain seeded again after updates passed over
+//! (`Manifest::completes_a_seed`) store the seed itself as their result:
+//! the document's centre and components over the fold's order, and its base
+//! clusters and grouping at Python's k. Nothing is computed for that update;
+//! the chain's next job computes the next one. The fold keeps the document's
+//! comments as the first of its columns; a comment it appends (a vote at or
+//! below T that committed after Python read) is aligned by comment id:
+//! [`completed_pca`]. A k-means job whose previous result was stored by other
+//! code without the fact `alternatives_unseeded` reads it again from its
+//! chain's first job's own manifest (`store::root_manifest`).
 //!
 //! **Refuses a different multiset of votes.** A late vote with `created`
 //! at or below T can commit between two steps' reads. A k-means or
@@ -43,7 +65,8 @@
 //! **The code identity** ([`code_digest`]): the SHA-256 over the source of
 //! everything that decides a stored byte: the library's computation and
 //! stored forms, polis-contracts' vote module, the votes reader, the
-//! capture, the canonical JSON and this file; and the `serde_json`
+//! capture, the canonical JSON, the k-means start rule (`kmeans_start`)
+//! and this file; and the `serde_json`
 //! dependency line of each Cargo.toml in the steps' build that sets
 //! `float_roundtrip` (this package's, polis-pca-kmeans' and
 //! polis-contracts'): the seed's and the capture's floats are exact only
@@ -56,7 +79,9 @@
 //! neither the toolchain nor the platform can move a bit; a test
 //! (`serde_json_reads_every_float_correctly_rounded`) fails if the feature
 //! is lost. A comment change in a covered file changes the digest.
-use super::admission::{Manifest, Reseed};
+use super::admission::{self, Manifest, Reseed, RootGap};
+use super::kmeans_start;
+use super::observe;
 use super::store::{self, JobContext, Output};
 use super::{MathKind, Read, Step, StepFailure, Steps};
 use crate::math::canonical::canonical_json;
@@ -68,10 +93,10 @@ use crate::math::votes::{
 use polis_pca_kmeans::kmeans::{KmeansInput, Point, kmeans_update, vote_counts_before_moderation};
 use polis_pca_kmeans::repness::{repness, unfold_groups};
 use polis_pca_kmeans::state::{
-    PcaOutput, read_kmeans, read_pca, write_kmeans, write_pca, write_repness,
+    PcaOutput, cold_kmeans, read_kmeans, read_pca, write_kmeans, write_pca, write_repness,
 };
 use polis_pca_kmeans::{
-    Pid, Seed, Tid, first_fold_rows, fold, pca, project, row_order_agrees, seed_from_document,
+    Pca, Pid, Seed, Tid, first_fold_rows, fold, pca, project, row_order_agrees, seed_from_document,
 };
 use postgres::{Client, IsolationLevel};
 use serde::{Deserialize, Serialize};
@@ -83,7 +108,7 @@ use std::sync::OnceLock;
 pub const RUN_SCHEMA: &str = "polis-math.step-run/1";
 
 /// The source the code identity covers, by name, in this order.
-const CODE: [(&str, &[u8]); 17] = [
+const CODE: [(&str, &[u8]); 18] = [
     (
         "polis-pca-kmeans/src/lib.rs",
         include_bytes!("../../../polis-pca-kmeans/src/lib.rs"),
@@ -144,6 +169,10 @@ const CODE: [(&str, &[u8]); 17] = [
     (
         "src/math/canonical.rs",
         include_bytes!("../../math/canonical.rs"),
+    ),
+    (
+        "src/jobs/math/kmeans_start.rs",
+        include_bytes!("kmeans_start.rs"),
     ),
     ("src/jobs/math/steps.rs", include_bytes!("steps.rs")),
 ];
@@ -300,6 +329,29 @@ struct Bound {
     /// A chain's first job after Python's state parted from the chain it
     /// replaces: the class the admission bound (`Manifest::reseed`).
     reseed: Option<Reseed>,
+    /// A chain's first job seeded again after updates passed over
+    /// (`Manifest::completes_a_seed`): the seed is stored as the result.
+    completes: bool,
+    /// k-means: the chain's first job, begun cold (`kmeans_start::begins_cold`:
+    /// at the first update of a source declared to compute it from empty
+    /// state): it computes from nothing, never from the seed.
+    from_empty: bool,
+    /// k-means: the chain's first job completed a seed after updates passed
+    /// over, read from that job's manifest because the result this job
+    /// continues from was stored by other code without the fact.
+    unseeded: bool,
+    /// k-means: whether the chain's PCA root completed a seed after updates
+    /// passed over was not found within the read's bound
+    /// (`RootGap::NotFound`), here or by the result this job continues from:
+    /// read as `unseeded`, never as no gap (`observe::GAP_NOT_FOUND`).
+    gap_not_found: bool,
+    /// PCA and k-means: the chain holds a result of other code since this
+    /// build last seeded it (the result this job continues from is one, or
+    /// carries the fact), or this k-means chain's first job was admitted
+    /// otherwise than this build admits it, or the result this job continues
+    /// from (its previous result or its PCA start) is not at the update right
+    /// before its own (`observe::OTHER_CODE`).
+    other_code: bool,
     /// A PCA chain's first job seeded again: the superseded chain's newest
     /// PCA output (`Manifest::pca_start`), whose components start the
     /// power iteration.
@@ -320,6 +372,58 @@ pub struct MathStep {
 
 fn permanent(code: &str) -> StepFailure {
     StepFailure::permanent(code)
+}
+
+/// A seed after a gap stored as this update's PCA, over `matrix` (the fold
+/// of this update's votes in the seed's order): the document's centre and
+/// components, bit for bit, for every comment the document holds. The fold
+/// keeps those comments as the first of its columns, in the document's
+/// order, and appends any other comment voted on at or below T (a vote that
+/// committed after Python read: Python's update does not hold it). Such a
+/// comment is aligned by its id: its component values are 1.0 (0.0 in a
+/// component that is all zeros), which is what the next update's power
+/// iteration pads a comment added since with (`polis_pca_kmeans::pca`), so
+/// the next update starts from exactly the vectors a chain that held the
+/// document would; and its centre is the column's mean over this matrix, as
+/// this update's PCA gives it (the centre depends on no start vector, and no
+/// later update reads a stored one). A document with no PCA computed yet is
+/// stored as it is: the next update starts cold, as Python's does.
+fn completed_pca(matrix: &polis_pca_kmeans::Matrix, seed: &PcaOutput) -> Result<Pca, StepFailure> {
+    let doc = &seed.pca;
+    let n = seed.order.cols.len();
+    let m = matrix.n_cols();
+    // The fold's own rule (its order keeps the previous one's columns first):
+    // a broken invariant, never a vote.
+    if !matrix.cols().starts_with(&seed.order.cols) {
+        return Err(permanent("math_fold_order_differs"));
+    }
+    if m == n || (doc.center.is_empty() && doc.comps.is_empty()) {
+        return Ok(doc.clone());
+    }
+    let prefix = |values: &[f64]| -> Result<Vec<f64>, StepFailure> {
+        values
+            .get(..n)
+            .map(<[f64]>::to_vec)
+            .ok_or_else(|| permanent("math_seed_refused"))
+    };
+    let own = pca(matrix, &[]).center;
+    let mut center = prefix(&doc.center)?;
+    center.extend(own.iter().skip(n).copied());
+    let comps = doc
+        .comps
+        .iter()
+        .map(|c| {
+            let pad = if c.iter().any(|x| *x != 0.0) {
+                1.0
+            } else {
+                0.0
+            };
+            let mut aligned = prefix(c)?;
+            aligned.resize(m, pad);
+            Ok(aligned)
+        })
+        .collect::<Result<_, StepFailure>>()?;
+    Ok(Pca { center, comps })
 }
 
 /// Aligns a superseded PCA result's components from `from.order.cols` to
@@ -412,6 +516,30 @@ impl MathStep {
         };
         let capture_bytes =
             input(&mut tx, &m.capture.sha256)?.ok_or_else(|| permanent("math_capture_missing"))?;
+        // A k-means chain seeded after updates passed over carries the fact
+        // from result to result (`observe::ALTERNATIVES_UNSEEDED`). A result
+        // stored by other code (another build ran the chain's jobs between
+        // two of this one's) may have dropped it: then it is read again from
+        // the chain's first job's own manifest, which every build leaves as
+        // it is and which stays while the chain does (`store::root_manifest`).
+        let mut unseeded = false;
+        let mut from_empty = false;
+        let mut gap_not_found = false;
+        let mut other_code = false;
+        let root_gap = |tx: &mut postgres::Transaction<'_>, key: &str, root: uuid::Uuid| {
+            admission::root_gap(tx, env, zid, key, root)
+                .map_err(|_| StepFailure::retry("math_reads_failed"))
+        };
+        // The result a job continues from (`previous`, or a PCA chain's
+        // `pca_start`) is at the update right before this job's, or an
+        // update of the conversation lies between that no link of the chain
+        // holds. This build never binds such a link: an update passed over
+        // seeds the chain again, and a seed after a gap binds no start
+        // (`admission`). So another build admitted it, whatever code digest
+        // and skip count the rows carry, and what the chain held at the
+        // update passed over is not known: `other_code`, from this job on.
+        let crosses_a_missing_update =
+            |row: &store::ResultRow| row.order_key < m.capture.math_tick - 1;
         let start = if self.kind == MathKind::Repness {
             Start::Nothing
         } else if let Some(p) = &m.previous {
@@ -422,28 +550,48 @@ impl MathStep {
                 "math_previous_missing",
                 "math_previous_mismatch",
             )?;
+            // Other code's result, or one after it: what that code carried
+            // is not known, until this build seeds the chain again.
+            other_code = row.code_digest != code_digest()
+                || row.facts[observe::OTHER_CODE] == true
+                || crosses_a_missing_update(&row);
+            if self.kind == MathKind::Kmeans {
+                gap_not_found = row.facts[observe::GAP_NOT_FOUND] == true;
+            }
+            if self.kind == MathKind::Kmeans
+                && row.facts[observe::ALTERNATIVES_UNSEEDED] != true
+                && row.code_digest != code_digest()
+            {
+                match root_gap(&mut tx, job.chain_key().as_str(), job.root_job_id())? {
+                    RootGap::Gap { .. } => unseeded = true,
+                    RootGap::NotFound => gap_not_found = true,
+                    RootGap::None => {}
+                }
+            }
             Start::Previous(at, row.output)
         } else if let Some(s) = &m.seed {
             let bytes = input(&mut tx, &s.sha256)?.ok_or_else(|| permanent("math_seed_missing"))?;
             let doc: Value =
                 serde_json::from_slice(&bytes).map_err(|_| permanent("math_seed_refused"))?;
             let seed = seed_from_document(&doc).map_err(|_| permanent("math_seed_refused"))?;
+            from_empty =
+                self.kind == MathKind::Kmeans && kmeans_start::begins_cold(&m, job.first_update());
             Start::Seed(s.sha256.clone(), Box::new(seed))
         } else {
             return Err(permanent("math_manifest_unreadable"));
         };
         let pca_start = match &m.pca_start {
-            Some(p) if self.kind == MathKind::Pca => Some(
-                result(
+            Some(p) if self.kind == MathKind::Pca => {
+                let (row, _) = result(
                     &mut tx,
                     &p.job_id,
                     &p.output_sha256,
                     "math_pca_start_missing",
                     "math_pca_start_mismatch",
-                )?
-                .0
-                .output,
-            ),
+                )?;
+                other_code = other_code || crosses_a_missing_update(&row);
+                Some(row.output)
+            }
             Some(_) => return Err(permanent("math_manifest_mismatch")),
             None => None,
         };
@@ -466,6 +614,28 @@ impl MathStep {
             }
             .ok_or_else(|| permanent("math_upstream_run_missing"))?;
             upstream_votes = Some(record.votes.clone());
+            // A k-means chain's first job admitted after its PCA chain's
+            // first update that does not complete a seed: the admission found
+            // no gap at the PCA root, or did not find the root's admission
+            // within its bound and could not say so (`admission`). The root's
+            // gap is read again here, in this read-only transaction; not
+            // found, the chain's results carry `gap_not_found`, never no gap.
+            // Found, this admission did not complete the seed this build's
+            // would have (another build admitted it): `other_code`. Under
+            // the PCA chain's first job itself, its own facts say whether it
+            // completed a seed after a gap.
+            if self.kind == MathKind::Kmeans && m.previous.is_none() && !m.completes_a_seed() {
+                if row.job_id == row.root_job_id {
+                    let pca_root = observe::PastUpdate::of_facts(true, &row.facts);
+                    other_code = observe::completed_a_seed(&pca_root);
+                } else {
+                    match root_gap(&mut tx, row.chain_key.as_str(), row.root_job_id)? {
+                        RootGap::NotFound => gap_not_found = true,
+                        RootGap::Gap { .. } => other_code = true,
+                        RootGap::None => {}
+                    }
+                }
+            }
             let got = Got {
                 at,
                 output: row.output,
@@ -522,6 +692,11 @@ impl MathStep {
             moderated_out: capture.moderated_out().clone(),
             python_in_conv: capture.in_conv_order().to_vec(),
             reseed: m.reseed,
+            completes: m.completes_a_seed(),
+            from_empty,
+            unseeded,
+            gap_not_found,
+            other_code,
             pca_start,
             votes,
             start,
@@ -553,6 +728,9 @@ impl MathStep {
             "votes": b.votes.identity.rows,
             "skipped_updates": b.skipped_updates,
         });
+        if b.other_code {
+            facts[observe::OTHER_CODE] = json!(true);
+        }
         let stored = |e: polis_pca_kmeans::state::StateError| {
             let _ = e;
             permanent("math_output_refused")
@@ -591,10 +769,16 @@ impl MathStep {
                     Start::Nothing => return Err(permanent("math_manifest_mismatch")),
                 };
                 let matrix = fold(&previous.order, votes, &b.moderated_out);
-                // After a re-seed the iteration starts where Python's did:
-                // from the components the superseded chain last stored,
-                // aligned from that chain's column order to this matrix's.
+                // A seed after a gap is Python's finished result: its centre
+                // and components are stored as they are, over the matrix's
+                // order, and no iteration runs; a comment the document does
+                // not hold is aligned by its id (`completed_pca`).
+                // After any other re-seed the iteration starts where
+                // Python's did: from the components the superseded chain last
+                // stored, aligned from that chain's column order to this
+                // matrix's.
                 let this = match &b.pca_start {
+                    _ if b.completes => completed_pca(&matrix, &previous)?,
                     Some(bytes) => {
                         let from =
                             read_pca(bytes).map_err(|_| permanent("math_pca_start_unreadable"))?;
@@ -628,18 +812,43 @@ impl MathStep {
                     Start::Previous(_, bytes) => {
                         read_kmeans(&bytes).map_err(|_| permanent("math_previous_unreadable"))?
                     }
+                    // A chain begun cold (at the first update of a source
+                    // declared to compute it from empty state) computes it
+                    // from nothing, as Python did: the seed's groups and its
+                    // count of 1 are not read.
                     // After a rebuild Python's smoother starts cold: the
                     // seed counts the stored choice as it does. After a
                     // parting, a pending switch the document cannot show
                     // is lost (polis_pca_kmeans::seed, the module's notes).
                     Start::Seed(_, seed) => match b.reseed {
-                        Some(Reseed::Rebuilt) => seed.after_rebuild().kmeans,
+                        _ if b.from_empty => cold_kmeans(),
+                        Some(Reseed::Rebuilt) if !b.completes => seed.after_rebuild().kmeans,
                         _ => seed.kmeans,
                     },
                     Start::Nothing => return Err(permanent("math_manifest_mismatch")),
                 };
                 if let Some(class) = b.reseed {
                     facts["reseed"] = json!(class.name());
+                }
+                if b.unseeded {
+                    facts[observe::ALTERNATIVES_UNSEEDED] = json!(true);
+                }
+                if b.gap_not_found {
+                    facts[observe::GAP_NOT_FOUND] = json!(true);
+                }
+                // A seed after a gap is Python's finished result: its base
+                // clusters and its grouping at Python's k, stored as they
+                // are; nothing is computed for its update.
+                if b.completes {
+                    facts["chosen_k"] = json!(previous.chosen_k);
+                    facts["in_conv"] = json!(previous.state.in_conv.len());
+                    facts["groups"] = json!(previous.group_clusters.len());
+                    return Ok(Output {
+                        output: write_kmeans(&previous).map_err(stored)?,
+                        input: Some(record.bytes()),
+                        facts,
+                        code_digest: code_digest().into(),
+                    });
                 }
                 let proj: Vec<(Pid, Point)> = matrix
                     .rows()
@@ -869,6 +1078,11 @@ mod tests {
             moderated_out: BTreeSet::new(),
             python_in_conv: (0..6).map(Pid).collect(),
             reseed: Some(Reseed::Rebuilt),
+            completes: false,
+            from_empty: false,
+            unseeded: false,
+            gap_not_found: false,
+            other_code: false,
             pca_start: Some(pca_start),
             votes: test_votes_read(votes),
             start: Start::Seed("b".repeat(64), Box::new(seed)),
@@ -881,6 +1095,139 @@ mod tests {
             Ok(parsed) => Ok(parsed),
             Err(e) => panic!("step output must parse as PcaOutput: {e}"),
         }
+    }
+
+    /// A PCA chain's first job seeded again after two updates passed over,
+    /// from a document over `seed_cols`: what it stored, and the seed.
+    fn completed_pca_step(
+        seed_cols: &[i32],
+        votes: Vec<Vote>,
+    ) -> (Result<PcaOutput, StepFailure>, Seed) {
+        let n = seed_cols.len();
+        let seed_doc = json!({
+            "tids": seed_cols,
+            "pca": {
+                "center": (0..n).map(|i| 0.125 * i as f64 - 0.25).collect::<Vec<_>>(),
+                "comps": [
+                    (0..n).map(|i| 0.5 - 0.0625 * i as f64).collect::<Vec<_>>(),
+                    (0..n).map(|i| if i % 2 == 0 { 0.5 } else { -0.5 }).collect::<Vec<_>>(),
+                ],
+            },
+            "in-conv": [0, 1, 2, 3, 4, 5],
+        });
+        let Ok(seed) = seed_from_document(&seed_doc) else {
+            panic!("the test seed document must parse");
+        };
+        let bound = Bound {
+            manifest_sha256: "a".repeat(64),
+            skipped_updates: 2,
+            moderated_out: BTreeSet::new(),
+            python_in_conv: (0..6).map(Pid).collect(),
+            reseed: Some(Reseed::Parted),
+            completes: true,
+            from_empty: false,
+            unseeded: false,
+            gap_not_found: false,
+            other_code: false,
+            pca_start: None,
+            votes: test_votes_read(votes),
+            start: Start::Seed("b".repeat(64), Box::new(seed.clone())),
+            upstream: None,
+            folded_in: None,
+        };
+        let step = MathStep::new(MathKind::Pca, ReadLimits::default());
+        let got = step.compute(bound).map(|out| match read_pca(&out.output) {
+            Ok(parsed) => parsed,
+            Err(e) => panic!("step output must parse as PcaOutput: {e}"),
+        });
+        (got, seed)
+    }
+
+    #[test]
+    fn a_seed_completed_after_a_gap_stores_the_documents_pca_as_it_is() {
+        let (got, seed) = completed_pca_step(&[2, 3, 0, 1], matrix_votes(false));
+        let Ok(got) = got else {
+            panic!("a completed seed must be stored");
+        };
+        // The document's centre and components, bit for bit: no iteration ran.
+        assert_eq!(got.pca, seed.pca.pca);
+        assert_eq!(comp_bits(&got.pca.comps), comp_bits(&seed.pca.pca.comps));
+        // Over the fold's order: the document's columns, and every row.
+        assert_eq!(got.order.cols, vec![Tid(2), Tid(3), Tid(0), Tid(1)]);
+        assert_eq!(got.order.rows, (0..6).map(Pid).collect::<Vec<_>>());
+    }
+
+    /// A vote at or below T on a comment Python's update does not hold
+    /// (committed after Python read): the seed is still stored, the
+    /// document's values bit for bit for its comments, the new comment
+    /// aligned by its id, and the next update's PCA from it is bit for bit
+    /// the one from the document's own components.
+    #[test]
+    fn a_seed_completed_after_a_gap_aligns_a_comment_the_document_does_not_hold() {
+        let (got, seed) = completed_pca_step(&[2, 3, 0, 1], matrix_votes(true));
+        let Ok(got) = got else {
+            panic!("a completed seed with a comment the document lacks must be stored");
+        };
+        let doc = &seed.pca.pca;
+        assert_eq!(got.order.cols, vec![Tid(2), Tid(3), Tid(0), Tid(1), Tid(4)]);
+        assert_eq!(got.pca.center[..4], doc.center[..]);
+        assert_eq!(
+            comp_bits(
+                &got.pca
+                    .comps
+                    .iter()
+                    .map(|c| c[..4].to_vec())
+                    .collect::<Vec<_>>()
+            ),
+            comp_bits(&doc.comps)
+        );
+        assert!(got.pca.comps.iter().all(|c| c[4] == 1.0));
+        // The new comment's centre is this matrix's column mean.
+        let matrix = fold(&got.order, &matrix_votes(true), &BTreeSet::new());
+        assert_eq!(got.pca.center[4], pca(&matrix, &[]).center[4]);
+        // The next update: one more vote on a comment new to both.
+        let mut next = matrix_votes(true);
+        next.push(Vote {
+            pid: Pid(0),
+            tid: Tid(9),
+            choice: VoteChoice::Agree,
+            created: 1_000,
+        });
+        let next = fold(&got.order, &next, &BTreeSet::new());
+        let from_stored = pca(&next, &got.pca.comps);
+        let from_document = pca(&next, &doc.comps);
+        assert_eq!(from_stored, from_document);
+        assert_eq!(
+            comp_bits(&from_stored.comps),
+            comp_bits(&from_document.comps)
+        );
+        // A component of zeros stays zeros, so the next update starts cold
+        // from it as from the document's.
+        let zeros = PcaOutput {
+            pca: Pca {
+                center: doc.center.clone(),
+                comps: vec![vec![0.0; 4], doc.comps[1].clone()],
+            },
+            order: seed.pca.order.clone(),
+        };
+        let wide = fold(&got.order, &matrix_votes(true), &BTreeSet::new());
+        let Ok(aligned) = completed_pca(&wide, &zeros) else {
+            panic!("aligned");
+        };
+        assert_eq!(aligned.comps[0], vec![0.0; 5]);
+        assert_eq!(
+            pca(&next, &aligned.comps).comps,
+            pca(&next, &zeros.pca.comps).comps
+        );
+        // Nothing computed yet: stored as it is.
+        let empty = PcaOutput {
+            pca: Pca {
+                center: vec![],
+                comps: vec![],
+            },
+            order: seed.pca.order.clone(),
+        };
+        assert_eq!(completed_pca(&wide, &empty), Ok(empty.pca));
     }
 
     fn comp_bits(comps: &[Vec<f64>]) -> Vec<Vec<u64>> {

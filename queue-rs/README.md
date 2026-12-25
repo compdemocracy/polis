@@ -264,6 +264,38 @@ of:
 - `agrees_at_seed`: the same at a chain's first update, where most of it was
   given: the chain had just started from Python's document of that same update.
   It is not evidence that the engines agree;
+- `seed`: nothing differs at a seed completed after Python updates the chain
+  passed over: there the PCA and k-means results are Python's document of that
+  update, stored intact, so their being equal is a copy. The chain computes from
+  the next update on, with no window; its k-means lines all name
+  `alternatives_unseeded` (the groupings of the k not chosen and the smoother's
+  count are not in a document), which explains k, the groups and what follows
+  from them and nothing else, so a `differs` in any other field there is
+  judged, whatever other reason holds. On such a chain no line says `agrees`:
+  where nothing differs it says `agrees_in_part` (judged: the fields no reason
+  in `window_reasons` covers were compared and equal, the others were not
+  judged), or `equal_unjudged` (not judged) when a reason covers every field
+  compared. k, the groups and their centres are judged only on a k-means
+  chain that started cold: at the first update of a source the math job
+  daemon was told computes it directly from empty state (only the controlled
+  replays declare it; in production nothing is declared, so no chain is cold,
+  since a row numbered 0 may hold a promoted computation from restored
+  state), bound to its PCA chain's first job, no reseed. Every other start (a
+  first chain from a source not so declared, a first chain begun later, a chain seeded again as parted
+  or rebuilt or because its history was not whole, a k-means chain begun after
+  its PCA chain's first update) names `alternatives_unseeded` on every k-means
+  line too, from its own fact `reseeded_warm`: its seed is Python's document
+  of a running state, which lacks the same two things; it re-ran its own
+  update, so the window after it is as before. Two more reasons are read exactly so, and only for k, the groups
+  and their centres, when the chain cannot prove it has no gap behind it:
+  `gap_not_found` (a k-means chain started after its PCA chain's first update,
+  whose PCA root's admission was not found within the bounded read of it, never
+  read as no gap) and `other_code` (a result compared, or one the chain
+  descends from since this build last seeded it, was stored by other code, or a
+  k-means chain's first job was admitted otherwise than this build admits it,
+  or a PCA or k-means job continued from a result with a missing update after
+  it, whatever its code digest and skip count, until this build seeds the
+  chain again);
 - `differs_in_window`: something differs and `window_reasons` explains each
   difference: the chain was seeded, or seeded again, at most four updates ago;
   its row order was not Python's; it passed over Python updates; and so on. A
@@ -377,8 +409,14 @@ mode's loop on every pass). Only the conversations listed in `POLIS_JOBS_MATH_CO
 or unset: none, never all), under the served label `POLIS_JOBS_MATH_ENV`.
 One read-only snapshot over stored rows decides what is due: PCA when
 `math_main.math_tick` is above the chain's newest admitted or refused tick
-and its newest job has succeeded (so a surge leaves one job in flight and
-the job records how many updates it skipped); a dead or cancelled newest job
+and its newest job has succeeded (so a surge leaves one job in flight; the
+chain then has no job for the updates in between, and since Python's k-means
+starts each update from the one before, the admission of the next update
+supersedes the chain as parted and starts a new one from that update's seed
+instead of going on, for a k-means chain that would pass over an update as
+for a PCA chain; that first job stores Python's document of its update as its
+result, computing nothing for it, and the chain computes from the next update);
+a dead or cancelled newest job
 stops the chain and the next tick starts a new one from that update's seed;
 a lower tick supersedes the chain. k-means and representativeness follow the
 newest result under the active upstream chain's root, and their chain keys

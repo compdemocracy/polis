@@ -221,6 +221,226 @@ fn a_chains_first_update_agrees_at_seed_and_is_not_judged() {
     );
 }
 
+/// A k-means chain seeded again as parted with no update passed over, from
+/// Python's document of a warm state (`reseeded_warm`): every line names
+/// `alternatives_unseeded`, in the window and past it, beside the window's
+/// own reasons, which cover what they covered before, by either chain's
+/// facts (unlike after a gap). Past the window k and the groups are not
+/// judged; the PCA is.
+#[test]
+fn a_kmeans_chain_seeded_again_from_pythons_warm_state_leaves_k_unjudged_for_its_life() {
+    let of = |pca: &ChainPast, kmeans: &ChainPast| -> Vec<&'static str> {
+        reasons(pca, kmeans).keys().map(|r| r.name()).collect()
+    };
+    let parted = |age: usize| {
+        with(age, |u| {
+            u.root = true;
+            u.reseed = Some(Reseed::Parted);
+        })
+    };
+    let warm = |past: ChainPast| ChainPast {
+        reseeded_warm: true,
+        ..past
+    };
+    for age in 0..=WINDOW {
+        assert_eq!(
+            of(&parted(age), &warm(parted(age))),
+            ["reseeded_parted", "alternatives_unseeded"],
+            "{age}"
+        );
+        // The PCA chain's reasons still cover the k-means fields they did.
+        let row_order = with(age, |u| u.row_order_differs = true);
+        assert_eq!(
+            reasons(&row_order, &warm(quiet()))[&Reason::RowOrder],
+            reasons(&row_order, &quiet())[&Reason::RowOrder],
+            "{age}"
+        );
+        assert_eq!(
+            reasons(&parted(age), &warm(quiet()))[&Reason::ReseededParted],
+            reasons(&parted(age), &quiet())[&Reason::ReseededParted],
+            "{age}"
+        );
+    }
+    assert_eq!(of(&quiet(), &warm(quiet())), ["alternatives_unseeded"]);
+    // Without the fact, the window is all there is (the build before this).
+    assert_eq!(of(&quiet(), &quiet()), Vec::<&str>::new());
+
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (j.verdict(), j.is_judged())
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    assert_eq!(
+        verdict(same, quiet(), warm(quiet())),
+        ("agrees_in_part", true)
+    );
+    assert_eq!(
+        verdict(groups, quiet(), warm(quiet())),
+        ("differs_in_window", false)
+    );
+    assert_eq!(verdict(center, quiet(), warm(quiet())), ("differs", true));
+    // The same chain read as the build before this read it.
+    assert_eq!(verdict(groups, quiet(), quiet()), ("differs", true));
+}
+
+/// A seed completed after updates passed over (its first entry: the root, a
+/// class, updates passed over): at its own update the reasons are those of a
+/// seed, and a line where nothing differs says `seed`; once it is not the
+/// newest entry it explains nothing. `alternatives_unseeded` on the k-means
+/// chain holds on every update and explains k, the groups and what follows
+/// from them; a `differs` it does not explain stays judged, agreement is not.
+#[test]
+fn a_seed_completed_after_a_gap_is_a_seed_at_its_update_and_no_window_after_it() {
+    let of = |pca: &ChainPast, kmeans: &ChainPast| -> Vec<&'static str> {
+        reasons(pca, kmeans).keys().map(|r| r.name()).collect()
+    };
+    let completed = |age: usize, since: i64| ChainPast {
+        updates_since_seed: since,
+        ..with(age, |u| {
+            u.root = true;
+            u.reseed = Some(Reseed::Parted);
+            u.skipped = 1;
+        })
+    };
+    assert!(completed_a_seed(&completed(0, 0).recent[0]));
+    let unseeded = |past: ChainPast| ChainPast {
+        alternatives_unseeded: true,
+        ..past
+    };
+    // At its own update: the seed's reasons, and the k-means chain's own.
+    assert_eq!(
+        of(&completed(0, 0), &unseeded(completed(0, 0))),
+        [
+            "reseeded_parted",
+            "skipped_updates",
+            "alternatives_unseeded"
+        ]
+    );
+    // After it: only the k-means chain's, for as long as the chain lives.
+    for age in 1..=WINDOW {
+        let since = age as i64;
+        assert_eq!(
+            of(&completed(age, since), &unseeded(completed(age, since))),
+            ["alternatives_unseeded"],
+            "{age}"
+        );
+    }
+    assert_eq!(of(&quiet(), &unseeded(quiet())), ["alternatives_unseeded"]);
+    // A seed with no update passed over still has its window.
+    let ordinary = with(2, |u| {
+        u.root = true;
+        u.reseed = Some(Reseed::Parted);
+    });
+    assert!(!completed_a_seed(&ordinary.recent[2]));
+    assert_eq!(of(&ordinary, &quiet()), ["reseeded_parted"]);
+
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (j.verdict(), j.is_judged())
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    // The seed's own line: a copy, never an agreement.
+    assert_eq!(
+        verdict(same, completed(0, 0), unseeded(completed(0, 0))),
+        ("seed", false)
+    );
+    assert_eq!(
+        verdict(center, completed(0, 0), unseeded(completed(0, 0))),
+        ("differs", false)
+    );
+    // The k-means chain alone completed a seed: its line says so too.
+    assert_eq!(
+        verdict(same, quiet(), unseeded(completed(0, 0))),
+        ("seed", false)
+    );
+    // An ordinary first update still agrees at seed.
+    let first = ChainPast {
+        updates_since_seed: 0,
+        recent: vec![PastUpdate {
+            root: true,
+            ..PastUpdate::default()
+        }],
+        ..quiet()
+    };
+    assert_eq!(
+        verdict(same, first.clone(), first),
+        ("agrees_at_seed", false)
+    );
+    // After it: what the groups explain is not judged; the PCA is.
+    let next = || completed(1, 1);
+    assert_eq!(
+        verdict(groups, next(), unseeded(next())),
+        ("differs_in_window", false)
+    );
+    assert_eq!(verdict(center, next(), unseeded(next())), ("differs", true));
+    // Nothing differs: never `agrees` for the k and groups it did not
+    // judge; the rest was judged equal (the build before this said
+    // `agrees`, judged 0).
+    assert_eq!(
+        verdict(same, next(), unseeded(next())),
+        ("agrees_in_part", true)
+    );
+    // A reason covering every field compared: nothing judged, and the word
+    // says so.
+    let d = fixture::document();
+    let mut j = judge(&material_with(&d, next(), unseeded(next()))).unwrap();
+    let every: BTreeSet<Field> = Field::ALL.into_iter().collect();
+    j.reasons.insert(Reason::HistoryIncomplete, every.clone());
+    assert!(j.judged_fields().is_empty());
+    assert_eq!((j.verdict(), j.is_judged()), ("equal_unjudged", false));
+    j.reasons.remove(&Reason::HistoryIncomplete);
+    assert_eq!(
+        j.judged_fields(),
+        every
+            .into_iter()
+            .filter(|f| ![Field::K, Field::Groups, Field::GroupCenters].contains(f))
+            .collect()
+    );
+    // Without a gap an agreement past the seed with no reason is `agrees`,
+    // as before, and with one it is `agrees`, not judged, as before.
+    assert_eq!(verdict(same, next(), next()), ("agrees", true));
+    let window = with(1, |u| u.row_order_differs = true);
+    assert_eq!(verdict(same, window, next()), ("agrees", false));
+    // No reason beside it takes the line's judgment away: a centre no
+    // reason explains is judged with the PCA chain's row order in its
+    // window, and with its older seed (the build before this left such a
+    // centre unjudged).
+    let window = with(1, |u| u.row_order_differs = true);
+    assert_eq!(verdict(center, window, unseeded(next())), ("differs", true));
+    let older_seed = with(3, |u| u.root = true);
+    assert_eq!(
+        verdict(center, older_seed.clone(), unseeded(next())),
+        ("differs", true)
+    );
+    // The PCA chain's older seed covers its own components, never the
+    // k-means fields of a chain seeded after a gap: a base cluster's centre
+    // apart, with the components equal, is judged `differs`.
+    assert_eq!(
+        reasons(&older_seed, &unseeded(next()))[&Reason::Seeded],
+        BTreeSet::from([Field::PcaComps])
+    );
+    let base_centre: fn(&mut Value) = |d| d["base-clusters"]["x"][0] = json!(99.0);
+    assert_eq!(
+        verdict(base_centre, older_seed.clone(), unseeded(next())),
+        ("differs", true)
+    );
+    // Without a gap the older seed still covers them, as before.
+    assert_eq!(
+        verdict(base_centre, older_seed, next()),
+        ("differs_in_window", false)
+    );
+    // Without the reason, a chain past its seed is judged as before.
+    assert_eq!(verdict(groups, next(), next()), ("differs", true));
+}
+
 /// Python's in-conversation set one participant short (and so its clusters),
 /// with one update passed over long ago or just now: excused only when the
 /// conversation was small at the chain's first update.
@@ -779,13 +999,19 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
     };
 
     // A pre-admitted root starts whole; representativeness carries no history.
-    let pre_root = store::carried_facts(&mk_ctx(MathKind::Pca, root, root, 1), None, json!({}));
+    let pre_root = store::carried_facts(
+        &mk_ctx(MathKind::Pca, root, root, 1),
+        None,
+        json!({}),
+        carried::FirstUpdate::Undeclared,
+    );
     assert_eq!(pre_root.new_mark, None);
     assert!(Stored::of(&pre_root.facts).is_whole());
     let rep = store::carried_facts(
         &mk_ctx(MathKind::Repness, cont, root, 2),
         Some(&json!({})),
         json!({"ok": true}),
+        carried::FirstUpdate::Undeclared,
     );
     assert_eq!(rep.new_mark, None);
     assert_eq!(rep.facts, json!({"ok": true}));
@@ -797,6 +1023,7 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
         &mk_ctx(MathKind::Pca, cont, root, 2),
         Some(&json!({"comments": 10})),
         json!({"skipped_updates": 0, "in_conv": 30}),
+        carried::FirstUpdate::Undeclared,
     );
     assert_eq!(first.new_mark, Some(Incomplete::NotCarried));
     let mut prev_facts = first.facts;
@@ -805,6 +1032,7 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
             &mk_ctx(MathKind::Pca, cont, root, tick),
             Some(&prev_facts),
             json!({"skipped_updates": 0, "in_conv": 30}),
+            carried::FirstUpdate::Undeclared,
         );
         assert_eq!(
             next.new_mark, None,
@@ -872,6 +1100,7 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
         &mk_ctx(MathKind::Pca, new_root, new_root, 11),
         Some(&prev_facts),
         json!({"comments": 12, "in_conv": 30}),
+        carried::FirstUpdate::Undeclared,
     );
     assert_eq!(reseed.new_mark, None);
     let mut c: Carried = serde_json::from_value(reseed.facts[carried::KEY].clone()).unwrap();
@@ -886,6 +1115,7 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
             ),
             Some(&json!({carried::KEY: serde_json::to_value(&c).unwrap()})),
             json!({"skipped_updates": 0, "in_conv": 30}),
+            carried::FirstUpdate::Undeclared,
         );
         assert_eq!(next.new_mark, None);
         c = Stored::of(&next.facts).present().unwrap();
@@ -900,4 +1130,115 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
     assert_eq!(v["skipped_since_seed"], 0);
     assert_eq!(v["window_reasons"], "none");
     assert_eq!(v["judged"], 1);
+}
+
+/// A k-means chain whose PCA root's gap was not found within the read's
+/// bound (`gap_not_found`) is read exactly as one seeded after a gap
+/// (`alternatives_unseeded`), under its own reason: k, the groups and their
+/// centres unjudged on every line, the PCA chain's reasons covering no
+/// k-means field, a difference nothing explains judged, and never `agrees`.
+#[test]
+fn a_gap_not_found_is_read_as_a_gap_never_as_none() {
+    let next = || ChainPast {
+        updates_since_seed: 1,
+        ..with(1, |u| {
+            u.root = true;
+            u.reseed = Some(Reseed::Parted);
+            u.skipped = 1;
+        })
+    };
+    let not_found = |past: ChainPast| ChainPast {
+        gap_not_found: true,
+        ..past
+    };
+    let unseeded = |past: ChainPast| ChainPast {
+        alternatives_unseeded: true,
+        ..past
+    };
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (j.verdict(), j.is_judged(), j.reasons)
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    let base_centre: fn(&mut Value) = |d| d["base-clusters"]["x"][0] = json!(99.0);
+    for change in [same, center, groups, base_centre] {
+        let (gap_word, gap_judged, gap_reasons) = verdict(change, next(), unseeded(next()));
+        let (word, judged, reasons) = verdict(change, next(), not_found(next()));
+        assert_eq!((word, judged), (gap_word, gap_judged));
+        assert_eq!(
+            reasons[&Reason::GapNotFound],
+            gap_reasons[&Reason::AlternativesUnseeded]
+        );
+        assert!(!reasons.contains_key(&Reason::AlternativesUnseeded));
+        assert_ne!(word, "agrees");
+    }
+    assert_eq!(
+        reasons(&next(), &not_found(next()))[&Reason::GapNotFound],
+        BTreeSet::from([Field::K, Field::Groups, Field::GroupCenters])
+    );
+    let older_seed = with(3, |u| u.root = true);
+    assert_eq!(
+        reasons(&older_seed, &not_found(next()))[&Reason::Seeded],
+        BTreeSet::from([Field::PcaComps])
+    );
+    let (word, judged, _) = verdict(same, next(), not_found(next()));
+    assert_eq!((word, judged), ("agrees_in_part", true));
+}
+
+/// A result of other code, or one carrying the fact `other_code`, makes
+/// the line hold the reason `other_code`: k, the groups and their centres
+/// unjudged, read as after a gap, never `agrees`; the PCA judged. A result
+/// of this build's own code with no such fact holds nothing new.
+#[test]
+fn a_chain_other_code_wrote_to_leaves_k_unjudged_and_this_builds_own_does_not() {
+    let mut own = row(vec![]);
+    own.code_digest = crate::jobs::math::steps::code_digest().into();
+    assert!(!chain_past(&own, own.order_key).other_code);
+    let mut other = own.clone();
+    other.code_digest = "0".repeat(64);
+    assert!(chain_past(&other, other.order_key).other_code);
+    let mut marked = own.clone();
+    marked.facts[OTHER_CODE] = json!(true);
+    assert!(chain_past(&marked, marked.order_key).other_code);
+
+    let next = || ChainPast {
+        updates_since_seed: 1,
+        ..with(1, |u| {
+            u.root = true;
+            u.reseed = Some(Reseed::Parted);
+            u.skipped = 1;
+        })
+    };
+    let other = |past: ChainPast| ChainPast {
+        other_code: true,
+        ..past
+    };
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (j.verdict(), j.is_judged(), j.reasons)
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    for (pca, kmeans) in [(other(next()), next()), (next(), other(next()))] {
+        let (word, judged, reasons) = verdict(same, pca.clone(), kmeans.clone());
+        assert_eq!((word, judged), ("agrees_in_part", true));
+        assert_eq!(
+            reasons[&Reason::OtherCode],
+            BTreeSet::from([Field::K, Field::Groups, Field::GroupCenters])
+        );
+        let (word, judged, _) = verdict(center, pca.clone(), kmeans.clone());
+        assert_eq!((word, judged), ("differs", true));
+        let (word, _, _) = verdict(groups, pca, kmeans);
+        assert_ne!(word, "agrees");
+    }
+    let (word, judged, reasons) = verdict(same, next(), next());
+    assert!(!reasons.contains_key(&Reason::OtherCode));
+    assert_eq!((word, judged), ("agrees", true));
 }

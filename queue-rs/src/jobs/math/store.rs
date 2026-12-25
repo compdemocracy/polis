@@ -15,7 +15,8 @@
 //! the finish begins only after it returns. These tables are read by no
 //! vote, comment or next-comment request.
 use super::MathKind;
-use super::observe::carried;
+use super::kmeans_start::FirstUpdate;
+use super::observe::{self, carried};
 use crate::jobs::sha256_hex;
 use anyhow::{Result, anyhow, bail, ensure};
 use postgres::{Client, GenericClient, IsolationLevel, error::SqlState};
@@ -454,6 +455,72 @@ pub fn admission_for_source(
         &[&env, &root, &source_id],
     )?;
     row.as_ref().map(admission_of).transpose()
+}
+
+/// The most admission frames [`root_manifest`] reads; more, and the root's
+/// manifest is not found (`admission::RootGap::NotFound`), which is never
+/// read as a root with no gap. The read stays bounded: at the bound it is one
+/// statement on `math_job_inputs` returning at most 10,001 bodies of at most
+/// 4 KiB each (an admission frame is a few hundred bytes), in a transaction
+/// that already exists, only on the rare paths that read it.
+pub const ROOT_FRAMES_READ: i64 = 10_000;
+
+/// The admission manifest of a chain's first job, read back from what stays
+/// as long as the chain does: keep-one retention keeps an active chain's
+/// root job, and the input sweep keeps every input an admission still names
+/// (its frame and the manifest the frame names). So the root's admission
+/// row, the conversation's admission frames (each at most 4 KiB, told by
+/// their first bytes) and the one frame of `chain_key` and the root's source
+/// with no previous job, and the manifest it names. None when one of them is
+/// not there, or when two roots of the key share the source and their frames
+/// name different manifests: not known, never guessed. Reads
+/// `math_job_admissions` and `math_job_inputs` only, nothing a vote, a
+/// comment or a next-comment request uses.
+pub fn root_manifest(
+    c: &mut impl GenericClient,
+    env: &str,
+    zid: i32,
+    chain_key: &str,
+    root: Uuid,
+) -> Result<Option<Vec<u8>>> {
+    let Some(a) = admission(c, env, root)? else {
+        return Ok(None);
+    };
+    if a.root_job_id != root || a.previous_job_id.is_some() || a.zid != zid {
+        return Ok(None);
+    }
+    let prefix = format!("{{\"schema\":\"{ADMISSION_SCHEMA}\"");
+    let rows = c.query(
+        "SELECT body FROM public.math_job_inputs WHERE env=$1 AND zid=$2 \
+         AND CASE WHEN octet_length(body) <= 4096 \
+              THEN substring(body FROM 1 FOR octet_length(convert_to($3::text,'UTF8'))) \
+                   = convert_to($3::text,'UTF8') \
+              ELSE false END \
+         LIMIT $4",
+        &[&env, &zid, &prefix, &(ROOT_FRAMES_READ + 1)],
+    )?;
+    if i64::try_from(rows.len()).unwrap_or(i64::MAX) > ROOT_FRAMES_READ {
+        return Ok(None);
+    }
+    let mut named = std::collections::BTreeSet::new();
+    for row in &rows {
+        let body: Vec<u8> = row.try_get(0)?;
+        let Ok(frame) = serde_json::from_slice::<AdmissionFrame>(&body) else {
+            continue;
+        };
+        if frame.schema == ADMISSION_SCHEMA
+            && frame.chain_key == chain_key
+            && frame.source_id == a.source_id
+            && frame.previous_job_id.is_none()
+        {
+            named.insert(frame.manifest_sha256);
+        }
+    }
+    let mut named = named.into_iter();
+    let (Some(digest), None) = (named.next(), named.next()) else {
+        return Ok(None);
+    };
+    Ok(input(c, env, zid, &digest)?.filter(|body| sha256_hex(body) == digest))
 }
 
 /// The newest job of a chain: the one no other job names as its previous.
@@ -1232,6 +1299,7 @@ impl Lease {
 ///         manifest: vec![],
 ///         config_sha256: String::new(),
 ///         input_sha256: String::new(),
+///         first_update: Default::default(),
 ///     }
 /// }
 /// ```
@@ -1251,6 +1319,12 @@ pub struct JobContext {
     manifest: Vec<u8>,
     config_sha256: String,
     input_sha256: String,
+    /// What the daemon that claimed the job was told of the source of
+    /// Python's updates (`Worker::declare_first_update_from_empty`; nothing,
+    /// unless a controlled replay declares it). Not stored and not read from
+    /// the database: the k-means step and the finish read it to tell a chain
+    /// begun cold (`kmeans_start::begins_cold`).
+    first_update: FirstUpdate,
 }
 
 impl JobContext {
@@ -1294,6 +1368,21 @@ impl JobContext {
         &self.manifest
     }
 
+    /// What the daemon that claimed the job was told of the source of
+    /// Python's updates.
+    pub fn first_update(&self) -> FirstUpdate {
+        self.first_update
+    }
+
+    /// The same context, as a daemon told `first` of the source of Python's
+    /// updates claims it (`Worker::declare_first_update_from_empty`).
+    pub(crate) fn told_first_update(self, first: FirstUpdate) -> Self {
+        Self {
+            first_update: first,
+            ..self
+        }
+    }
+
     /// Unit-test fixture constructor inside this crate only. Carries blank
     /// admission digests so it can never pass [`finish`].
     #[cfg(test)]
@@ -1323,6 +1412,7 @@ impl JobContext {
             manifest,
             config_sha256: String::new(),
             input_sha256: String::new(),
+            first_update: FirstUpdate::Undeclared,
         }
     }
 }
@@ -1376,6 +1466,7 @@ pub fn job_context(db: &mut Client, lease: &Lease) -> Result<Option<JobContext>>
         manifest,
         config_sha256: lease.config_sha256.clone(),
         input_sha256: lease.input_sha256.clone(),
+        first_update: FirstUpdate::Undeclared,
     }))
 }
 
@@ -1717,13 +1808,25 @@ pub fn carries(kind: MathKind) -> bool {
 }
 
 /// A PCA or k-means step's facts with the chain's history for the comparison
-/// with Python added under its key (`observe::carried`), and the mark it
+/// with Python added under its key (`observe::carried`), and for a k-means
+/// result of a chain whose first job completed a seed after updates passed
+/// over, `observe::ALTERNATIVES_UNSEEDED` (`carried::alternatives_unseeded`;
+/// the step sets it itself when it read it again from the chain's first
+/// manifest, `steps`), and for a k-means result of a chain whose first job
+/// did not begin cold (with `first` what the daemon was told of the source
+/// of Python's updates, `kmeans_start::begins_cold`), `observe::RESEEDED_WARM`
+/// (`carried::reseeded_warm`), and the mark it
 /// carries when that mark is new; any other kind's as they are. `previous` is
 /// the facts of the result the job continued from, as its step bound them
 /// ([`keeping_the_bound`]); none for a chain's first job. In memory: no
 /// statement, never a failure. The steps' facts themselves are kept as they
 /// were given.
-pub fn carried_facts(ctx: &JobContext, previous: Option<&Value>, facts: Value) -> CarriedFacts {
+pub fn carried_facts(
+    ctx: &JobContext,
+    previous: Option<&Value>,
+    facts: Value,
+    first: FirstUpdate,
+) -> CarriedFacts {
     if !carries(ctx.kind) || !facts.is_object() {
         return CarriedFacts {
             facts,
@@ -1731,9 +1834,17 @@ pub fn carried_facts(ctx: &JobContext, previous: Option<&Value>, facts: Value) -
         };
     }
     let (history, new_mark) = carried::build(ctx, previous, &facts);
+    let unseeded = carried::alternatives_unseeded(ctx, previous);
+    let warm = carried::reseeded_warm(ctx, previous, first);
     let mut facts = facts;
     if let (Some(object), Ok(value)) = (facts.as_object_mut(), serde_json::to_value(&history)) {
         object.insert(carried::KEY.to_owned(), value);
+        if unseeded {
+            object.insert(observe::ALTERNATIVES_UNSEEDED.to_owned(), Value::Bool(true));
+        }
+        if warm {
+            object.insert(observe::RESEEDED_WARM.to_owned(), Value::Bool(true));
+        }
     }
     CarriedFacts { facts, new_mark }
 }

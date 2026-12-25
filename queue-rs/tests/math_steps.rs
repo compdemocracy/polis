@@ -34,7 +34,10 @@ use polis_queue_adapter::{
             self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
             admission::RESEED,
             due::MathSettings,
-            observe::carried::{self, Carried},
+            observe::{
+                self,
+                carried::{self, Carried},
+            },
             steps::{MathStep, RunRecord, code_digest},
             store::{self, JobContext, Lease, Output},
         },
@@ -548,9 +551,22 @@ fn a_rerun_of_each_job_gives_equal_stored_bytes() {
         assert_eq!(again.output, stored.output, "{}", kind.name());
         // The stored facts are the step's, byte for byte, beside the chain's
         // history for the comparison with Python (a PCA or k-means result
-        // only), which the first result of a chain carries from its own facts.
+        // only), which the first result of a chain carries from its own facts,
+        // and, on the k-means result, the fact that its chain did not begin
+        // cold (nothing is declared here of the source of Python's updates,
+        // so no chain begins cold).
         let mut facts = stored.facts.clone();
         let carried = facts.as_object_mut().unwrap().remove(carried::KEY);
+        let warm = facts
+            .as_object_mut()
+            .unwrap()
+            .remove(observe::RESEEDED_WARM);
+        assert_eq!(
+            warm,
+            (kind == MathKind::Kmeans).then_some(Value::Bool(true)),
+            "{}",
+            kind.name()
+        );
         assert_eq!(again.facts, facts, "{}", kind.name());
         match kind {
             MathKind::Pca | MathKind::Kmeans => {
