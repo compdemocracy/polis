@@ -7,6 +7,7 @@ import { populateUserStore } from './actions'
 import { isAuthReady } from './util/net'
 import { UserProvider } from './util/auth'
 import { Polis2AccessProvider } from './util/polis2Access'
+import { POLIS2_SIGNUP_PATH, polis2Signup } from './util/polis2Signup'
 
 import { Routes, Route, Navigate } from 'react-router'
 
@@ -30,6 +31,7 @@ import ConversationAdminContainer from './components/conversation-admin/index'
 import Conversations from './components/conversations-and-account/Conversations'
 import Account from './components/conversations-and-account/Account'
 import Integrate from './components/conversations-and-account/Integrate'
+import Polis2Signup from './components/conversations-and-account/Polis2Signup'
 
 import MainLayout from './components/MainLayout'
 import About from './components/About'
@@ -158,6 +160,9 @@ const App = () => {
               <Route path="/home/about" element={<About />} />
               <Route path="/m/:conversation_id/*" element={<ConversationAdminContainer />} />
               <Route path="/ops/*" element={<Ops />} />
+              {polis2Signup() ? (
+                <Route path={POLIS2_SIGNUP_PATH} element={<Polis2Signup />} />
+              ) : null}
             </Route>
           </Routes>
         </Polis2AccessProvider>

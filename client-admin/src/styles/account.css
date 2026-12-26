@@ -15,6 +15,10 @@
   margin-bottom: 26px;
 }
 
+.admin-account.account-polis2 p + p {
+  margin-top: 16px;
+}
+
 /* Account details */
 
 .admin-account .account-greeting {

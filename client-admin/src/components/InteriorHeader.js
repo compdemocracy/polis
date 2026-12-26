@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import PropTypes from 'prop-types'
 import { Link, matchPath, useLocation } from 'react-router'
 import Logomark from './framework/Logomark'
+import { POLIS2_SIGNUP_PATH, polis2Signup } from '../util/polis2Signup'
 // import DonationBanner from './conversation-admin/DonationBanner'
 
 const conversationsLink = {
@@ -17,6 +18,8 @@ const siteLinks = [
 ]
 
 const opsLink = { to: '/ops', label: 'Operations', paths: ['/ops/*'] }
+
+const polis2Link = { to: POLIS2_SIGNUP_PATH, label: 'Polis 2', paths: [POLIS2_SIGNUP_PATH] }
 
 const AccountMenu = ({ links }) => {
   const menuRef = useRef(null)
@@ -76,7 +79,11 @@ AccountMenu.propTypes = {
 const InteriorHeader = ({ children, ops = false }) => {
   const { pathname } = useLocation()
   const isDashboard = Boolean(matchPath('/m/:conversation_id/*', pathname))
-  const secondaryLinks = ops ? [...siteLinks, opsLink] : siteLinks
+  const secondaryLinks = [
+    ...siteLinks,
+    ...(polis2Signup() ? [polis2Link] : []),
+    ...(ops ? [opsLink] : [])
+  ]
 
   const isCurrent = (paths) => paths.some((path) => matchPath(path, pathname))
 
@@ -90,7 +97,7 @@ const InteriorHeader = ({ children, ops = false }) => {
             <span className="shell-mark" aria-hidden="true">
               <Logomark fill="currentColor" />
             </span>
-            pol.is
+            Polis
           </Link>
           <div className="shell-links">
             {isDashboard ? (
