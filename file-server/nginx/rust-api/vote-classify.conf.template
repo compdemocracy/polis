@@ -26,9 +26,9 @@ server {
         proxy_pass_header X-Accel-Redirect;
         resolver_timeout 10ms;
         proxy_set_header Connection close;
-        proxy_connect_timeout 10ms;
-        proxy_send_timeout 10ms;
-        proxy_read_timeout 10ms;
+        proxy_connect_timeout 50ms;
+        proxy_send_timeout 50ms;
+        proxy_read_timeout 50ms;
         proxy_buffering off;
         client_body_buffer_size 64k;
     }

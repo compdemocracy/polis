@@ -1,0 +1,22 @@
+A container runtime's inspection of a container the runner created with its
+defaults (no scratch), before it was started, and of the image it was
+created from, in the shape the runtime reports on Linux (Docker Engine, API
+1.54 and 1.57). Generated from real inspections with every host-specific
+value replaced by a placeholder, which the tests fill in:
+
+  @ID@          the id create printed (64 hex digits)
+  @HOSTNAME@    its first 12 digits
+  @NAME@        the container's name
+  @SOURCE@      the request directory
+  @PROGRAM@     the program's path in the image
+  @IMAGE@       the image as the runner names it
+  @IMAGE_ID@    the image's id
+  @CREATED@     when the runtime made it (the tests that run the runner's
+                binary use a time after any of their runs)
+
+Every field here is one the runner knows, and every one is compared in
+src/isolation.rs: exactly, or with a value derived from what the runner
+knows. The same inspection with the baseline's id and name stands for the
+baseline (a container made with the same settings and no request): the
+fields read from it are the same here as the container's. A field that is
+not here and not there is refused.

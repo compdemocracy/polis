@@ -447,7 +447,7 @@ describe('Topic report page', () => {
 
   it('keeps every unclustered comment through sorting, opening and resizing', () => {
     withFixture('biodiversity.report')
-    cy.visit(`${PAGE}/unclustered`)
+    cy.visit(`${PAGE}/unclustered_comments`)
     drawn()
     cy.get('h1').should('contain.text', '29 of 154')
     cy.get('[data-dot]').should('have.length', 29)
@@ -486,7 +486,7 @@ describe('Topic report page', () => {
       doc.topics = []
       answerWith({ statusCode: 200, body: doc })
     })
-    cy.visit(`${PAGE}/unclustered/`)
+    cy.visit(`${PAGE}/unclustered_comments/`)
     drawn()
     cy.get('[data-row="0"] .im').should('have.text', '30 of 157').and('have.css', 'color', 'rgb(21, 24, 29)')
     cy.get('[data-row="0"] .im b').should('have.text', '30').and('have.css', 'color', 'rgb(109, 40, 217)')

@@ -1,0 +1,46 @@
+name: production compile set
+
+# The production Rust builds from only what the images copy: the three
+# default cargo commands of the Delphi image's stage polis-jobs and the API
+# image's stage build, run from a copy of queue-rs and the VERSION files
+# alone (ci/local/production-compile-set.sh, make check-production-compile-set).
+# A workflow of its own, so that the files only this check reads (the root
+# ignore file, the Delphi Dockerfile, the VERSION files) start this job and
+# none of the queue-rs workflow's jobs.
+on:
+  pull_request:
+    paths: &paths
+      # What the check copies, pins or reads.
+      - 'queue-rs/**'
+      - 'VERSION'
+      - 'VERSION_STABLE_COMMIT'
+      - '.dockerignore'
+      - 'delphi/Dockerfile'
+      # The script and the make target that run it.
+      - 'ci/local/production-compile-set.sh'
+      - 'ci/local/runtime.sh'
+      - 'Makefile'
+      - '.github/workflows/production-compile-set.yml'
+  push:
+    branches: [edge, stable]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-compile-set-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  production-compile-set:
+    name: production Rust builds from queue-rs and the VERSION files alone
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run production compile set check
+        run: make check-production-compile-set

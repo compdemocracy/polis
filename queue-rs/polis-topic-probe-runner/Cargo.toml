@@ -1,0 +1,41 @@
+[package]
+name = "polis-topic-probe-runner"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "Runs the topic comparison program on one request directory in a container of its own, with no network and hard limits, checks the one line it prints, and writes that line or a fixed not_compared reason. No production package depends on it and no image builds it."
+
+# The runner's binary and the library it is made of. It reads one file of the
+# request directory (the request's identity), drives the container runtime's
+# command line, and writes one line to standard output. It has no database
+# client and reads no connection string: its only dependencies are serde and
+# serde_json.
+#
+# Beside it, the probe's caller (src/bin/caller.rs): it owns the directory
+# the reader and the runner share, starts the reader (the only one given the
+# database settings) and then the runner for each request, and removes that
+# directory on every exit. Built from the same library and nothing else.
+
+[lib]
+name = "polis_topic_probe_runner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "polis-topic-probe-runner"
+path = "src/main.rs"
+
+[[bin]]
+name = "polis-topic-probe-caller"
+path = "src/bin/caller.rs"
+
+[dependencies]
+# The duplicate-rejecting JSON reader is a serde visitor.
+serde = "1"
+# The request's identity, the program's line and the runtime's inspection.
+serde_json = "1"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

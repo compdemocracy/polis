@@ -1,0 +1,23 @@
+Generated fixture: the topic comparison's interface, one recorded exchange.
+
+The same bytes are committed in two places, and a test on each side reads them:
+the jobs daemon's package (queue-rs/tests/fixtures/topic_compare/contract/) and
+the comparison program's (math-rs/polis-topic-compare/tests/fixtures/contract/).
+
+- step-lines.txt: the delphi_step/1 lines a Python topic run printed to its
+  standard output, as the daemon stores them for the attempt (the umap step's
+  n_comments, the evoc step's n_trees). Generated in that format.
+- request.json: topic-compare-request.json as the daemon writes it for that
+  attempt (its exact bytes, no newline), from those lines and the digests of
+  the files it verified.
+- line.json: the one line the program prints for that request on the
+  directory it describes (its exact bytes, with the newline), which the
+  daemon relays under "observation".
+
+The directory is a recorded public run (biodiversity's first 300 comments,
+Python at seed 1) whose manifest names seed 42, so the Rust's own map and
+layers are not Python's to the bit and the verdict is "measured".
+
+Never edit these by hand. To make them again after a change to the interface,
+run the program's ignored test print_the_contract (tests/contract.rs) and
+copy its two lines; then update the SHA-256 constants in both tests.

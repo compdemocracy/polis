@@ -18,13 +18,14 @@ test("the address names the report and what to show of it", () => {
   }
   const links = addresses("r2abc");
   assert.equal(links.report, "/report_polis2_beta/r2abc");
-  assert.equal(links.unclustered, "/report_polis2_beta/r2abc/unclustered");
+  assert.equal(links.unclustered, "/report_polis2_beta/r2abc/unclustered_comments");
   for (const id of ["r2abc", "2abc"]) {
     for (const slash of ["", "/"]) {
       assert.deepEqual(fromAddress(addresses(id).unclustered + slash), { reportId: id, view: "unclustered", topic: null });
     }
   }
   assert.equal(fromAddress(links.unclustered + "/extra").view, "report");
+  assert.equal(fromAddress("/report_polis2_beta/r2abc/unclustered").view, "report");
   assert.equal(links.how, "/report_polis2_beta/r2abc/how");
   assert.equal(links.statement("1_2"), "/report_polis2_beta/r2abc/statement/1_2");
   assert.equal(fromAddress(links.statement("1_2")).topic, "1_2");

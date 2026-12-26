@@ -396,6 +396,10 @@ check-polis-routing-equation: ## Run the routing equation crate's checks
 check-polis-pca-kmeans: ## Run the vote matrix, PCA and k-means crate's checks
 	@bash ci/local/polis-pca-kmeans.sh
 
+.PHONY: check-production-compile-set
+check-production-compile-set: ## Build the Delphi and API images' Rust binaries from a copy of only what those images copy (queue-rs and the VERSION files; not the migration image)
+	@bash ci/local/production-compile-set.sh
+
 .PHONY: check-polis-routing-draw
 check-polis-routing-draw: ## Run the routing draw crate's checks (the draw over given weights)
 	@bash ci/local/polis-routing-draw.sh
@@ -403,6 +407,14 @@ check-polis-routing-draw: ## Run the routing draw crate's checks (the draw over 
 .PHONY: check-polis-learning-draw
 check-polis-learning-draw: ## Run the learning draw crate's checks
 	@bash ci/local/polis-learning-draw.sh
+
+.PHONY: check-topic-probe-reader
+check-topic-probe-reader: ## Run the topic comparison probe reader's checks (needs POLIS_JOBS_TEST_DATABASE_URL)
+	@bash ci/local/topic-probe-reader.sh
+
+.PHONY: check-topic-comparison
+check-topic-comparison: ## Run the topic comparison probe's checks, reader and runner and both together (needs POLIS_JOBS_TEST_DATABASE_URL and POLIS_TOPIC_PROBE_RUNTIME)
+	@bash ci/local/topic-comparison.sh
 
 .PHONY: check-polis-routing-plan
 check-polis-routing-plan: ## Run the routing plan crate's checks (the frames adapter)
