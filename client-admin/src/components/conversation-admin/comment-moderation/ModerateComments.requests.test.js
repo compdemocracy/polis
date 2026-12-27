@@ -234,6 +234,17 @@ describe('Moderate: PUT /api/v3/comments', () => {
     expectSent([{ ...r, mod: -1 }], [PUT, ...readsAt(50, 0)])
   })
 
+  it('Accepted: metadata on the only row sends is_meta true, once', async () => {
+    const r = row(5, { mod: 1 })
+    queues[1] = page([r])
+    renderAt('/m/convA/comments/accepted')
+    await settle()
+    net.clear()
+    fireEvent.click(within(rowOf('Made-up comment 5')).getByRole('checkbox'))
+    await settle()
+    expectSent([{ ...r, is_meta: true }], [PUT, ...readsAt(50, 0)])
+  })
+
   it('Accepted: metadata sends is_meta, both ways', async () => {
     const off = row(5, { mod: 1 })
     const on = row(6, { mod: 1, is_meta: true })
