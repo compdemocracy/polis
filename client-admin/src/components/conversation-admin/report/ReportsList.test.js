@@ -263,10 +263,10 @@ describe('ReportsList', () => {
     renderWithProviders(<ReportsList />, { store })
 
     await waitFor(() => {
-      expect(screen.getByText('Create report url')).toBeInTheDocument()
+      expect(screen.getByText('Create report link')).toBeInTheDocument()
     })
 
-    const createButton = screen.getByText('Create report url')
+    const createButton = screen.getByText('Create report link')
     fireEvent.click(createButton)
 
     await waitFor(() => {
