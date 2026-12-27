@@ -489,3 +489,53 @@ describe('ConversationConfig: the Topics Enabled checkbox follows the server ans
     expect(screen.queryByTestId('checkbox-topics_enabled')).not.toBeInTheDocument()
   })
 })
+
+describe('ConversationConfig: Retry after equal edits', () => {
+  beforeEach(() => {
+    jest.clearAllMocks()
+    const actual = jest.requireActual('../../actions')
+    actions.handleConversationDataUpdate.mockImplementation(actual.handleConversationDataUpdate)
+    actions.optimisticConversationDataUpdateOnTyping.mockImplementation(
+      actual.optimisticConversationDataUpdateOnTyping
+    )
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it.each(['topic', 'description'])(
+    'shows and retries the latest %s draft after A, B, A with the last save refused',
+    async (field) => {
+      const store = createMockStore({ pending: [], drafts: {}, saveErrors: {} })
+      const saved = store.getState().conversationData
+      let finishFirst
+      const put = jest
+        .spyOn(PolisNet, 'polisPut')
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finishFirst = resolve
+          })
+        )
+        .mockResolvedValueOnce({ ...saved, [field]: 'B' })
+        .mockRejectedValueOnce({ status: 503 })
+        .mockResolvedValueOnce({ ...saved, [field]: 'A' })
+      renderWithProviders(<ConversationConfig />, { store })
+      const input = screen.getByTestId(field)
+      for (const value of ['A', 'B', 'A']) {
+        fireEvent.change(input, { target: { value } })
+        fireEvent.blur(input)
+      }
+      expect(put).toHaveBeenCalledTimes(1)
+      await act(async () => finishFirst({ ...saved, [field]: 'A' }))
+      const retry = await screen.findByRole('button', { name: `Retry saving ${field}` })
+      expect(put).toHaveBeenCalledTimes(3)
+      expect(screen.getByTestId(field)).toHaveValue('A')
+      fireEvent.click(retry)
+      await waitFor(() => expect(put).toHaveBeenCalledTimes(4))
+      expect(put.mock.calls[3][1][field]).toBe('A')
+      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Up to date'))
+      expect(screen.getByTestId(field)).toHaveValue('A')
+    }
+  )
+})

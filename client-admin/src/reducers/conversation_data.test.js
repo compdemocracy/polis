@@ -162,6 +162,68 @@ describe('Conversation requests', () => {
     }
   })
 
+  it('keeps a queued switch and the close warning after leaving the conversation', async () => {
+    const closing = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }))
+    const initial = { conversation_id: 'one', topic: 'Before', is_active: true }
+    PolisNet.polisGet.mockResolvedValueOnce(initial)
+    await load('one')
+    let finishTopic
+    PolisNet.polisPut
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishTopic = resolve
+        })
+      )
+      .mockResolvedValueOnce({ ...initial, topic: 'After', is_active: false })
+    expect(closing()).toBe(true)
+    const topic = save('topic', 'After')
+    const closed = save('is_active', false)
+    // Choosing All conversations unmounts the conversation and resets its store.
+    store.dispatch(resetMetadataStore())
+    const closedWhileQueued = closing()
+    finishTopic({ ...initial, topic: 'After' })
+    await Promise.all([topic, closed])
+    expect(closedWhileQueued).toBe(false)
+    expect(PolisNet.polisPut).toHaveBeenCalledTimes(2)
+    expect(PolisNet.polisPut.mock.calls[1][1]).toMatchObject({
+      conversation_id: 'one',
+      is_active: false
+    })
+    expect(closing()).toBe(true)
+  })
+
+  it.each(['topic', 'description'])(
+    'keeps the latest %s draft through an older equal save and retries it',
+    async (field) => {
+      const initial = { conversation_id: 'one', [field]: 'Before' }
+      PolisNet.polisGet.mockResolvedValueOnce(initial)
+      await load('one')
+      let finishFirst
+      PolisNet.polisPut
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finishFirst = resolve
+          })
+        )
+        .mockResolvedValueOnce({ ...initial, [field]: 'B' })
+        .mockRejectedValueOnce({ status: 503 })
+        .mockResolvedValueOnce({ ...initial, [field]: 'A' })
+      const saves = []
+      for (const value of ['A', 'B', 'A']) {
+        edit(field, value)
+        saves.push(save(field, value))
+      }
+      finishFirst({ ...initial, [field]: 'A' })
+      await Promise.all(saves)
+      expect(current()[field]).toBe('A')
+      expect(current().drafts).toEqual({ [field]: 'A' })
+      expect(current().saveErrors[field]).toEqual({ status: 503 })
+      await save(field, current()[field])
+      expect(PolisNet.polisPut.mock.calls[3][1][field]).toBe('A')
+      expect(current()).toMatchObject({ [field]: 'A', drafts: {}, saveErrors: {}, error: null })
+    }
+  )
+
   it('keeps a late save from replacing a different conversation', async () => {
     let finishSave
     PolisNet.polisGet
