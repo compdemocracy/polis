@@ -1,1 +1,241 @@
-/* Area 5, Invites and Participants: Participants. Filled by that area's builder. */
+/* Area 5, Invites and Participants: Participants. */
+.admin-people {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-people .admin-title h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--size-page);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+.admin-people .people-intro {
+  margin-top: 18px;
+}
+
+/* Settings: only the checkbox changes a setting; the words beside it are plain text. */
+.people-settings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 32px;
+  margin-top: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.people-setting {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 0;
+}
+
+.people-setting-box {
+  flex: none;
+}
+
+.people-setting-box input {
+  width: 18px;
+  height: 18px;
+  margin: 3px 0 0;
+  accent-color: var(--ink);
+}
+
+.people-setting-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.people-setting-name {
+  display: block;
+  font-size: var(--size-body);
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.admin-people .people-setting-note {
+  display: block;
+  color: var(--muted);
+  font-size: var(--size-small);
+  line-height: 1.45;
+}
+
+.admin-people .people-setting-error {
+  margin-top: 4px;
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--polis);
+  color: var(--ink);
+}
+
+.people-setting-box input:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* The tabs and the open list's actions share a line when they fit. Everything
+   else in the list takes a full line of its own. */
+.people-lists {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 16px;
+  margin-top: 18px;
+}
+
+.people-lists > * {
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
+.people-lists > .people-tabs {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 0 26px;
+  margin-inline-end: auto;
+}
+
+.people-lists > .people-actions {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-block: 4px;
+}
+
+.people-tab {
+  min-height: 44px;
+  padding: 10px 0 7px;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--size-body);
+  font-weight: 450;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.people-tab:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.people-tab-current {
+  border-bottom-color: var(--polis);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.people-tab:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.admin-people .people-message {
+  margin-top: 18px;
+}
+
+.admin-people .people-empty {
+  margin-top: 14px;
+  padding-block: 18px;
+  border-top: 1px solid var(--ink);
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+/* Lists */
+.people-table {
+  width: 100%;
+  margin-top: 14px;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: var(--size-body);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+
+.people-table th,
+.people-table td {
+  padding: 11px 0;
+  border-bottom: 1px solid var(--rule);
+  font-weight: 400;
+  text-align: end;
+  vertical-align: baseline;
+}
+
+.people-table thead th {
+  padding-block: 8px;
+  border-color: var(--ink);
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+.people-table tbody tr:hover {
+  background: var(--pale);
+}
+
+.people-table .people-pid {
+  width: 5.5rem;
+  padding-inline-end: 2rem;
+  color: var(--muted);
+}
+
+.people-table .people-pid-none {
+  font-style: italic;
+}
+
+.people-table .people-xid {
+  text-align: start;
+}
+
+.people-table td.people-xid {
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums slashed-zero;
+  hyphens: none;
+  word-break: break-all;
+}
+
+.people-table .people-votes {
+  width: 6rem;
+  padding-inline-start: 1rem;
+}
+
+@media (max-width: 600px) {
+  .people-settings {
+    grid-template-columns: minmax(0, 1fr);
+    padding-bottom: 8px;
+  }
+
+  .people-lists {
+    margin-top: 10px;
+  }
+
+  .people-lists > .people-tabs {
+    column-gap: 18px;
+  }
+
+  .people-lists > .people-actions {
+    padding-block: 10px 0;
+  }
+
+  .people-actions .admin-button {
+    min-height: 44px;
+  }
+
+  .people-table .people-pid {
+    width: 4rem;
+    padding-inline-end: 0.75rem;
+  }
+
+  .people-table .people-votes {
+    width: 3.75rem;
+    padding-inline-start: 0.625rem;
+  }
+}

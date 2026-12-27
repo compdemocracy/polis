@@ -1,4 +1,4 @@
-import { Box, Text, Button, Flex, Heading } from 'theme-ui'
+import { Box, Text } from 'theme-ui'
 import { useState, useRef, useCallback } from 'react'
 import PropTypes from 'prop-types'
 
@@ -188,84 +188,29 @@ const UploadXidsModal = ({ isOpen, onClose, onUpload, conversationId }) => {
   }
 
   return (
-    <Box
-      sx={{
-        position: 'fixed',
-        top: 0,
-        left: 0,
-        right: 0,
-        bottom: 0,
-        backgroundColor: 'rgba(0, 0, 0, 0.5)',
-        zIndex: 1000,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        p: [3]
-      }}
-      onClick={handleClose}>
-      <Box
-        sx={{
-          backgroundColor: 'background',
-          borderRadius: 2,
-          boxShadow: '0 4px 6px rgba(0, 0, 0, 0.1)',
-          maxWidth: '600px',
-          width: '100%',
-          maxHeight: '90vh',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden'
-        }}
-        onClick={(e) => e.stopPropagation()}>
+    <Box className="xids-overlay" onClick={handleClose}>
+      <Box className="xids-panel" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
-        <Flex
-          sx={{
-            p: [3],
-            borderBottom: '1px solid',
-            borderColor: 'lightGray',
-            justifyContent: 'space-between',
-            alignItems: 'center'
-          }}>
-          <Heading
-            as="h3"
-            sx={{
-              fontSize: [3],
-              lineHeight: 'body',
-              m: 0
-            }}>
-            Upload XIDs
-          </Heading>
-          <Button variant="outline" size="small" onClick={handleClose}>
+        <div className="xids-header">
+          <h3>Upload XIDs</h3>
+          <button className="admin-button xids-close" aria-label="Close" onClick={handleClose}>
             ✕
-          </Button>
-        </Flex>
+          </button>
+        </div>
 
         {/* Content */}
-        <Box sx={{ p: [3], overflow: 'auto', flex: 1 }}>
-          <Text sx={{ mb: [3], color: 'text', fontSize: [1] }}>
+        <div className="xids-body">
+          <p className="admin-muted">
             Upload a file or paste a list of XIDs to allow. Supports CSV files (with or without
             headers) and plain text files (one XID per line).
-          </Text>
+          </p>
 
           {/* Drop zone */}
           <Box
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
-            sx={{
-              border: '2px dashed',
-              borderColor: isDragging ? 'primary' : 'mediumGray',
-              borderRadius: 2,
-              p: [3],
-              mb: [3],
-              backgroundColor: isDragging ? 'lightGray' : 'background',
-              textAlign: 'center',
-              cursor: 'pointer',
-              transition: 'all 0.2s',
-              '&:hover': {
-                borderColor: 'primary',
-                backgroundColor: 'lightGray'
-              }
-            }}
+            className={isDragging ? 'xids-drop xids-drop-over' : 'xids-drop'}
             onClick={() => fileInputRef.current?.click()}>
             <input
               ref={fileInputRef}
@@ -275,98 +220,61 @@ const UploadXidsModal = ({ isOpen, onClose, onUpload, conversationId }) => {
               style={{ display: 'none' }}
             />
             {isProcessing ? (
-              <Text sx={{ color: 'mediumGray' }}>Processing file...</Text>
+              <span className="xids-drop-note">Processing file...</span>
             ) : (
               <>
-                <Text sx={{ mb: [2], color: 'text', fontSize: [1] }}>
+                <span className="xids-drop-text">
                   {isDragging ? 'Drop file here' : 'Click to browse or drag and drop file here'}
-                </Text>
-                <Text sx={{ color: 'mediumGray', fontSize: [0] }}>Supports CSV and text files</Text>
+                </span>
+                <span className="xids-drop-note">Supports CSV and text files</span>
               </>
             )}
           </Box>
 
           {/* Text input */}
-          <Box sx={{ mb: [3] }}>
-            <Text
-              as="label"
-              sx={{
-                display: 'block',
-                mb: [2],
-                fontWeight: 'bold',
-                fontSize: [1]
-              }}>
+          <div className="xids-field">
+            <Text as="label" className="xids-label">
               Allowed XIDs
             </Text>
-            <Box
-              as="textarea"
+            <textarea
               ref={textareaRef}
+              className="admin-input xids-text"
               value={xidsText}
               onChange={(e) => setXidsText(e.target.value)}
               placeholder="Paste XIDs here, one per line, or upload a file above"
-              sx={{
-                fontFamily: 'mono',
-                fontSize: [1],
-                width: '100%',
-                minHeight: '300px',
-                maxHeight: '400px',
-                resize: 'vertical',
-                padding: [2],
-                borderRadius: 2,
-                border: '1px solid',
-                borderColor: 'mediumGray',
-                backgroundColor: 'background'
-              }}
             />
-          </Box>
+          </div>
 
           {/* Replace all checkbox */}
-          <Flex sx={{ alignItems: 'flex-start', mb: [2] }}>
-            <Box sx={{ flexShrink: 0, position: 'relative', top: -0.5 }}>
+          <div className="xids-replace">
+            <div className="xids-replace-box">
               <input
                 type="checkbox"
                 id="replaceAll"
                 checked={replaceAll}
                 onChange={(e) => setReplaceAll(e.target.checked)}
               />
-            </Box>
-            <Box
-              sx={{
-                ml: [2],
-                flex: '1 1 auto',
-                maxWidth: ['100%', '100%', '35em'],
-                wordWrap: 'break-word',
-                overflowWrap: 'break-word'
-              }}>
-              <Text
-                as="label"
-                htmlFor="replaceAll"
-                sx={{
-                  cursor: 'pointer',
-                  fontSize: [1]
-                }}>
+            </div>
+            <div className="xids-replace-text">
+              <Text as="label" htmlFor="replaceAll" className="xids-replace-label">
                 Replace all existing XIDs
               </Text>
-            </Box>
-          </Flex>
-        </Box>
+            </div>
+          </div>
+        </div>
 
         {/* Footer */}
-        <Flex
-          sx={{
-            p: [3],
-            borderTop: '1px solid',
-            borderColor: 'lightGray',
-            justifyContent: 'flex-end',
-            gap: [2]
-          }}>
-          <Button variant="outline" onClick={handleClose}>
+        <div className="xids-footer">
+          <button className="admin-button" onClick={handleClose}>
             Cancel
-          </Button>
-          <Button onClick={handleUpload} disabled={!xidsText.trim()}>
+          </button>
+          <button
+            className="admin-button admin-primary"
+            onClick={handleUpload}
+            disabled={!xidsText.trim()}>
             Upload XIDs
-          </Button>
-        </Flex>
+          </button>
+        </div>
       </Box>
     </Box>
   )

@@ -1,1 +1,170 @@
-/* Area 5, Invites and Participants: the XID tables and upload. Filled by that area's builder. */
+/* Area 5, Invites and Participants: the XID upload. The overlay and its exits are edge's:
+   the overlay, the close button and Cancel close it; there is no busy state. */
+.xids-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(21, 24, 29, 0.5);
+}
+
+.xids-overlay .xids-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 600px;
+  max-height: 90vh;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--ground);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.xids-header,
+.xids-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px;
+}
+
+.xids-header {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--rule);
+}
+
+.xids-header h3 {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--size-heading);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+}
+
+.xids-close {
+  flex: none;
+  width: 42px;
+  padding: 0;
+}
+
+.xids-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 20px 24px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.xids-body .xids-drop {
+  display: grid;
+  gap: 4px;
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px dashed var(--form-border);
+  border-radius: 3px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.xids-body .xids-drop:hover,
+.xids-body .xids-drop-over {
+  border-color: var(--ink);
+  background: var(--pale);
+}
+
+.xids-body .xids-drop-over {
+  border-style: solid;
+}
+
+.xids-drop-text {
+  font-size: var(--size-small);
+}
+
+.xids-drop-note {
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+.xids-field {
+  margin-top: 20px;
+}
+
+.xids-field .xids-label {
+  display: block;
+  font-size: var(--size-body);
+  font-weight: 600;
+}
+
+.xids-field .xids-text {
+  display: block;
+  width: 100%;
+  min-height: 200px;
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+/* The checkbox and its words sit apart; only the checkbox and the words themselves toggle it. */
+.xids-replace {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.xids-replace-box {
+  flex: none;
+}
+
+.xids-replace-box input {
+  width: 18px;
+  height: 18px;
+  margin: 3px 0 0;
+  accent-color: var(--ink);
+}
+
+.xids-replace-box input:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.xids-replace-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 35em;
+}
+
+.xids-replace-text .xids-replace-label {
+  font-size: var(--size-small);
+  line-height: 24px;
+  cursor: pointer;
+}
+
+.xids-footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  border-top: 1px solid var(--rule);
+}
+
+@media (max-width: 550px) {
+  .xids-overlay {
+    padding: 8px;
+  }
+
+  .xids-header,
+  .xids-footer {
+    padding: 12px 16px;
+  }
+
+  .xids-body {
+    padding: 16px;
+  }
+}

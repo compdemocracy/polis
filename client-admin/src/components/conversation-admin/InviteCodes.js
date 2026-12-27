@@ -1,4 +1,3 @@
-import { Heading, Box, Text, Button, Select } from 'theme-ui'
 import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router'
 
@@ -166,181 +165,100 @@ const InviteCodes = () => {
   }
 
   return (
-    <Box>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        Invite Codes
-      </Heading>
+    <div className="admin-codes">
+      <div className="admin-title">
+        <h3>Invite Codes</h3>
+      </div>
 
       {!enabled ? (
-        <Text>
+        <p className="codes-message">
           Invite Tree is not enabled. To use this feature, enable Invite Tree in the Conversation
           Configure options.
-        </Text>
+        </p>
       ) : (
         <>
-          <Box
-            sx={{
-              mb: [3],
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: [2]
-            }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
+          <div className="codes-context">
+            <p className="admin-muted">
               These are the invite codes for the owner of this conversation.
-            </Text>
-            <Button
+            </p>
+            <button
+              className="admin-button"
               onClick={handleDownloadCsv}
-              variant="outline"
-              disabled={!conversationId || downloadLoading}
-              sx={{ fontSize: [1] }}>
+              disabled={!conversationId || downloadLoading}>
               {downloadLoading ? 'Preparing…' : 'Download CSV'}
-            </Button>
-          </Box>
+            </button>
+          </div>
 
           {/* Filters */}
-          <Box sx={{ mb: [3], p: [3], bg: 'lightGray', borderRadius: 2 }}>
-            <Text sx={{ fontWeight: 'bold', mb: [2] }}>Filters</Text>
-            <Box sx={{ display: 'flex', gap: [3], alignItems: 'end', flexWrap: 'wrap' }}>
-              <Box>
-                <Text sx={{ display: 'block', mb: [1], fontSize: [1] }}>Wave</Text>
-                <Select
+          <div className="codes-tools">
+            <span className="codes-tools-title">Filters</span>
+            <div className="codes-filters">
+              <div className="codes-filter">
+                <span className="codes-caption">Wave</span>
+                <select
+                  className="admin-input"
                   value={waveFilter}
-                  onChange={(e) => setWaveFilter(e.target.value)}
-                  sx={{ minWidth: '120px' }}>
+                  onChange={(e) => setWaveFilter(e.target.value)}>
                   <option value="">All waves</option>
                   {availableWaves.map((wave) => (
                     <option key={wave.id} value={wave.id}>
                       Wave {wave.wave}
                     </option>
                   ))}
-                </Select>
-              </Box>
+                </select>
+              </div>
 
-              <Box>
-                <Text sx={{ display: 'block', mb: [1], fontSize: [1] }}>Status</Text>
-                <Select
+              <div className="codes-filter">
+                <span className="codes-caption">Status</span>
+                <select
+                  className="admin-input"
                   value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
-                  sx={{ minWidth: '140px' }}>
+                  onChange={(e) => setStatusFilter(e.target.value)}>
                   <option value="">All statuses</option>
                   <option value="0">Unused</option>
                   <option value="1">Used</option>
                   <option value="2">Revoked</option>
                   <option value="3">Expired</option>
-                </Select>
-              </Box>
+                </select>
+              </div>
 
               {(waveFilter || statusFilter !== '') && (
-                <Button variant="outline" onClick={handleClearFilters} sx={{ fontSize: [1] }}>
+                <button className="admin-link codes-clear" onClick={handleClearFilters}>
                   Clear Filters
-                </Button>
+                </button>
               )}
-            </Box>
-          </Box>
+            </div>
+          </div>
 
           {loading ? (
             <Spinner />
           ) : error ? (
-            <Text sx={{ color: 'error' }}>{String(error)}</Text>
+            <p className="admin-error codes-message">{String(error)}</p>
           ) : invites.length > 0 ? (
-            <Box>
-              <Text sx={{ mb: [2], fontWeight: 'bold' }}>
+            <div>
+              <p className="codes-count">
                 {pagination?.total
                   ? `Found ${pagination.total} invite code${pagination.total !== 1 ? 's' : ''}:`
                   : `Found ${invites.length} invite code${invites.length !== 1 ? 's' : ''}:`}
-              </Text>
-              <Box as="table" sx={{ width: '100%', borderCollapse: 'collapse' }}>
+              </p>
+              <table className="codes-table" aria-label="Invite codes">
                 <thead>
                   <tr>
-                    <th
-                      sx={{
-                        textAlign: 'left',
-                        borderBottom: '1px solid',
-                        borderColor: 'mediumGray',
-                        pb: [2],
-                        pr: [3]
-                      }}>
-                      Code
-                    </th>
-                    <th
-                      sx={{
-                        textAlign: 'left',
-                        borderBottom: '1px solid',
-                        borderColor: 'mediumGray',
-                        pb: [2],
-                        pr: [3]
-                      }}>
-                      Wave
-                    </th>
-                    <th
-                      sx={{
-                        textAlign: 'left',
-                        borderBottom: '1px solid',
-                        borderColor: 'mediumGray',
-                        pb: [2],
-                        pr: [3]
-                      }}>
-                      Status
-                    </th>
-                    <th
-                      sx={{
-                        textAlign: 'left',
-                        borderBottom: '1px solid',
-                        borderColor: 'mediumGray',
-                        pb: [2]
-                      }}>
-                      Used At
-                    </th>
+                    <th className="codes-col-code">Code</th>
+                    <th className="codes-col-wave">Wave</th>
+                    <th className="codes-col-status">Status</th>
+                    <th>Used At</th>
                   </tr>
                 </thead>
                 <tbody>
                   {invites.map((invite) => (
-                    <tr key={invite.id}>
-                      <td
-                        sx={{
-                          borderBottom: '1px solid',
-                          borderColor: 'lightGray',
-                          py: [2],
-                          pr: [3],
-                          fontFamily: 'monospace',
-                          fontSize: [1]
-                        }}>
-                        {invite.invite_code}
-                      </td>
-                      <td
-                        sx={{
-                          borderBottom: '1px solid',
-                          borderColor: 'lightGray',
-                          py: [2],
-                          pr: [3]
-                        }}>
-                        {invite.wave || 'N/A'}
-                      </td>
-                      <td
-                        sx={{
-                          borderBottom: '1px solid',
-                          borderColor: 'lightGray',
-                          py: [2],
-                          pr: [3],
-                          color: getStatusColor(invite.status),
-                          fontWeight: 'bold'
-                        }}>
-                        {getStatusText(invite.status)}
-                      </td>
-                      <td
-                        sx={{
-                          borderBottom: '1px solid',
-                          borderColor: 'lightGray',
-                          py: [2]
-                        }}>
+                    <tr
+                      key={invite.id}
+                      className={`codes-row codes-row-${getStatusColor(invite.status)}`}>
+                      <td className="codes-code">{invite.invite_code}</td>
+                      <td>{invite.wave || 'N/A'}</td>
+                      <td className="codes-status">{getStatusText(invite.status)}</td>
+                      <td className="codes-used">
                         {invite.invite_used_at
                           ? new Date(invite.invite_used_at).toLocaleString()
                           : '—'}
@@ -348,22 +266,22 @@ const InviteCodes = () => {
                     </tr>
                   ))}
                 </tbody>
-              </Box>
+              </table>
 
               <Pagination
                 pagination={pagination}
                 onPageChange={handlePageChange}
                 loading={loading}
               />
-            </Box>
+            </div>
           ) : (
-            <Text>
+            <p className="codes-message codes-empty">
               No invite codes found. Create waves in the Invite Tree section to generate codes.
-            </Text>
+            </p>
           )}
         </>
       )}
-    </Box>
+    </div>
   )
 }
 
