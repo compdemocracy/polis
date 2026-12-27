@@ -23,6 +23,7 @@ jest.mock('../../strings/strings', () => ({
 const createMockStore = (initialState = {}) => {
   const defaultState = {
     seed_comments: {
+      conversation_id: 'test-conversation-123',
       seedText: '',
       loading: false,
       success: false,
@@ -120,7 +121,10 @@ describe('ModerateCommentsSeed', () => {
 
       fireEvent.change(textarea, { target: { value: 'New seed comment' } })
 
-      expect(actions.seedCommentChanged).toHaveBeenCalledWith('New seed comment')
+      expect(actions.seedCommentChanged).toHaveBeenCalledWith(
+        'New seed comment',
+        'test-conversation-123'
+      )
     })
 
     it('displays current seed text from Redux state', () => {
@@ -313,7 +317,7 @@ describe('ModerateCommentsSeed', () => {
         }
       }
 
-      const store = createMockStore({ seedText: 'Test' })
+      const store = createMockStore({ seedText: 'Test', conversation_id: 'custom-conv-456' })
       renderWithProviders(<ModerateCommentsSeed {...customProps} />, { store })
 
       const submitButton = screen.getAllByText('Submit')[0]

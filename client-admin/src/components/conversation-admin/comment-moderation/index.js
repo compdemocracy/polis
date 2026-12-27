@@ -6,6 +6,7 @@ import { useEffect, useRef } from 'react'
 import { useSelector, useDispatch } from 'react-redux'
 
 import { populateAllCommentStores } from '../../../actions'
+import { selectModerationQueue } from '../../../reducers/createModerationReducer'
 import ModerateCommentsAccepted from './ModerateCommentsAccepted'
 import ModerateCommentsRejected from './ModerateCommentsRejected'
 import ModerateCommentsTodo from './ModerateCommentsTodo'
@@ -26,9 +27,11 @@ const CommentModeration = () => {
   const params = useParams()
   const location = useLocation()
   const { isLoading, isAuthenticated } = useAuth()
-  const unmoderated = useSelector((state) => state.mod_comments_unmoderated)
-  const accepted = useSelector((state) => state.mod_comments_accepted)
-  const rejected = useSelector((state) => state.mod_comments_rejected)
+  const unmoderated = useSelector((state) =>
+    selectModerationQueue(state, 'mod_comments_unmoderated')
+  )
+  const accepted = useSelector((state) => selectModerationQueue(state, 'mod_comments_accepted'))
+  const rejected = useSelector((state) => selectModerationQueue(state, 'mod_comments_rejected'))
   const page = useRef({ limit: 50, offset: 0 })
 
   const handlePageChange = (offset, limit) => {

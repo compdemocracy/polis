@@ -12,9 +12,14 @@ import {
   seedCommentChanged
 } from '../../actions'
 
+const unsentSeed = { seedText: '', loading: false, success: false, error: false }
+
 const ModerateCommentsSeed = ({ params }) => {
   const dispatch = useDispatch()
-  const { seedText, loading, success, error } = useSelector((state) => state.seed_comments)
+  const seed = useSelector((state) => state.seed_comments)
+  // Text typed and submissions made in another conversation are not shown here.
+  const { seedText, loading, success, error } =
+    seed.conversation_id === params.conversation_id ? seed : unsentSeed
 
   const { csvText, selectFile, fileError } = useCsvFile()
   const seedFormRef = useRef(null)
@@ -43,7 +48,7 @@ const ModerateCommentsSeed = ({ params }) => {
   }
 
   const handleTextareaChange = (e) => {
-    dispatch(seedCommentChanged(e.target.value))
+    dispatch(seedCommentChanged(e.target.value, params.conversation_id))
   }
 
   const getButtonText = () => {

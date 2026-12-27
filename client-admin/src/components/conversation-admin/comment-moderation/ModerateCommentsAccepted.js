@@ -3,9 +3,12 @@
 import { useSelector } from 'react-redux'
 import PropTypes from 'prop-types'
 import ModerateCommentsList from './ModerateCommentsList'
+import { selectModerationQueue } from '../../../reducers/createModerationReducer'
 
 const ModerateCommentsAccepted = ({ pagination, onPageChange, loading = false }) => {
-  const { accepted_comments } = useSelector((state) => state.mod_comments_accepted)
+  const { accepted_comments } = useSelector((state) =>
+    selectModerationQueue(state, 'mod_comments_accepted')
+  )
 
   return (
     <ModerateCommentsList
