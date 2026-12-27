@@ -18,7 +18,9 @@ const ConversationStats = () => {
   const { isAuthenticated, isLoading } = useAuth()
   const stats = useSelector((state) => state.stats)
   const conversationData = useConversationData()
-  const { conversation_stats } = stats
+  // Totals are shown only for the conversation in the address.
+  const conversation_stats =
+    stats.conversation_id === params.conversation_id ? stats.conversation_stats : {}
   const times = dateSetupUtil()
   const containerRef = useRef(null)
 

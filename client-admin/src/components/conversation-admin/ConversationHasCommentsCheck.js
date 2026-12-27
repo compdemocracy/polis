@@ -5,16 +5,21 @@ import PropTypes from 'prop-types'
 import strings from '../../strings/strings'
 import { useSelector, useDispatch } from 'react-redux'
 import { populateAllCommentStores } from '../../actions'
+import { selectModerationQueue } from '../../reducers/createModerationReducer'
 import { useAuth } from 'react-oidc-context'
 
 const ConversationHasCommentsCheck = ({ conversation_id, strict_moderation, loading }) => {
   const dispatch = useDispatch()
   const { isLoading, isAuthenticated } = useAuth()
 
-  const accepted_comments = useSelector((state) => state.mod_comments_accepted.accepted_comments)
-  const rejected_comments = useSelector((state) => state.mod_comments_rejected.rejected_comments)
-  const unmoderated_comments = useSelector(
-    (state) => state.mod_comments_unmoderated.unmoderated_comments
+  const { accepted_comments } = useSelector((state) =>
+    selectModerationQueue(state, 'mod_comments_accepted')
+  )
+  const { rejected_comments } = useSelector((state) =>
+    selectModerationQueue(state, 'mod_comments_rejected')
+  )
+  const { unmoderated_comments } = useSelector((state) =>
+    selectModerationQueue(state, 'mod_comments_unmoderated')
   )
 
   useEffect(() => {

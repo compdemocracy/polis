@@ -2,18 +2,27 @@
 
 import * as types from '../actions'
 
-const seed_comments = (
-  state = {
-    seedText: '',
-    loading: false,
-    error: false,
-    success: false
-  },
-  action
-) => {
+const initialState = {
+  conversation_id: null,
+  seedText: '',
+  loading: false,
+  error: false,
+  success: false
+}
+
+const seed_comments = (state = initialState, action) => {
+  // The text and the state of a submission belong to one conversation.
+  if (
+    (action.type === types.SUBMIT_SEED_COMMENT_SUCCESS ||
+      action.type === types.SUBMIT_SEED_COMMENT_ERROR) &&
+    action.conversation_id !== state.conversation_id
+  ) {
+    return state
+  }
   switch (action.type) {
     case types.SEED_COMMENT_LOCAL_UPDATE:
       return Object.assign({}, state, {
+        conversation_id: action.conversation_id,
         loading: false,
         error: false,
         seedText: action.text,
@@ -21,6 +30,8 @@ const seed_comments = (
       })
     case types.SUBMIT_SEED_COMMENT:
       return Object.assign({}, state, {
+        conversation_id: action.conversation_id,
+        seedText: action.conversation_id === state.conversation_id ? state.seedText : '',
         loading: true,
         error: false,
         success: false

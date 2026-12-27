@@ -238,6 +238,7 @@ describe('ConversationStats', () => {
   it('renders charts when data is available', () => {
     const store = createMockStore({
       stats: {
+        conversation_id: 'test123',
         conversation_stats: {
           firstCommentTimes: [1234567890, 1234567900],
           firstVoteTimes: [1234567890, 1234567900, 1234567910],
@@ -263,6 +264,7 @@ describe('ConversationStats', () => {
   it('does not render charts with single data point', () => {
     const store = createMockStore({
       stats: {
+        conversation_id: 'test123',
         conversation_stats: {
           firstCommentTimes: [1234567890], // Only 1 data point
           firstVoteTimes: [1234567890], // Only 1 data point

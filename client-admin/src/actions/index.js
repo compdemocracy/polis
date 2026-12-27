@@ -286,28 +286,32 @@ export const optimisticConversationDataUpdateOnTyping = ({ conversation_id }, fi
 
 /* seed comments submit */
 
-export const seedCommentChanged = (text) => {
+export const seedCommentChanged = (text, conversation_id) => {
   return {
     type: SEED_COMMENT_LOCAL_UPDATE,
+    conversation_id,
     text: text
   }
 }
 
-const submitSeedCommentStart = () => {
+const submitSeedCommentStart = (conversation_id) => {
   return {
-    type: SUBMIT_SEED_COMMENT
+    type: SUBMIT_SEED_COMMENT,
+    conversation_id
   }
 }
 
-const submitSeedCommentPostSuccess = () => {
+const submitSeedCommentPostSuccess = (conversation_id) => {
   return {
-    type: SUBMIT_SEED_COMMENT_SUCCESS
+    type: SUBMIT_SEED_COMMENT_SUCCESS,
+    conversation_id
   }
 }
 
-const submitSeedCommentPostError = (err) => {
+const submitSeedCommentPostError = (conversation_id, err) => {
   return {
     type: SUBMIT_SEED_COMMENT_ERROR,
+    conversation_id,
     data: err
   }
 }
@@ -321,25 +325,27 @@ const postBulkSeedComments = (commentsCSV) => {
 }
 
 export const handleBulkSeedCommentSubmit = (commentsCSV, cb) => {
+  const { conversation_id } = commentsCSV
   return (dispatch) => {
-    dispatch(submitSeedCommentStart())
+    dispatch(submitSeedCommentStart(conversation_id))
     return postBulkSeedComments(commentsCSV).then(
-      (res) => {
+      () => {
         if (cb) cb()
-        return dispatch(submitSeedCommentPostSuccess(res))
+        return dispatch(submitSeedCommentPostSuccess(conversation_id))
       },
-      (err) => dispatch(submitSeedCommentPostError(err))
+      (err) => dispatch(submitSeedCommentPostError(conversation_id, err))
     )
   }
 }
 
 export const handleSeedCommentSubmit = (comment) => {
+  const { conversation_id } = comment
   return (dispatch) => {
-    dispatch(submitSeedCommentStart())
+    dispatch(submitSeedCommentStart(conversation_id))
     return postSeedComment(comment)
       .then(
-        (res) => dispatch(submitSeedCommentPostSuccess(res)),
-        (err) => dispatch(submitSeedCommentPostError(err))
+        () => dispatch(submitSeedCommentPostSuccess(conversation_id)),
+        (err) => dispatch(submitSeedCommentPostError(conversation_id, err))
       )
       .then(dispatch(populateAllCommentStores(comment.conversation_id)))
   }
@@ -395,9 +401,9 @@ export const handleCreateConversationSubmit = (
 
 // Helper function to create action creators for moderation types
 const createModerationActions = (requestType, receiveType, errorType) => {
-  const request = () => ({ type: requestType })
-  const receive = (data) => ({ type: receiveType, data })
-  const error = (err) => ({ type: errorType, data: err })
+  const request = (conversation_id) => ({ type: requestType, conversation_id })
+  const receive = (conversation_id, data) => ({ type: receiveType, conversation_id, data })
+  const error = (conversation_id, err) => ({ type: errorType, conversation_id, data: err })
   return { request, receive, error }
 }
 
@@ -443,10 +449,10 @@ const rejectedActions = createModerationActions(
 const createPopulateModerationStore = (actions, mod) => {
   return (conversation_id, limit = 50, offset = 0) => {
     return (dispatch) => {
-      dispatch(actions.request())
+      dispatch(actions.request(conversation_id))
       return fetchModeratedComments(conversation_id, mod, limit, offset).then(
-        (res) => dispatch(actions.receive(res)),
-        (err) => dispatch(actions.error(err))
+        (res) => dispatch(actions.receive(conversation_id, res)),
+        (err) => dispatch(actions.error(conversation_id, err))
       )
     }
   }
@@ -472,6 +478,11 @@ export const populateAllCommentStores = (conversation_id, limit = 50, offset = 0
     ])
   }
 }
+
+// A row is moderated only while its own conversation is the one open.
+const isSelectedConversation = (getState, comment) =>
+  comment?.conversation_id !== undefined &&
+  comment.conversation_id === getState().conversationData?.conversation_id
 
 // All three queues are requested together. Keep their current page after an edit.
 const refreshModeration = (conversation_id) => (dispatch, getState) => {
@@ -518,8 +529,9 @@ const putCommentAccepted = (comment) => {
 }
 
 export const changeCommentStatusToAccepted = (comment) => {
-  comment.active = true
-  return (dispatch) => {
+  return (dispatch, getState) => {
+    if (!isSelectedConversation(getState, comment)) return Promise.resolve()
+    comment.active = true
     dispatch(optimisticCommentAccepted(comment))
     return putCommentAccepted(comment).then(
       (res) => {
@@ -568,7 +580,8 @@ const putCommentRejected = (comment) => {
 }
 
 export const changeCommentStatusToRejected = (comment) => {
-  return (dispatch) => {
+  return (dispatch, getState) => {
+    if (!isSelectedConversation(getState, comment)) return Promise.resolve()
     dispatch(optimisticCommentRejected())
     return putCommentRejected(comment).then(
       (res) => {
@@ -617,7 +630,8 @@ const putCommentCommentIsMetaChange = (comment, is_meta) => {
 }
 
 export const changeCommentCommentIsMeta = (comment, is_meta) => {
-  return (dispatch) => {
+  return (dispatch, getState) => {
+    if (!isSelectedConversation(getState, comment)) return Promise.resolve()
     dispatch(optimisticCommentIsMetaChanged())
     return putCommentCommentIsMetaChange(comment, is_meta).then(
       (res) => {
@@ -631,15 +645,17 @@ export const changeCommentCommentIsMeta = (comment, is_meta) => {
 
 /* request conversation stats */
 
-const requestConversationStats = () => {
+const requestConversationStats = (conversation_id) => {
   return {
-    type: REQUEST_CONVERSATION_STATS
+    type: REQUEST_CONVERSATION_STATS,
+    conversation_id
   }
 }
 
-const receiveConversationStats = (data) => {
+const receiveConversationStats = (conversation_id, data) => {
   return {
     type: RECEIVE_CONVERSATION_STATS,
+    conversation_id,
     data: data
   }
 }
@@ -662,9 +678,9 @@ const fetchConversationStats = (conversation_id, until) => {
 
 export const populateConversationStatsStore = (conversation_id, until) => {
   return (dispatch) => {
-    dispatch(requestConversationStats())
+    dispatch(requestConversationStats(conversation_id))
     return fetchConversationStats(conversation_id, until).then(
-      (res) => dispatch(receiveConversationStats(res)),
+      (res) => dispatch(receiveConversationStats(conversation_id, res)),
       (err) => dispatch(conversationStatsFetchError(err))
     )
   }
