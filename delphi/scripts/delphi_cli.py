@@ -7,14 +7,16 @@ This tool provides a simple way to interact with the Delphi job system.
 """
 
 import argparse
-import sys
-import boto3
-from polismath.delphi_storage.resource import result_resource
 import json
-import uuid
 import os
+import sys
 import time
+import uuid
 from datetime import datetime
+
+from botocore.exceptions import ClientError
+
+from polismath.delphi_storage.resource import PostgresResource, result_resource
 
 try:
     from rich.console import Console
@@ -197,41 +199,52 @@ def submit_job(dynamodb, zid, job_type='FULL_PIPELINE', priority=50,
     
     return job_id
 
+# The poller and batch checker can leave work in intermediate states.
+DYNAMO_JOB_STATUSES = (
+    "PENDING", "PROCESSING", "AWAITING_RECHECK", "LOCKED_FOR_CHECKING", "COMPLETED", "FAILED",
+)
+JOB_STATUSES = (*DYNAMO_JOB_STATUSES, "QUEUED", "RETRY_WAIT", "PARKED", "CANCELLED")
+
+
 def list_jobs(dynamodb, status=None, limit=10):
-    """List jobs in the Delphi job queue."""
+    """Return the newest jobs, or None if the queue is unavailable."""
     table = dynamodb.Table('Delphi_JobQueue')
-    
-    if status:
-        # Query for jobs with specific status using the StatusCreatedIndex
-        response = table.query(
-            IndexName='StatusCreatedIndex',
-            KeyConditionExpression='#s = :status',
-            ExpressionAttributeNames={
-                '#s': 'status'
-            },
-            ExpressionAttributeValues={
-                ':status': status
-            },
-            Limit=limit,
-            ScanIndexForward=False  # Sort in descending order by created_at
-        )
-    else:
-        # Scan for all jobs and sort manually by created_at
-        # THIS CODE WILL EVENTUALLY CRASH EVERYTHING
-        # response = table.scan(
-        #     ConsistentRead=True,  # Use consistent reads to immediately see new jobs
-        #     Limit=limit * 2       # Get more items since we'll sort and trim
-        # )
-        
-        # # Sort items by created_at in descending order
-        # items = response.get('Items', [])
-        # items.sort(key=lambda x: x.get('created_at', ''), reverse=True)
-        
-        # # Trim to requested limit
-        # return items[:limit]
-        return []
-    
-    return response.get('Items', [])
+    # DynamoDB requires an equality condition on the index partition key.
+    # The newest N per status contain the newest N overall, without a scan.
+    # The Postgres reader can order all statuses together in a single read.
+    statuses = (status,) if status or isinstance(dynamodb, PostgresResource) else DYNAMO_JOB_STATUSES
+    jobs = {}
+    for state in statuses:
+        params = {
+            'IndexName': 'StatusCreatedIndex',
+            'ScanIndexForward': False,
+            'ProjectionExpression': 'job_id, conversation_id, #s, job_type, created_at',
+            'ExpressionAttributeNames': {'#s': 'status'},
+            'Limit': limit,
+        }
+        if state:
+            params['KeyConditionExpression'] = '#s = :status'
+            params['ExpressionAttributeValues'] = {':status': state}
+
+        while params['Limit'] > 0:
+            try:
+                page = table.query(**params)
+            except ClientError as exc:
+                if exc.response['Error']['Code'] != 'ResourceNotFoundException':
+                    raise
+                print("Delphi_JobQueue or StatusCreatedIndex not found. Check the DynamoDB "
+                      "endpoint, region and table setup.", file=sys.stderr)
+                return None
+
+            # A job can change status between queries. Show it only once.
+            for job in page['Items']:
+                jobs[job['job_id']] = job
+            if not page.get('LastEvaluatedKey'):
+                break
+            params['ExclusiveStartKey'] = page['LastEvaluatedKey']
+            params['Limit'] -= len(page['Items'])
+
+    return sorted(jobs.values(), key=lambda job: job['created_at'], reverse=True)[:limit]
 
 def display_jobs(jobs):
     """Display jobs in a nice format."""
@@ -344,16 +357,12 @@ def display_job_details(job):
     except:
         pass
 
-def interactive_mode():
+def interactive_mode(dynamodb):
     """Run the CLI in interactive mode."""
     if not RICH_AVAILABLE:
         print("Interactive mode requires rich library.")
         print("Please install with: pip install rich")
         return
-    
-    create_elegant_header()
-    
-    dynamodb = setup_dynamodb()
     
     # Main menu
     while True:
@@ -446,7 +455,7 @@ def interactive_mode():
             # List jobs
             status = Prompt.ask(
                 "[bold]Filter by status[/bold]",
-                choices=["ALL", "PENDING", "PROCESSING", "COMPLETED", "FAILED"],
+                choices=["ALL", *JOB_STATUSES],
                 default="ALL"
             )
             
@@ -462,7 +471,8 @@ def interactive_mode():
                     limit=25 if status == "ALL" else 10
                 )
             
-            display_jobs(jobs)
+            if jobs is not None:
+                display_jobs(jobs)
         
         elif choice == "3":
             # View job details
@@ -846,8 +856,8 @@ def main():
     
     # List command
     list_parser = subparsers.add_parser("list", help="List jobs")
-    list_parser.add_argument("--status", 
-                             choices=["PENDING", "PROCESSING", "COMPLETED", "FAILED"],
+    list_parser.add_argument("--status",
+                             choices=JOB_STATUSES,
                              help="Filter by status")
     list_parser.add_argument("--limit", type=int, default=25,
                              help="Maximum number of jobs to list")
@@ -869,6 +879,8 @@ def main():
                         help="Run in interactive mode")
     
     args = parser.parse_args()
+    if args.command == "list" and args.limit < 1:
+        parser.error("--limit must be positive")
     
     # Set up DynamoDB connection
     dynamodb = setup_dynamodb(
@@ -881,7 +893,7 @@ def main():
     
     # No arguments or interactive flag - go to interactive mode
     if len(sys.argv) == 1 or args.interactive:
-        interactive_mode()
+        interactive_mode(dynamodb)
         return
     
     # Handle commands
@@ -927,6 +939,8 @@ def main():
             status=args.status,
             limit=args.limit
         )
+        if jobs is None:
+            raise SystemExit(1)
         display_jobs(jobs)
     
     elif args.command == "details":
