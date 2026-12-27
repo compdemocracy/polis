@@ -13,7 +13,7 @@ import { ThemeUIProvider } from 'theme-ui'
 import rootReducer from '../../reducers'
 import strings from '../../strings/strings'
 import { ConversationDataProvider } from '../../util/conversation_data'
-import { recordRequests } from '../../test-request-recorder'
+import { readBlob, recordDownloads, recordRequests } from '../../test-request-recorder'
 import ShareAndEmbed from './ShareAndEmbed'
 import theme from '../../theme'
 
@@ -27,6 +27,7 @@ const COMMENT_READS = [0, 1, -1].map(
     `GET /api/v3/comments?moderation=true&include_voting_patterns=false&mod=${mod}&conversation_id=convA&limit=50&offset=0`
 )
 const UUID_READ = 'GET /api/v3/conversationUuid?conversation_id=convA'
+const XID_CSV = 'xid,pid\nmade-up,1\n'
 
 let net
 let queues
@@ -39,7 +40,7 @@ beforeEach(() => {
         return queues[new URLSearchParams(r.query).get('mod')]
       }
       if (r.path === '/api/v3/conversationUuid') return { conversation_uuid: 'made-up-uuid' }
-      if (r.path === '/api/v3/xid/made-up-uuid-xid.csv') return 'xid,pid\nmade-up,1\n'
+      if (r.path === '/api/v3/xid/made-up-uuid-xid.csv') return XID_CSV
       return {}
     }
   })
@@ -54,6 +55,29 @@ const settle = () =>
   act(async () => {
     for (let i = 0; i < 10; i++) await Promise.resolve()
   })
+
+// One save, to its end: the reply's bytes as the one Blob, saved from an anchor
+// in the document under edge's file name at the address made for that Blob, and
+// that same address revoked after the save.
+const expectOneSave = async (downloads) => {
+  const URL_1 = 'blob:made-up-download-1'
+  expect(downloads.urls).toEqual([URL_1])
+  expect(downloads.saved).toEqual([
+    {
+      href: URL_1,
+      download: expect.stringMatching(/^\d{4}-\d{2}-\d{2}-\d{4}-convA-xid\.csv$/),
+      inDocument: true
+    }
+  ])
+  expect(downloads.blobs).toHaveLength(1)
+  expect(await readBlob(downloads.blobAt(URL_1))).toBe(XID_CSV)
+  expect(downloads.revoked).toEqual([URL_1])
+  expect(downloads.events).toEqual([
+    ['create', URL_1],
+    ['save', URL_1],
+    ['revoke', URL_1]
+  ])
+}
 
 const renderShare = async (conversationData = {}) => {
   const store = configureStore({
@@ -122,42 +146,34 @@ describe('Distribute: requests', () => {
   })
 
   it("the XID download is one authenticated GET of the CSV, saved under edge's file name", async () => {
-    global.URL.createObjectURL = jest.fn(() => 'blob:made-up')
-    global.URL.revokeObjectURL = jest.fn()
-    const saved = []
-    jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
-      saved.push(this.download)
-    })
     await renderShare()
     net.clear()
+    const downloads = recordDownloads()
     fireEvent.click(await screen.findByRole('button'))
-    await waitFor(() => expect(saved).toHaveLength(1))
+    await waitFor(() => expect(downloads.revoked).toHaveLength(1))
+    await settle()
+    downloads.restore()
     expect(net.lines()).toEqual(['GET /api/v3/xid/made-up-uuid-xid.csv'])
     expect(net.requests[0].auth).toBe(TOKEN)
     expect(net.requests[0].rawBody).toBeNull()
-    expect(saved[0]).toMatch(/^\d{4}-\d{2}-\d{2}-\d{4}-convA-xid\.csv$/)
+    await expectOneSave(downloads)
     expect(net.writes()).toHaveLength(0)
   })
 
   it('a click on the file name is the same download: one authenticated GET of the CSV, one save', async () => {
-    global.URL.createObjectURL = jest.fn(() => 'blob:made-up')
-    global.URL.revokeObjectURL = jest.fn()
-    const saved = []
-    jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
-      saved.push(this.download)
-    })
     await renderShare()
     net.clear()
+    const downloads = recordDownloads()
     const filename = screen.getByText(/-convA-xid\.csv$/)
     expect(screen.getByRole('button')).toContainElement(filename)
     fireEvent.click(filename)
-    await waitFor(() => expect(saved).toHaveLength(1))
+    await waitFor(() => expect(downloads.revoked).toHaveLength(1))
     await settle()
-    expect(saved).toHaveLength(1)
+    downloads.restore()
     expect(net.lines()).toEqual(['GET /api/v3/xid/made-up-uuid-xid.csv'])
     expect(net.requests[0].auth).toBe(TOKEN)
     expect(net.requests[0].rawBody).toBeNull()
-    expect(saved[0]).toMatch(/^\d{4}-\d{2}-\d{2}-\d{4}-convA-xid\.csv$/)
+    await expectOneSave(downloads)
     expect(net.writes()).toHaveLength(0)
   })
 

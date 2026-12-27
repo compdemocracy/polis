@@ -263,21 +263,35 @@ describe('Participants requests', () => {
     expect(net.requests.every((r) => r.auth === 'Bearer made-up-access-token')).toBe(true)
     // Edge's path to its end for each list: the reply's bytes as an object URL, an
     // anchor in the document named <list>_<conversation>_<ISO time, : and . as ->.csv,
-    // clicked once, removed, and the URL revoked; no alert.
+    // clicked once, removed, and the URL revoked; no alert. Each Blob has its own
+    // address: each save uses the one made for its own list's bytes, and that same
+    // address is revoked after its save, before the next list's Blob is made.
+    const [IN_USE_URL, ALLOW_URL] = ['blob:made-up-download-1', 'blob:made-up-download-2']
+    expect(downloads.urls).toEqual([IN_USE_URL, ALLOW_URL])
     expect(downloads.saved).toEqual([
       {
-        href: 'blob:made-up-download',
+        href: IN_USE_URL,
         download: 'xids_in_use_convA_2026-01-02T03-04-05-678Z.csv',
         inDocument: true
       },
       {
-        href: 'blob:made-up-download',
+        href: ALLOW_URL,
         download: 'xid_allow_list_convA_2026-01-02T03-04-05-678Z.csv',
         inDocument: true
       }
     ])
     expect(await Promise.all(downloads.blobs.map(readBlob))).toEqual([IN_USE_CSV, ALLOW_CSV])
-    expect(downloads.revoked).toEqual(['blob:made-up-download', 'blob:made-up-download'])
+    expect(await readBlob(downloads.blobAt(IN_USE_URL))).toBe(IN_USE_CSV)
+    expect(await readBlob(downloads.blobAt(ALLOW_URL))).toBe(ALLOW_CSV)
+    expect(downloads.revoked).toEqual([IN_USE_URL, ALLOW_URL])
+    expect(downloads.events).toEqual([
+      ['create', IN_USE_URL],
+      ['save', IN_USE_URL],
+      ['revoke', IN_USE_URL],
+      ['create', ALLOW_URL],
+      ['save', ALLOW_URL],
+      ['revoke', ALLOW_URL]
+    ])
     expect(document.querySelectorAll('a[download]')).toHaveLength(0)
     expect(alert).not.toHaveBeenCalled()
     alert.mockRestore()
