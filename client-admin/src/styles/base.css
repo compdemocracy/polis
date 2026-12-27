@@ -86,10 +86,6 @@
   color: inherit;
 }
 
-.admin-shell :where(a, button, input, select, textarea, summary, [tabindex]) {
-  scroll-margin-block: 18px;
-}
-
 :where(.admin-shell) :focus-visible {
   outline: 2px solid var(--ink);
   outline-offset: 3px;

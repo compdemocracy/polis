@@ -123,9 +123,8 @@ const ParticipantXids = ({ conversation_id }) => {
         // Only show download links if we have the UUID
         <>
           <span className="share-download">
-            <span className="share-filename admin-muted">{downloadFilename}</span>
             <button className="admin-button" type="button" onClick={downloadXidCsv}>
-              Download CSV
+              Download CSV <span className="share-filename admin-muted">{downloadFilename}</span>
             </button>
           </span>
 

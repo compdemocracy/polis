@@ -26,6 +26,25 @@ const fileInput = () => document.querySelector('input[type="file"]')
 const body = (list, replaceAll) =>
   JSON.stringify({ xid_allow_list: list, conversation_id: 'convA', replace_all: replaceAll })
 
+// One upload at the transport, as edge's XidAllowListTable sends it: an
+// authorized POST /api/v3/xidAllowList with no query, the three keys in order,
+// the list as an array of strings, the id as a string, replace_all a Boolean.
+const expectUpload = (post, list, replaceAll) => {
+  expect(post.method).toBe('POST')
+  expect(post.path).toBe('/api/v3/xidAllowList')
+  expect(post.query).toBe('')
+  expect(post.auth).toBe('Bearer made-up-access-token')
+  expect(Object.keys(post.body)).toEqual(['xid_allow_list', 'conversation_id', 'replace_all'])
+  expect(Array.isArray(post.body.xid_allow_list)).toBe(true)
+  expect(post.body.xid_allow_list.every((x) => typeof x === 'string')).toBe(true)
+  expect(post.body.xid_allow_list).toEqual(list)
+  expect(typeof post.body.conversation_id).toBe('string')
+  expect(post.body.conversation_id).toBe('convA')
+  expect(typeof post.body.replace_all).toBe('boolean')
+  expect(post.body.replace_all).toBe(replaceAll)
+  expect(post.rawBody).toBe(body(list, replaceAll))
+}
+
 const chooseFile = async (content) => {
   fireEvent.change(fileInput(), {
     target: { files: [new File([content], 'list.csv', { type: 'text/csv' })] }
@@ -137,7 +156,25 @@ describe('XID upload requests', () => {
     await waitFor(() => expect(net.writes()).toHaveLength(2))
     const sent = ['alpha', 'beta', 'delta', 'alpha']
     expect(net.writes().map((w) => w.rawBody)).toEqual([body(sent, false), body(sent, true)])
+    expectUpload(net.writes()[0], sent, false)
+    expectUpload(net.writes()[1], sent, true)
+    expect(net.lines()).toEqual([
+      LIST_READ,
+      'POST /api/v3/xidAllowList',
+      'POST /api/v3/xidAllowList'
+    ])
     await act(async () => post.resolve({}))
+    await waitFor(() =>
+      expect(net.lines()).toEqual([
+        LIST_READ,
+        'POST /api/v3/xidAllowList',
+        'POST /api/v3/xidAllowList',
+        LIST_READ,
+        LIST_READ
+      ])
+    )
+    await settle()
+    expect(net.requests).toHaveLength(5)
   })
 
   it('arms Replace from the checkbox and from its words, and from nothing between them', async () => {
@@ -161,7 +198,12 @@ describe('XID upload requests', () => {
     await waitFor(() => expect(textarea()).toHaveValue('dropped'))
     fireEvent.click(submitButton())
     await waitFor(() => expect(net.writes()).toHaveLength(1))
-    expect(net.writes()[0].rawBody).toBe(body(['dropped'], false))
+    expectUpload(net.writes()[0], ['dropped'], false)
+    await waitFor(() =>
+      expect(net.lines()).toEqual([LIST_READ, 'POST /api/v3/xidAllowList', LIST_READ])
+    )
+    await settle()
+    expect(net.requests).toHaveLength(3)
   })
 
   it('with rows, keeps the dialog open and usable during the POST: no busy state, a repeat posts again, Cancel closes it', async () => {
@@ -198,7 +240,7 @@ describe('XID upload requests', () => {
       expect(net.lines()).toEqual([LIST_READ, 'POST /api/v3/xidAllowList', LIST_READ])
     )
     expect(net.writes()[0].rawBody).toBe(body(['x1', 'x2'], true))
-
+    expectUpload(net.writes()[0], ['x1', 'x2'], true)
     fireEvent.click(openButton())
     expect(textarea()).toHaveValue('x1\nx2')
     expect(replaceBox()).toBeChecked()
@@ -243,7 +285,14 @@ describe('XID upload requests', () => {
     fireEvent.click(replaceBox())
     fireEvent.click(submitButton())
     await waitFor(() => expect(net.writes()).toHaveLength(1))
+    expectUpload(net.writes()[0], ['x1'], true)
+    expect(net.lines()).toEqual([LIST_READ, 'POST /api/v3/xidAllowList'])
+    // With no rows the whole branch, the dialog in it, is unmounted while the POST is open.
     expect(dialogOpen()).toBe(false)
+    expect(screen.queryByPlaceholderText(/Paste XIDs here/)).toBeNull()
+    expect(fileInput()).toBeNull()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Upload XIDs' })).toBeNull()
 
     await act(async () => post.resolve(reply(500, { error: 'polis_err_made_up' })))
     await waitFor(() => expect(alert).toHaveBeenCalledTimes(1))
@@ -253,6 +302,32 @@ describe('XID upload requests', () => {
     expect(replaceBox()).not.toBeChecked()
     await settle()
     expect(net.lines()).toEqual([LIST_READ, 'POST /api/v3/xidAllowList'])
+  })
+
+  it('with no rows, an append posts the list, unmounts the dialog while it is open, then rereads', async () => {
+    list = EMPTY
+    const post = deferred()
+    respond = (r) => (r.method === 'GET' ? list : post.promise)
+    await renderTable()
+    fireEvent.click(openButton())
+    fireEvent.change(textarea(), { target: { value: 'x1\n x2 \n\nx1' } })
+    fireEvent.click(submitButton())
+    await waitFor(() => expect(net.writes()).toHaveLength(1))
+    expectUpload(net.writes()[0], ['x1', 'x2', 'x1'], false)
+    expect(net.lines()).toEqual([LIST_READ, 'POST /api/v3/xidAllowList'])
+    expect(dialogOpen()).toBe(false)
+    expect(screen.queryByPlaceholderText(/Paste XIDs here/)).toBeNull()
+
+    list = ROWS
+    await act(async () => post.resolve({}))
+    await waitFor(() =>
+      expect(net.lines()).toEqual([LIST_READ, 'POST /api/v3/xidAllowList', LIST_READ])
+    )
+    await waitFor(() => expect(openButton()).toBeInTheDocument())
+    expect(dialogOpen()).toBe(false)
+    expect(alert).not.toHaveBeenCalled()
+    await settle()
+    expect(net.requests).toHaveLength(3)
   })
 
   it.each([

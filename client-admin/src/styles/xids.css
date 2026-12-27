@@ -58,7 +58,6 @@
   min-height: 0;
   padding: 20px 24px;
   overflow: auto;
-  overscroll-behavior: contain;
 }
 
 .xids-body .xids-drop {
@@ -104,7 +103,8 @@
 .xids-field .xids-text {
   display: block;
   width: 100%;
-  min-height: 200px;
+  min-height: 300px;
+  max-height: 400px;
   margin-top: 6px;
   font-family: var(--mono);
   font-size: var(--size-small);
