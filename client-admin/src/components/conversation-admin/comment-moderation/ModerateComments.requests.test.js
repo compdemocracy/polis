@@ -12,7 +12,7 @@ import { configureStore } from '@reduxjs/toolkit'
 import { MemoryRouter, Routes, Route } from 'react-router'
 
 import { mockAuth } from '../../../test-utils'
-import { recordRequests, deferred } from '../../../test-request-recorder'
+import { recordRequests, reply, deferred } from '../../../test-request-recorder'
 import { setOidcTokenGetter } from '../../../util/net'
 import rootReducer from '../../../reducers'
 import CommentModeration from './index'
@@ -65,7 +65,9 @@ const respond = (request) => {
     return typeof q === 'function' ? q(request) : q
   }
   if (request.method === 'PUT' && request.path === '/api/v3/comments') return {}
-  return {}
+  // Anything else is not the server's moderation route: refused, so that a
+  // request to another target cannot be followed by the refresh.
+  return reply(404)
 }
 
 // The store as the shipped build makes it: the production build of Redux
@@ -150,7 +152,31 @@ describe('Moderate: reads', () => {
 })
 
 describe('Moderate: PUT /api/v3/comments', () => {
-  const putOnly = () => net.writes()
+  // The exact request a decision sends: PUT /api/v3/comments with no query and
+  // the sign-in token, the clicked row serialized whole (its key order kept)
+  // with the decision's changes.
+  const decision = (sent) => ({
+    method: 'PUT',
+    path: '/api/v3/comments',
+    query: '',
+    url: '/api/v3/comments',
+    body: JSON.parse(JSON.stringify(sent)),
+    rawBody: JSON.stringify(sent),
+    auth: TOKEN
+  })
+  const PUT = 'PUT /api/v3/comments'
+
+  // Every request since the last clear, in order: the decisions exactly, the
+  // whole sequence of lines (so the count and the refresh reads), every request
+  // signed in, and every read without a body.
+  const expectSent = (decisions, lines) => {
+    expect(net.writes()).toEqual(decisions.map(decision))
+    expect(net.lines()).toEqual(lines)
+    expect(net.requests.every((r) => r.auth === TOKEN)).toBe(true)
+    expect(net.requests.filter((r) => r.method === 'GET').every((r) => r.rawBody === null)).toBe(
+      true
+    )
+  }
 
   it('Unmoderated, accept: the whole row with active true and mod 1, then the three reads at offset 0', async () => {
     const r = row(1, { active: false })
@@ -160,14 +186,8 @@ describe('Moderate: PUT /api/v3/comments', () => {
     net.clear()
     fireEvent.click(within(rowOf('Made-up comment 1')).getByText('accept'))
     await settle()
-    expect(putOnly()).toHaveLength(1)
-    const [put] = putOnly()
-    expect(put).toEqual(
-      expect.objectContaining({ method: 'PUT', path: '/api/v3/comments', query: '', auth: TOKEN })
-    )
-    expect(put.rawBody).toBe(JSON.stringify({ ...r, active: true, mod: 1 }))
-    expect(Object.keys(put.body)).toEqual(Object.keys(r))
-    expect(net.lines()).toEqual(['PUT /api/v3/comments', ...readsAt(50, 0)])
+    expectSent([{ ...r, active: true, mod: 1 }], [PUT, ...readsAt(50, 0)])
+    expect(Object.keys(net.writes()[0].body)).toEqual(Object.keys(r))
   })
 
   it('Unmoderated, reject: the whole row with mod -1, active as it was', async () => {
@@ -178,9 +198,7 @@ describe('Moderate: PUT /api/v3/comments', () => {
     net.clear()
     fireEvent.click(within(rowOf('Made-up comment 1')).getByText('reject'))
     await settle()
-    expect(putOnly()).toHaveLength(1)
-    expect(putOnly()[0].rawBody).toBe(JSON.stringify({ ...r, mod: -1 }))
-    expect(net.lines()).toEqual(['PUT /api/v3/comments', ...readsAt(50, 0)])
+    expectSent([{ ...r, mod: -1 }], [PUT, ...readsAt(50, 0)])
   })
 
   it('Unmoderated, metadata: the whole row with is_meta the box now has, both ways', async () => {
@@ -194,10 +212,13 @@ describe('Moderate: PUT /api/v3/comments', () => {
     await settle()
     fireEvent.click(within(rowOf('Made-up comment 2')).getByRole('checkbox'))
     await settle()
-    expect(putOnly().map((p) => p.rawBody)).toEqual([
-      JSON.stringify({ ...off, is_meta: true }),
-      JSON.stringify({ ...on, is_meta: false })
-    ])
+    expectSent(
+      [
+        { ...off, is_meta: true },
+        { ...on, is_meta: false }
+      ],
+      [PUT, ...readsAt(50, 0), PUT, ...readsAt(50, 0)]
+    )
   })
 
   it('Accepted: reject and metadata only; reject sends mod -1 (a reversal)', async () => {
@@ -210,19 +231,27 @@ describe('Moderate: PUT /api/v3/comments', () => {
     expect(within(el).queryByText('accept')).not.toBeInTheDocument()
     fireEvent.click(within(el).getByText('reject'))
     await settle()
-    expect(putOnly().map((p) => p.rawBody)).toEqual([JSON.stringify({ ...r, mod: -1 })])
-    expect(net.lines()).toEqual(['PUT /api/v3/comments', ...readsAt(50, 0)])
+    expectSent([{ ...r, mod: -1 }], [PUT, ...readsAt(50, 0)])
   })
 
-  it('Accepted: metadata sends is_meta', async () => {
-    const r = row(5, { mod: 1 })
-    queues[1] = page([r])
+  it('Accepted: metadata sends is_meta, both ways', async () => {
+    const off = row(5, { mod: 1 })
+    const on = row(6, { mod: 1, is_meta: true })
+    queues[1] = page([off, on])
     renderAt('/m/convA/comments/accepted')
     await settle()
     net.clear()
     fireEvent.click(within(rowOf('Made-up comment 5')).getByRole('checkbox'))
     await settle()
-    expect(putOnly().map((p) => p.rawBody)).toEqual([JSON.stringify({ ...r, is_meta: true })])
+    fireEvent.click(within(rowOf('Made-up comment 6')).getByRole('checkbox'))
+    await settle()
+    expectSent(
+      [
+        { ...off, is_meta: true },
+        { ...on, is_meta: false }
+      ],
+      [PUT, ...readsAt(50, 0), PUT, ...readsAt(50, 0)]
+    )
   })
 
   it('Rejected: accept and metadata only; accept sends active true and mod 1 (a reversal)', async () => {
@@ -235,12 +264,38 @@ describe('Moderate: PUT /api/v3/comments', () => {
     expect(within(el).queryByText('reject')).not.toBeInTheDocument()
     fireEvent.click(within(el).getByText('accept'))
     await settle()
-    expect(putOnly().map((p) => p.rawBody)).toEqual([
-      JSON.stringify({ ...r, active: true, mod: 1 })
-    ])
+    expectSent([{ ...r, active: true, mod: 1 }], [PUT, ...readsAt(50, 0)])
+    // The refreshed row is the server's again, so metadata carries none of the
+    // accept's changes.
     fireEvent.click(within(rowOf('Made-up comment 6')).getByRole('checkbox'))
     await settle()
-    expect(putOnly()).toHaveLength(2)
+    expectSent(
+      [
+        { ...r, active: true, mod: 1 },
+        { ...r, is_meta: true }
+      ],
+      [PUT, ...readsAt(50, 0), PUT, ...readsAt(50, 0)]
+    )
+  })
+
+  it('Rejected: metadata sends is_meta, both ways', async () => {
+    const off = row(6, { mod: -1, active: false })
+    const on = row(7, { mod: -1, is_meta: true })
+    queues['-1'] = page([off, on])
+    renderAt('/m/convA/comments/rejected')
+    await settle()
+    net.clear()
+    fireEvent.click(within(rowOf('Made-up comment 6')).getByRole('checkbox'))
+    await settle()
+    fireEvent.click(within(rowOf('Made-up comment 7')).getByRole('checkbox'))
+    await settle()
+    expectSent(
+      [
+        { ...off, is_meta: true },
+        { ...on, is_meta: false }
+      ],
+      [PUT, ...readsAt(50, 0), PUT, ...readsAt(50, 0)]
+    )
   })
 
   it('the refresh goes to the conversation on the row, at offset 0, from a later page', async () => {
@@ -256,7 +311,7 @@ describe('Moderate: PUT /api/v3/comments', () => {
     net.clear()
     fireEvent.click(within(rowOf('Made-up comment 1')).getByText('accept'))
     await settle()
-    expect(net.lines()).toEqual(['PUT /api/v3/comments', ...readsAt(50, 0, 'convB')])
+    expectSent([{ ...r, active: true, mod: 1 }], [PUT, ...readsAt(50, 0, 'convB')])
   })
 
   it('a double activation sends two identical PUTs and two refreshes', async () => {
@@ -269,9 +324,8 @@ describe('Moderate: PUT /api/v3/comments', () => {
     fireEvent.click(button)
     fireEvent.click(button)
     await settle()
-    const expected = JSON.stringify({ ...r, active: true, mod: 1 })
-    expect(putOnly().map((p) => p.rawBody)).toEqual([expected, expected])
-    expect(net.lines().filter((l) => l.startsWith('GET'))).toHaveLength(6)
+    const expected = { ...r, active: true, mod: 1 }
+    expectSent([expected, expected], [PUT, PUT, ...readsAt(50, 0), ...readsAt(50, 0)])
   })
 
   it('two decisions on one row while the sign-in token is held: each serializes the shared row in turn', async () => {
@@ -291,10 +345,13 @@ describe('Moderate: PUT /api/v3/comments', () => {
     await settle()
     // Accept sets active on the row at the click; each PUT then assigns its mod
     // to the same row just before it is serialized.
-    expect(putOnly().map((p) => p.rawBody)).toEqual([
-      JSON.stringify({ ...r, active: true, mod: 1 }),
-      JSON.stringify({ ...r, active: true, mod: -1 })
-    ])
+    expectSent(
+      [
+        { ...r, active: true, mod: 1 },
+        { ...r, active: true, mod: -1 }
+      ],
+      [PUT, PUT, ...readsAt(50, 0), ...readsAt(50, 0)]
+    )
   })
 
   it('reject then metadata on one row while the token is held: the second carries the first change', async () => {
@@ -309,12 +366,16 @@ describe('Moderate: PUT /api/v3/comments', () => {
     fireEvent.click(within(el).getByText('reject'))
     fireEvent.click(within(el).getByRole('checkbox'))
     await settle()
+    expect(net.lines()).toEqual([])
     held.resolve('made-up-access-token')
     await settle()
-    expect(putOnly().map((p) => p.rawBody)).toEqual([
-      JSON.stringify({ ...r, mod: -1 }),
-      JSON.stringify({ ...r, mod: -1, is_meta: true })
-    ])
+    expectSent(
+      [
+        { ...r, mod: -1 },
+        { ...r, mod: -1, is_meta: true }
+      ],
+      [PUT, PUT, ...readsAt(50, 0), ...readsAt(50, 0)]
+    )
   })
 })
 
