@@ -14,6 +14,7 @@ import {
   POLIS2_YES,
   usePolis2Access
 } from '../../../util/polis2Access'
+import { POLIS2_SIGNUP_PATH, polis2Signup } from '../../../util/polis2Signup'
 import { useConversationData } from '../../../util/conversation_data'
 import PolisNet from '../../../util/net'
 import Url from '../../../util/url'
@@ -217,12 +218,16 @@ const ReportsList = () => {
                         />
                       </>
                     )}
-                    {polis2Access === POLIS2_NO && (
-                      <ReportLink
-                        title="Analysis & Insights"
-                        href="https://pro.pol.is/"
-                        urlPrefix="Discover more with Delphi - advanced data analysis and AI"
-                      />
+                    {polis2Access === POLIS2_NO && polis2Signup() && (
+                      <div className="reports-link">
+                        <a
+                          className="admin-link reports-link-url"
+                          target="_blank"
+                          rel="noreferrer"
+                          href={POLIS2_SIGNUP_PATH}>
+                          Polis 2
+                        </a>
+                      </div>
                     )}
                     {polis2Access === POLIS2_UNKNOWN && (
                       <span className="admin-note reports-access">{POLIS2_UNKNOWN_TEXT}</span>

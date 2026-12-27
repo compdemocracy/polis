@@ -11,6 +11,10 @@
   max-width: 640px;
 }
 
+.admin-account.account-polis2 p + p {
+  margin-top: 16px;
+}
+
 .admin-account .account-title,
 .account-integrate .account-title {
   margin-bottom: 26px;

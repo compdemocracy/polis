@@ -272,10 +272,11 @@ describe('the topic list, from its direct address', () => {
     expect(net.requests).toEqual([])
   })
 
-  it('without Polis 2 shows the external Pro link and reads no topics', async () => {
+  it('without Polis 2 and with no sign-up screen shows no Pro link and reads no topics', async () => {
     renderAt('/m/convA/topics', { entitled: false })
-    const link = await screen.findByRole('link', { name: 'pro.pol.is' })
-    expect(link).toHaveAttribute('href', 'https://pro.pol.is/')
+    await screen.findByText('Topic moderation is not enabled for this conversation.')
+    expect(screen.queryByRole('link', { name: 'pro.pol.is' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Polis 2' })).not.toBeInTheDocument()
     await settle()
     expect(net.lines().filter((l) => l.includes('topicMod'))).toEqual([])
     expect(net.writes()).toEqual([])

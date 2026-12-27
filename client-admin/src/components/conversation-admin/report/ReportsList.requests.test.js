@@ -394,15 +394,13 @@ describe('a failed list read', () => {
 })
 
 describe('Polis 2 access in an open row', () => {
-  it('without Polis 2 shows the external link, unchanged, and sends nothing', async () => {
+  it('without Polis 2 and with no sign-up screen shows no external link and sends nothing', async () => {
     await loaded({ entitled: false })
     net.clear()
     fireEvent.click(screen.getAllByTestId('report-list-item')[0])
-    const link = screen.getByText('Discover more with Delphi - advanced data analysis and AI')
-    expect(link).toHaveAttribute('href', 'https://pro.pol.is/')
-    expect(link).toHaveAttribute('target', '_blank')
-    expect(link).toHaveAttribute('rel', 'noreferrer')
-    expect(screen.getByText('Analysis & Insights:')).toBeInTheDocument()
+    expect(screen.getByText('Standard Report:')).toBeInTheDocument()
+    expect(screen.queryByText('Analysis & Insights:')).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Polis 2' })).not.toBeInTheDocument()
     await settle()
     expect(net.requests).toEqual([])
   })

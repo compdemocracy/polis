@@ -3,6 +3,7 @@
 import { Outlet, Link, matchPath, useLocation } from 'react-router'
 import InteriorHeader from './InteriorHeader'
 import useOpsAccess from './ops/useOpsAccess'
+import { POLIS2_SIGNUP_PATH, polis2Signup } from '../util/polis2Signup'
 import '../styles/admin.css'
 
 const MainLayout = () => {
@@ -39,6 +40,11 @@ const MainLayout = () => {
             <Link className={linkClass('/home/about')} to="/home/about">
               About
             </Link>
+            {polis2Signup() ? (
+              <Link className={linkClass(POLIS2_SIGNUP_PATH)} to={POLIS2_SIGNUP_PATH}>
+                Polis 2
+              </Link>
+            ) : null}
             {ops ? (
               <Link className={linkClass('/ops/*')} to={`/ops`}>
                 Operations
