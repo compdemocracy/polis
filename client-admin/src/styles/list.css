@@ -1,1 +1,366 @@
-/* Area 2, lists and identity: the conversation lists. Filled by that area's builder. */
+/* Area 2, lists and identity: the conversation lists (Conversations.js, Conversation.js). */
+.admin-list {
+  min-width: 0;
+  padding-bottom: 64px;
+  color: var(--ink);
+}
+
+.list-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 44px 0 32px;
+}
+
+.admin-list .list-heading {
+  color: var(--ink);
+  font-size: var(--size-page);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+  overflow-wrap: anywhere;
+}
+
+/* Choice between the two lists, for accounts that have both */
+.list-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin-bottom: 24px;
+}
+
+.list-switch {
+  display: inline-block;
+  padding-block: 9px 6px;
+  border-bottom: 3px solid transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.list-switch:hover {
+  color: var(--ink);
+  border-bottom-color: var(--rule);
+}
+
+.list-switch.list-switch-current {
+  color: var(--ink);
+  border-bottom-color: var(--polis);
+  font-weight: 600;
+}
+
+/* The privileged list's server filters and paging */
+.list-all {
+  margin-bottom: 24px;
+}
+
+.list-all-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  align-items: end;
+  gap: 16px 12px;
+}
+
+.list-all-filters .admin-input {
+  width: 100%;
+}
+
+.list-state:not(:empty) {
+  padding-block: 16px;
+  color: var(--muted);
+}
+
+.admin-list .admin-error {
+  margin-bottom: 16px;
+}
+
+/* New conversation prompt: edge's prompt, drawn as the redesign's dialog */
+.list-prompt-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(21 24 29 / 45%);
+}
+
+.list-prompt {
+  position: relative;
+  width: min(760px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  padding: 24px clamp(18px, 4vw, 34px) 30px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--ink);
+  border-radius: 3px;
+  background: var(--ground);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.list-prompt-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.list-prompt-close:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.list-prompt-close:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.list-prompt .list-prompt-title {
+  margin: 0 40px 12px 0;
+  font-size: var(--size-heading);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+}
+
+.list-prompt h4 {
+  margin: 0 0 8px;
+  font-size: var(--size-body);
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.list-prompt p {
+  margin: 0;
+}
+
+.list-prompt .list-prompt-lead {
+  margin-bottom: 24px;
+  font-size: 17px;
+  line-height: 26px;
+}
+
+.list-prompt-features {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  margin-bottom: 24px;
+}
+
+.list-prompt-features p {
+  color: var(--muted);
+  font-size: var(--size-small);
+  line-height: 20px;
+}
+
+.list-prompt-image {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-bottom: 8px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+}
+
+.list-prompt-keys {
+  margin-bottom: 24px;
+  padding: 16px;
+  border-top: 1px solid var(--ink);
+  background: var(--pale);
+}
+
+.list-prompt-keys ul {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.list-prompt .list-prompt-upgrade {
+  margin-bottom: 24px;
+  text-align: center;
+}
+
+.list-prompt-upgrade a {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
+.list-prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+@media (max-width: 640px) {
+  .list-prompt-features {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* The owner's list: one row per conversation, the whole row opens it */
+.list-rows {
+  border-top: 1px solid var(--ink);
+}
+
+.list-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 24px;
+  padding-block: 18px;
+  border-bottom: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.list-row:hover {
+  background: var(--pale);
+}
+
+.list-title-cell {
+  min-width: 0;
+}
+
+.list-row .list-title {
+  display: block;
+  color: var(--ink);
+  font-size: var(--size-lead);
+  font-weight: 550;
+  letter-spacing: -0.023em;
+  line-height: 26px;
+}
+
+.list-row .list-description,
+.list-row .list-embed {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: var(--size-small);
+  line-height: 20px;
+}
+
+.list-row .list-people {
+  color: var(--muted);
+  font-size: var(--size-small);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* The privileged list: stacked cards below 48em, seven columns above, as on edge */
+.list-grid {
+  border-top: 1px solid var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.list-grid-head {
+  display: none;
+}
+
+.list-grid-row {
+  display: block;
+  padding-block: 15px;
+  border-bottom: 1px solid var(--rule);
+  font-size: var(--size-small);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.list-grid-row:hover {
+  background: var(--pale);
+}
+
+.list-grid-row .list-grid-topic {
+  color: var(--ink);
+  font-size: 17px;
+  font-weight: 550;
+  line-height: 24px;
+}
+
+.list-grid-row .list-faint {
+  color: var(--muted);
+}
+
+.list-grid .list-label {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+@media (min-width: 48em) {
+  .list-grid {
+    border-top: 0;
+  }
+
+  .list-grid-head,
+  .list-grid-row {
+    display: grid;
+    grid-template-columns: 3fr 1fr 1fr 1.5fr 1.5fr 2fr 1fr;
+    gap: 16px;
+    align-items: baseline;
+  }
+
+  .list-grid-head {
+    padding-block: 8px;
+    border-bottom: 1px solid var(--ink);
+    color: var(--muted);
+    font-size: var(--size-small);
+    line-height: 20px;
+  }
+
+  .list-grid-row {
+    padding-block: 14px;
+  }
+
+  .list-grid .list-label {
+    display: none;
+  }
+
+  .list-grid .list-num {
+    text-align: right;
+  }
+
+  .list-grid .list-mid {
+    text-align: center;
+  }
+}
+
+@media (max-width: 739px) {
+  .list-head {
+    padding: 32px 0 24px;
+  }
+
+  .list-row .list-title {
+    font-size: 18px;
+    line-height: 24px;
+  }
+}
+
+@media (max-width: 480px) {
+  .list-head {
+    padding: 24px 0 20px;
+  }
+
+  .list-row {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 15px 16px;
+  }
+
+  .list-row .list-people {
+    text-align: left;
+  }
+}
