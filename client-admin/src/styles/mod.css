@@ -1,1 +1,284 @@
-/* Area 4, Moderate and Monitor: Moderate. Filled by that area's builder. */
+/* Area 4, Moderate: the comment status links, the comment rows, and the pager every list shares. */
+.admin-mod {
+  container: admin-mod / inline-size;
+  min-width: 0;
+}
+
+.admin-mod .admin-title h3 {
+  color: var(--ink);
+  font-size: var(--size-page);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+/* Comment status links */
+.admin-mod .mod-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 0 30px;
+  padding-top: 6px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.admin-mod .mod-tab {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  margin-bottom: -1px;
+  padding: 12px 0 9px;
+  border-bottom: 3px solid transparent;
+  color: var(--muted);
+  font-size: var(--size-body);
+  font-weight: 450;
+  line-height: 1.5;
+  text-decoration: none;
+}
+
+.admin-mod .mod-tab:hover {
+  color: var(--ink);
+}
+
+.admin-mod .mod-tab:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.admin-mod .mod-tab-current {
+  border-bottom-color: var(--polis);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.admin-mod .mod-count {
+  min-width: 2ch;
+  color: var(--muted);
+  font-size: var(--size-small);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The status links and the list already draw the rules around the page controls */
+.admin-mod .mod-pager > * {
+  margin-top: 0;
+  padding-block: 14px;
+  border-top: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Comments */
+.admin-mod .mod-list {
+  border-top: 1px solid var(--ink);
+}
+
+.admin-mod .mod-body > div > .mod-list:first-child {
+  margin-top: 24px;
+}
+
+.admin-mod .mod-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 184px;
+  align-items: start;
+  gap: 14px 32px;
+  padding: 18px 0 20px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.admin-mod .mod-copy {
+  min-width: 0;
+  padding-top: 6px;
+}
+
+.admin-mod .mod-flag {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--ink);
+  font-size: var(--size-small);
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.admin-mod .mod-flag:empty {
+  display: none;
+}
+
+.admin-mod .mod-text {
+  display: block;
+  color: var(--ink);
+  font-size: 18px;
+  line-height: 1.5;
+  letter-spacing: -0.01em;
+  text-wrap: pretty;
+}
+
+.admin-mod .mod-controls {
+  display: grid;
+  gap: 5px;
+}
+
+.admin-mod .mod-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.admin-mod .mod-decision {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 8px;
+}
+
+.admin-mod .mod-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 8px;
+  min-height: 40px;
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+.admin-mod .mod-meta:has(input:checked) {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.admin-mod .mod-meta input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
+.admin-mod .mod-meta input:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.admin-mod .mod-meta-link {
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.19em;
+  text-decoration-thickness: 1px;
+}
+
+.admin-mod .mod-meta-link:hover {
+  color: var(--ink);
+}
+
+@container admin-mod (min-width: 640px) {
+  /* Accepted and rejected comments have a single decision */
+  .admin-mod .mod-row:has(.mod-decision:only-child) {
+    grid-template-columns: minmax(0, 1fr) 112px;
+  }
+}
+
+@container admin-mod (max-width: 639px) {
+  .admin-mod .mod-row {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 20px;
+  }
+
+  .admin-mod .mod-copy {
+    padding-top: 0;
+  }
+
+  .admin-mod .mod-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+  }
+
+  .admin-mod .mod-decision {
+    flex: 0 0 auto;
+    min-width: 86px;
+    min-height: 44px;
+  }
+
+  .admin-mod .mod-meta {
+    min-height: 44px;
+  }
+}
+
+@container admin-mod (max-width: 520px) {
+  .admin-mod .mod-tabs {
+    justify-content: space-between;
+    gap: 0 8px;
+  }
+
+  .admin-mod .mod-text {
+    font-size: 17px;
+  }
+}
+
+@container admin-mod (max-width: 400px) {
+  .admin-mod .mod-tab {
+    flex-direction: column;
+    flex-grow: 1;
+    align-items: center;
+    gap: 0;
+    padding: 8px 0 5px;
+    font-size: var(--size-small);
+  }
+
+  .admin-mod .mod-count {
+    text-align: center;
+  }
+
+  .admin-mod .mod-decision {
+    min-width: 74px;
+  }
+}
+
+/* The pager (Pagination.js), on every list that has one: Moderate, All Conversations,
+   Invite Codes and Participants. */
+.codes-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  margin-top: 20px;
+  color: var(--muted);
+  font-size: var(--size-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.codes-pagination-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.codes-pagination-controls .admin-button {
+  padding-inline: 10px;
+  font-size: var(--size-small);
+}
+
+.codes-pagination-page {
+  margin-inline: 6px;
+}
+
+@media (max-width: 540px) {
+  .codes-pagination-controls {
+    width: 100%;
+  }
+
+  .codes-pagination-controls .admin-button {
+    flex: 1 1 auto;
+    min-height: 44px;
+  }
+
+  .codes-pagination-page {
+    flex-basis: 100%;
+    order: -1;
+    margin-inline: 0;
+  }
+}

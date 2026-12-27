@@ -6,15 +6,15 @@ const lightGreen500 = '#8bc34a'
 const teal700 = '#00796b'
 const cyan900 = '#006064'
 const colors = [deepOrange600, yellow200, lime300, lightGreen500, teal700, cyan900]
-const blueGrey50 = '#eceff1'
-const blueGrey300 = '#90a4ae'
-const blueGrey700 = '#455a64'
-const grey900 = '#212121'
+const rule = '#d3d8df'
+const border = '#7b8490'
+const muted = '#505763'
+const ink = '#15181d'
 
 // Typography
-const sansSerif = "'Space Mono', monospace"
+const sansSerif = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
 const letterSpacing = 'normal'
-const fontSize = 12
+const fontSize = 14
 
 // Layout
 const padding = 8
@@ -30,7 +30,7 @@ const baseLabelStyles = {
   fontSize,
   letterSpacing,
   padding,
-  fill: blueGrey700,
+  fill: muted,
   stroke: 'transparent',
   strokeWidth: 0
 }
@@ -38,7 +38,6 @@ const baseLabelStyles = {
 const centeredLabelStyles = Object.assign({ textAnchor: 'middle' }, baseLabelStyles)
 
 // Strokes
-const strokeDasharray = '10, 5'
 const strokeLinecap = 'round'
 const strokeLinejoin = 'round'
 
@@ -48,7 +47,11 @@ const theme = {
     {
       style: {
         data: {
-          fill: grey900
+          fill: ink,
+          fillOpacity: 0.13,
+          stroke: ink,
+          strokeWidth: 2,
+          strokeLinejoin
         },
         labels: centeredLabelStyles
       }
@@ -60,8 +63,8 @@ const theme = {
       style: {
         axis: {
           fill: 'transparent',
-          stroke: blueGrey300,
-          strokeWidth: 2,
+          stroke: rule,
+          strokeWidth: 1,
           strokeLinecap,
           strokeLinejoin
         },
@@ -71,8 +74,7 @@ const theme = {
         }),
         grid: {
           fill: 'none',
-          stroke: blueGrey50,
-          strokeDasharray,
+          stroke: rule,
           strokeLinecap,
           strokeLinejoin,
           pointerEvents: 'painted'
@@ -80,13 +82,13 @@ const theme = {
         ticks: {
           fill: 'transparent',
           size: 5,
-          stroke: blueGrey300,
+          stroke: border,
           strokeWidth: 1,
           strokeLinecap,
           strokeLinejoin
         },
         tickLabels: Object.assign({}, baseLabelStyles, {
-          fill: blueGrey700
+          fill: muted
         })
       }
     },
@@ -96,7 +98,7 @@ const theme = {
     {
       style: {
         data: {
-          fill: blueGrey700,
+          fill: muted,
           padding,
           strokeWidth: 0
         },
@@ -110,30 +112,30 @@ const theme = {
       style: {
         max: {
           padding,
-          stroke: blueGrey700,
+          stroke: muted,
           strokeWidth: 1
         },
         maxLabels: baseLabelStyles,
         median: {
           padding,
-          stroke: blueGrey700,
+          stroke: muted,
           strokeWidth: 1
         },
         medianLabels: baseLabelStyles,
         min: {
           padding,
-          stroke: blueGrey700,
+          stroke: muted,
           strokeWidth: 1
         },
         minLabels: baseLabelStyles,
         q1: {
           padding,
-          fill: blueGrey700
+          fill: muted
         },
         q1Labels: baseLabelStyles,
         q3: {
           padding,
-          fill: blueGrey700
+          fill: muted
         },
         q3Labels: baseLabelStyles
       },
@@ -145,13 +147,13 @@ const theme = {
     {
       style: {
         data: {
-          stroke: blueGrey700
+          stroke: muted
         },
         labels: centeredLabelStyles
       },
       candleColors: {
         positive: '#ffffff',
-        negative: blueGrey700
+        negative: muted
       }
     },
     baseProps
@@ -164,7 +166,7 @@ const theme = {
         data: {
           fill: 'transparent',
           opacity: 1,
-          stroke: blueGrey700,
+          stroke: muted,
           strokeWidth: 2
         },
         labels: centeredLabelStyles
@@ -197,7 +199,7 @@ const theme = {
         data: {
           fill: 'transparent',
           opacity: 1,
-          stroke: blueGrey700,
+          stroke: muted,
           strokeWidth: 2
         },
         labels: centeredLabelStyles
@@ -211,7 +213,7 @@ const theme = {
       style: {
         data: {
           padding,
-          stroke: blueGrey50,
+          stroke: rule,
           strokeWidth: 1
         },
         labels: Object.assign({}, baseLabelStyles, { padding: 20 })
@@ -223,7 +225,7 @@ const theme = {
     {
       style: {
         data: {
-          fill: blueGrey700,
+          fill: muted,
           opacity: 1,
           stroke: 'transparent',
           strokeWidth: 0
@@ -245,7 +247,7 @@ const theme = {
       pointerEvents: 'none'
     }),
     flyoutStyle: {
-      stroke: grey900,
+      stroke: ink,
       strokeWidth: 1,
       fill: '#f0f0f0',
       pointerEvents: 'none'
@@ -266,7 +268,7 @@ const theme = {
           pointerEvents: 'none'
         }),
         flyout: {
-          stroke: grey900,
+          stroke: ink,
           strokeWidth: 1,
           fill: '#f0f0f0',
           pointerEvents: 'none'
