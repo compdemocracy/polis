@@ -115,6 +115,30 @@ const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve
 const sent = () => [...net.lines()].sort()
 const count = (line) => net.lines().filter((l) => l === line).length
 const posts = () => net.requests.filter((r) => r.method === 'POST')
+const TOKEN = 'Bearer made-up-access-token'
+
+// Everything sent since the last clear is one creation: exactly one POST
+// /api/v3/reports with no query, the sign-in token and exactly
+// { conversation_id, mod_level } (mod_level of the type given), then exactly
+// one list read, signed in and without a body.
+const expectOneCreation = (mod_level) => {
+  const sentBody = { conversation_id: 'convA', mod_level }
+  expect(net.lines()).toEqual(['POST /api/v3/reports', LIST])
+  const [post, list] = net.requests
+  expect(post).toEqual({
+    method: 'POST',
+    path: '/api/v3/reports',
+    query: '',
+    url: '/api/v3/reports',
+    body: sentBody,
+    rawBody: JSON.stringify(sentBody),
+    auth: TOKEN
+  })
+  expect(Object.keys(post.body)).toEqual(['conversation_id', 'mod_level'])
+  expect(typeof post.body.mod_level).toBe(typeof mod_level)
+  expect(list.auth).toBe(TOKEN)
+  expect(list.rawBody).toBeNull()
+}
 
 const loaded = async (options) => {
   renderAt('/m/convA/reports', options)
@@ -159,7 +183,7 @@ describe('a page load', () => {
     await loaded()
     expect(sent()).toEqual([...SHELL, LIST].sort())
     const list = net.requests.find((r) => r.path === '/api/v3/reports')
-    expect(list.auth).toBe('Bearer made-up-access-token')
+    expect(list.auth).toBe(TOKEN)
     expect(list.body).toBeNull()
     expect(net.writes()).toEqual([])
   })
@@ -194,13 +218,7 @@ describe('creating a report', () => {
     fireEvent.click(screen.getByText(CREATE))
     await waitFor(() => expect(count(LIST)).toBe(1))
     await settle()
-    expect(net.lines()).toEqual(['POST /api/v3/reports', LIST])
-    const [post] = posts()
-    expect(post.query).toBe('')
-    expect(post.auth).toBe('Bearer made-up-access-token')
-    expect(Object.keys(post.body)).toEqual(['conversation_id', 'mod_level'])
-    expect(post.rawBody).toBe(JSON.stringify({ conversation_id: 'convA', mod_level: -2 }))
-    expect(typeof post.body.mod_level).toBe('number')
+    expectOneCreation(-2)
   })
 
   it('with Polis 2 and the select untouched sends the number -2', async () => {
@@ -209,9 +227,8 @@ describe('creating a report', () => {
     net.clear()
     fireEvent.click(screen.getByText(CREATE))
     await waitFor(() => expect(count(LIST)).toBe(1))
-    expect(posts().map((p) => p.rawBody)).toEqual([
-      JSON.stringify({ conversation_id: 'convA', mod_level: -2 })
-    ])
+    await settle()
+    expectOneCreation(-2)
   })
 
   it.each([
@@ -229,10 +246,7 @@ describe('creating a report', () => {
     fireEvent.click(screen.getByText(CREATE))
     await waitFor(() => expect(count(LIST)).toBe(1))
     await settle()
-    expect(net.lines()).toEqual(['POST /api/v3/reports', LIST])
-    expect(posts()[0].rawBody).toBe(
-      JSON.stringify({ conversation_id: 'convA', mod_level: expected })
-    )
+    expectOneCreation(expected)
     expect(typeof posts()[0].body.mod_level).toBe('string')
   })
 
