@@ -40,8 +40,11 @@ const ParticipantManagement = () => {
   const [allowListTotal, setAllowListTotal] = useState(null)
 
   const useXidAllowList = Boolean(settingValue(conversationData, 'use_xid_whitelist'))
+  // The allow list stays in force until a change to it is saved, so the XID
+  // requirement is locked while either the saved or the requested value is on.
+  const allowListInForce = useXidAllowList || Boolean(conversationData?.use_xid_whitelist)
   // An allow list requires an XID even when the standalone switch is off.
-  const xidRequired = useXidAllowList || Boolean(settingValue(conversationData, 'xid_required'))
+  const xidRequired = allowListInForce || Boolean(settingValue(conversationData, 'xid_required'))
   const [activeTab, setActiveTab] = useState('inUse') // 'inUse' | 'allowList'
 
   const hasError = (field) => Boolean(conversationData?.saveErrors?.[field])
@@ -58,7 +61,7 @@ const ParticipantManagement = () => {
 
   const requiredDescription =
     [
-      useXidAllowList && 'people-xid_required-note',
+      allowListInForce && 'people-xid_required-note',
       hasError('xid_required') && 'people-xid_required-error'
     ]
       .filter(Boolean)
@@ -70,6 +73,7 @@ const ParticipantManagement = () => {
   }
 
   const handleXidRequiredToggle = (event) => {
+    if (allowListInForce) return
     const newValue = event.target.checked
     dispatch(handleConversationDataUpdate(conversationData, 'xid_required', newValue))
   }
@@ -139,12 +143,12 @@ const ParticipantManagement = () => {
             data-testid="xid_required"
             checked={xidRequired}
             onChange={handleXidRequiredToggle}
-            disabled={useXidAllowList}
+            disabled={allowListInForce}
             aria-describedby={requiredDescription}
           />
           <div className="people-setting-text">
             <label htmlFor="people-xid_required">XID Required to Vote</label>
-            {useXidAllowList && (
+            {allowListInForce && (
               <p id="people-xid_required-note" className="people-setting-note">
                 Required because XID Allow List is enabled.
               </p>

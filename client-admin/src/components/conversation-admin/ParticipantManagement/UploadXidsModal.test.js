@@ -105,13 +105,77 @@ describe('UploadXidsModal', () => {
     expect(getTextarea()).toHaveValue('')
   })
 
-  it('keeps a first XID containing the letters xid when the file has no header', async () => {
+  // As on edge, a first line containing "xid" or "pid", or a first line with a
+  // comma that does not start with a number, is read as a header and skipped.
+  it('reads a first line containing the letters xid as a header, as edge does', async () => {
     openModal()
     const file = new File(['XID-001\nXID-002'], 'ids.txt', { type: 'text/plain' })
     fireEvent.change(screen.getByLabelText(/browse or drag and drop/), {
       target: { files: [file] }
     })
-    await waitFor(() => expect(getTextarea()).toHaveValue('XID-001\nXID-002'))
+    await waitFor(() => expect(getTextarea()).toHaveValue('XID-002'))
+  })
+
+  describe('posts exactly the identifiers in the file', () => {
+    const chooseFile = (content) =>
+      fireEvent.change(within(getDialog()).getByLabelText(/browse or drag and drop/), {
+        target: { files: [new File([content], 'xids.csv', { type: 'text/csv' })] }
+      })
+
+    const openTable = async () => {
+      PolisNet.polisGet.mockResolvedValue({
+        xids: [],
+        pagination: { limit: 50, offset: 0, total: 0, hasMore: false }
+      })
+      PolisNet.polisPost.mockResolvedValue({})
+      renderWithProviders(<XidAllowListTable conversationId="test123" />)
+      await screen.findByText(/No XIDs in the allow list/)
+      fireEvent.click(screen.getByRole('button', { name: 'Upload XIDs' }))
+    }
+
+    it.each([false, true])(
+      'a header-only file previews nothing and posts nothing (replace all: %s)',
+      async (replaceAll) => {
+        await openTable()
+        chooseFile('id,email\n')
+        await waitFor(() =>
+          expect(screen.queryByText('Processing file...')).not.toBeInTheDocument()
+        )
+        expect(getTextarea()).toHaveValue('')
+        if (replaceAll) fireEvent.click(screen.getByLabelText('Replace all existing XIDs'))
+        expect(getSubmit()).toBeDisabled()
+        fireEvent.click(getSubmit())
+        expect(PolisNet.polisPost).not.toHaveBeenCalled()
+      }
+    )
+
+    const cases = [
+      ['an id,email header', 'id,email\n7,sample\n', ['sample']],
+      ['an XID header', 'XID\nsample-1\nsample-2\n', ['sample-1', 'sample-2']],
+      ['a quoted header', '"participant","external_id"\n7,sample\n', ['sample']],
+      ['a pid,xid header', 'pid,xid\n7,sample-1\n8,sample-2\n', ['sample-1', 'sample-2']],
+      ['headerless pid,xid pairs', '7,sample-1\n8,sample-2\n', ['sample-1', 'sample-2']],
+      ['a first identifier containing xid', 'xid-sample-1\nsample-2\n', ['sample-2']]
+    ]
+
+    it.each(
+      cases.flatMap(([name, content, xids]) => [
+        { name, content, xids, replaceAll: false },
+        { name, content, xids, replaceAll: true }
+      ])
+    )('$name (replace all: $replaceAll)', async ({ content, xids, replaceAll }) => {
+      await openTable()
+      chooseFile(content)
+      await waitFor(() => expect(getTextarea()).toHaveValue(xids.join('\n')))
+      if (replaceAll) fireEvent.click(screen.getByLabelText('Replace all existing XIDs'))
+      fireEvent.click(getSubmit())
+      await waitFor(() => expect(PolisNet.polisPost).toHaveBeenCalledTimes(1))
+      expect(PolisNet.polisPost).toHaveBeenCalledWith('/api/v3/xidAllowList', {
+        xid_allow_list: xids,
+        conversation_id: 'test123',
+        replace_all: replaceAll
+      })
+    })
   })
 
   it.each([0, 1])(

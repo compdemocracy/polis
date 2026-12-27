@@ -32,12 +32,12 @@ const FIXED_MESSAGE =
   "This setting can't change once participants have joined. Start a new conversation to use a different setting."
 const GENERIC_MESSAGE = "Couldn't save this change."
 
-const renderPage = () =>
+const renderPage = (data = conversationData) =>
   renderWithProviders(
     <ConversationDataProvider>
       <ParticipantManagement />
     </ConversationDataProvider>,
-    { preloadedState: { conversationData }, route: '/m/test123/participants' }
+    { preloadedState: { conversationData: data }, route: '/m/test123/participants' }
   )
 
 describe('settingErrorMessage', () => {
@@ -117,6 +117,38 @@ describe('ParticipantManagement settings', () => {
     for (const [, body] of PolisNet.polisPut.mock.calls) {
       expect(body).not.toHaveProperty('xid_required')
     }
+  })
+
+  it('keeps the XID requirement locked through a refused allow list change, and sends no change to it', async () => {
+    let refuse
+    PolisNet.polisPut.mockReturnValueOnce(
+      new Promise((resolve, reject) => {
+        refuse = reject
+      })
+    )
+    renderPage({ ...conversationData, use_xid_whitelist: true, xid_required: true })
+    const required = screen.getByTestId('xid_required')
+    const allowList = screen.getByTestId('use_xid_whitelist')
+
+    fireEvent.click(allowList)
+    // Read now, asserted after the refusal so that a failure leaves no PUT pending.
+    const lockedWhilePending = required.disabled
+    fireEvent.click(required)
+
+    refuse(whitelistFixed())
+    expect(await screen.findByTestId('use_xid_whitelist_error')).toHaveTextContent(FIXED_MESSAGE)
+    fireEvent.click(required)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(lockedWhilePending).toBe(true)
+    expect(allowList).toBeChecked()
+    expect(required).toBeChecked()
+    expect(required).toBeDisabled()
+    expect(PolisNet.polisPut).toHaveBeenCalledTimes(1)
+    expect(PolisNet.polisPut.mock.calls[0][1]).toEqual(
+      expect.objectContaining({ use_xid_whitelist: false })
+    )
+    expect(PolisNet.polisPut.mock.calls[0][1]).not.toHaveProperty('xid_required')
   })
 
   it.each(['xid_required', 'use_xid_whitelist'])(

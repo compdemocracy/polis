@@ -251,25 +251,54 @@ describe('InviteTree', () => {
         })
       })
 
-      it('rejects negative, fractional and oversized counts in either field', async () => {
+      it('rejects negative and fractional counts in either field, and both zero', async () => {
         const store = createMockStore({ treevite_enabled: true })
         renderWithProviders(<InviteTree />, { store })
         await screen.findByText('No waves yet. Create the initial wave below.')
         const perPerson = screen.getByLabelText('Invites per person')
         const owner = screen.getByLabelText('Owner invites')
         const submit = screen.getByRole('button', { name: 'Create wave' })
-        fireEvent.change(owner, { target: { value: '1' } })
-        for (const value of ['-1', '0.5', '1001']) {
-          fireEvent.change(perPerson, { target: { value } })
-          expect(submit).toBeDisabled()
+        for (const [field, other] of [
+          [perPerson, owner],
+          [owner, perPerson]
+        ]) {
+          fireEvent.change(other, { target: { value: '1' } })
+          for (const value of ['-1', '0.5']) {
+            fireEvent.change(field, { target: { value } })
+            expect(submit).toBeDisabled()
+          }
+          fireEvent.change(field, { target: { value: '' } })
         }
         fireEvent.change(perPerson, { target: { value: '0' } })
+        fireEvent.change(owner, { target: { value: '0' } })
+        expect(submit).toBeDisabled()
+        fireEvent.change(owner, { target: { value: '1' } })
         expect(submit).toBeEnabled()
         fireEvent.click(submit)
         await screen.findByText('Created wave 1 with 10 invites.')
         expect(perPerson).toHaveValue(null)
         expect(owner).toHaveValue(null)
         expect(submit).toBeDisabled()
+      })
+
+      // Edge accepts any whole number above 1,000 in either field.
+      it.each([
+        ['invites_per_user', 'Invites per person'],
+        ['owner_invites', 'Owner invites']
+      ])('accepts and posts more than 1,000 as %s', async (field, label) => {
+        const store = createMockStore({ treevite_enabled: true })
+        renderWithProviders(<InviteTree />, { store })
+        await screen.findByText('No waves yet. Create the initial wave below.')
+        fireEvent.change(screen.getByLabelText(label), { target: { value: '1001' } })
+        const submit = screen.getByRole('button', { name: 'Create wave' })
+        expect(submit).toBeEnabled()
+        fireEvent.click(submit)
+        await waitFor(() => {
+          expect(PolisNet.polisPost).toHaveBeenCalledWith('/api/v3/treevite/waves', {
+            conversation_id: 'test123',
+            [field]: 1001
+          })
+        })
       })
 
       it('enables create button when owner invites has value', async () => {

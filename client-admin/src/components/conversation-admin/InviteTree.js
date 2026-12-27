@@ -53,7 +53,7 @@ const InviteTree = () => {
   const canCreate = useMemo(() => {
     const ipu = Number(invitesPerUser || 0)
     const oi = Number(ownerInvites || 0)
-    return [ipu, oi].every((n) => Number.isInteger(n) && n >= 0 && n <= 1000) && (ipu > 0 || oi > 0)
+    return [ipu, oi].every((n) => Number.isInteger(n) && n >= 0) && (ipu > 0 || oi > 0)
   }, [invitesPerUser, ownerInvites])
 
   const handleCreateWave = async () => {

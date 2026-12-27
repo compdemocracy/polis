@@ -18,8 +18,11 @@ const parseFileContent = (content) => {
   }
 
   // Check if first line looks like CSV headers (e.g., "pid,xid", "xid", "XID", etc.)
-  const columns = lines[0].split(',').map((part) => part.trim().replace(/^"|"$/g, '').toLowerCase())
-  const hasHeaders = columns.includes('xid') || columns.includes('pid')
+  const firstLine = lines[0].toLowerCase()
+  const hasHeaders =
+    firstLine.includes('xid') ||
+    firstLine.includes('pid') ||
+    (firstLine.includes(',') && !firstLine.match(/^\d+/))
 
   // If headers detected, skip first line
   const dataLines = hasHeaders ? lines.slice(1) : lines
