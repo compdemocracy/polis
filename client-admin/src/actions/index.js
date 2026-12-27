@@ -186,6 +186,18 @@ export const resetMetadataStore = () => {
 
 const pendingSaves = new Map()
 
+// A queued save outlives the conversation's screens, so the tab warns on
+// closing until every save has been answered, wherever the owner has gone.
+const warnBeforeClosing = (event) => {
+  event.preventDefault()
+  event.returnValue = true
+}
+
+// Sign-out waits for this before it discards the sign-in.
+export const conversationSavesSettled = async () => {
+  while (pendingSaves.size) await Promise.allSettled([...pendingSaves.values()])
+}
+
 const fetchConversationData = (conversation_id) => {
   return PolisNet.polisGet('/api/v3/conversations', {
     conversation_id: conversation_id
@@ -233,7 +245,9 @@ const updateConversationData = (saved, field, value) =>
 export const handleConversationDataUpdate = (conversationData, field, value) => {
   return (dispatch) => {
     const { conversation_id } = conversationData
-    const change = { conversation_id, field, value }
+    // The edit this save submits, so its answer cannot clear a later draft.
+    const revision = conversationData.draftRevisions?.[field]
+    const change = { conversation_id, field, value, revision }
     dispatch({ type: UPDATE_CONVERSATION_DATA_STARTED, ...change })
 
     // Each PUT returns the whole conversation. Apply changes in order, even
@@ -254,8 +268,11 @@ export const handleConversationDataUpdate = (conversationData, field, value) => 
     const previous = pendingSaves.get(conversation_id)
     const saving = previous ? previous.then(send) : send(conversationData)
     pendingSaves.set(conversation_id, saving)
+    window.addEventListener('beforeunload', warnBeforeClosing)
     return saving.finally(() => {
-      if (pendingSaves.get(conversation_id) === saving) pendingSaves.delete(conversation_id)
+      if (pendingSaves.get(conversation_id) !== saving) return
+      pendingSaves.delete(conversation_id)
+      if (!pendingSaves.size) window.removeEventListener('beforeunload', warnBeforeClosing)
     })
   }
 }

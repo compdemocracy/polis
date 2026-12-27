@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { useNavigate } from 'react-router'
+import { conversationSavesSettled } from '../../actions'
 import { setOidcTokenGetter } from '../../util/net'
 
 const SignOut = () => {
@@ -18,6 +19,9 @@ const SignOut = () => {
       try {
         setIsSigningOut(true)
         setError(null)
+
+        // Send any queued settings change while the sign-in is still valid
+        await conversationSavesSettled()
 
         // Clear the token getter first to prevent any new API calls
         setOidcTokenGetter(null)

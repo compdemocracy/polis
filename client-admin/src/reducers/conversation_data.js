@@ -2,7 +2,14 @@
 
 import * as types from '../actions'
 
-const initialState = { loading: false, error: null, pending: [], drafts: {}, saveErrors: {} }
+const initialState = {
+  loading: false,
+  error: null,
+  pending: [],
+  drafts: {},
+  draftRevisions: {},
+  saveErrors: {}
+}
 
 const conversationData = (state = initialState, action) => {
   switch (action.type) {
@@ -23,7 +30,11 @@ const conversationData = (state = initialState, action) => {
       return {
         ...state,
         [action.field]: action.value,
-        drafts: { ...state.drafts, [action.field]: action.value }
+        drafts: { ...state.drafts, [action.field]: action.value },
+        draftRevisions: {
+          ...state.draftRevisions,
+          [action.field]: (state.draftRevisions?.[action.field] || 0) + 1
+        }
       }
     case types.UPDATE_CONVERSATION_DATA_STARTED: {
       if (action.conversation_id !== state.conversation_id) return state
@@ -46,8 +57,9 @@ const conversationData = (state = initialState, action) => {
       const saveErrors = { ...state.saveErrors }
       const saved = action.type === types.UPDATE_CONVERSATION_DATA_SUCCESS
       if (saved) {
-        // Never replace text being typed with an earlier server response.
-        if (drafts[action.field] === action.value) delete drafts[action.field]
+        // Never replace text being typed with an earlier server response, even
+        // when an older edit submitted the same text.
+        if (state.draftRevisions?.[action.field] === action.revision) delete drafts[action.field]
         delete saveErrors[action.field]
       } else {
         saveErrors[action.field] = action.data
