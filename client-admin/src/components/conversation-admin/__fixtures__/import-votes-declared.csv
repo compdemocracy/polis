@@ -1,0 +1,5 @@
+# vote-convention: agree=+1;disagree=-1;pass=0;format=polis-export/1
+vote_id,user_id,vote_value,timestamp,comment_id
+v1,made-up-user,1,2025-01-01T10:05:00Z,550e8400-e29b-41d4-a716-446655440000
+v2,made-up-user,-1,2025-01-01T10:06:00Z,550e8400-e29b-41d4-a716-446655440001
+v3,made-up-user,0,2025-01-01T10:07:00Z,550e8400-e29b-41d4-a716-446655440001
