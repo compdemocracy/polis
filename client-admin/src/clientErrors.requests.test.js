@@ -4,7 +4,8 @@
 // before any application module, over recording transports: navigator.sendBeacon,
 // and the fetch the prelude keeps as its original (its fallback when the beacon
 // is refused). The application's own fetch calls then go through the prelude's
-// wrapper, as in a browser. Each test gets a fresh install, removed afterwards.
+// wrapper, as in a browser. Each test gets a fresh install, removed afterwards,
+// and starts clean even when the test before it failed or ran out of budget.
 //
 // What this cannot show: jsdom fires no unhandledrejection event, so each
 // rejection Jest records is dispatched as the browser would dispatch it; and
@@ -12,7 +13,7 @@
 // here where a browser's carry bundle locations (which can separate signatures).
 import fs from 'fs'
 import path from 'path'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Provider } from 'react-redux'
 import { configureStore } from '@reduxjs/toolkit'
 import { BrowserRouter } from 'react-router'
@@ -71,6 +72,16 @@ const answers =
   }
 const refused = (status) => ({ status, body: { error: 'made-up' } })
 
+// The first require of the application's module tree (transformed, and
+// instrumented under coverage) is the one costly step of this file. It runs once,
+// in beforeAll, with its own wide budget; each test, and each of Testing Library's
+// waits, has a wide budget too, so a box loaded by other suites does not fail them.
+const LOAD_BUDGET_MS = 120000
+const TEST_BUDGET_MS = 30000
+const RESET_BUDGET_MS = 60000
+jest.setTimeout(TEST_BUDGET_MS)
+configure({ asyncUtilTimeout: 10000 })
+
 const response = (status, body) => {
   const text = body === null || body === undefined ? '' : JSON.stringify(body)
   return {
@@ -86,16 +97,22 @@ const response = (status, body) => {
 
 let sent // every fetch that reached the transport: { method, path, url, auth, rawBody, init }
 let beacons // every beacon attempt: { url, type, blob, accepted }
+let held // the reporter's delayed flushes, held: the delay of each
 let installed // what install() replaced, to put back
 
 // The recording transports, then the prelude over them, as the document does.
+// Each install records into its own lists, so that nothing left over from an
+// earlier install can add to the running test's.
 const install = ({ respond, beacon = () => true }) => {
-  sent = []
-  beacons = []
+  const record = { sent: [], beacons: [], held: [] }
+  sent = record.sent
+  beacons = record.beacons
+  held = record.held
   window.sessionStorage.clear()
   jest.spyOn(Date, 'now').mockReturnValue(NOW)
   const before = {
     fetch: window.fetch,
+    setTimeout: window.setTimeout,
     error: console.error,
     warn: console.warn,
     open: XMLHttpRequest.prototype.open,
@@ -112,7 +129,7 @@ const install = ({ respond, beacon = () => true }) => {
       rawBody: init.body ?? null,
       init
     }
-    sent.push(request)
+    record.sent.push(request)
     return Promise.resolve()
       .then(() => respond(request))
       .then((answer) =>
@@ -126,11 +143,22 @@ const install = ({ respond, beacon = () => true }) => {
     writable: true,
     value: (url, blob) => {
       const attempt = { url, type: blob.type, blob, accepted: false }
-      beacons.push(attempt)
+      record.beacons.push(attempt)
       attempt.accepted = beacon()
       return attempt.accepted
     }
   })
+  // The reporter's own delayed flush (a repeat waits for it, or for pagehide) is
+  // held and recorded, not left to the wall clock: on a loaded box it could fire
+  // between a test's steps, and one left by an earlier install could fire into a
+  // later test. The tests assert what is sent at once and what is sent at pagehide.
+  window.setTimeout = function (callback, delay, ...rest) {
+    if (/\bat schedule \(eval at /.test(new Error().stack)) {
+      record.held.push(delay)
+      return -record.held.length
+    }
+    return before.setTimeout.call(this, callback, delay, ...rest)
+  }
   // Quiet consoles under the prelude; it wraps them as it wraps the browser's.
   console.error = jest.fn()
   console.warn = jest.fn()
@@ -165,6 +193,7 @@ const uninstall = () => {
     target.removeEventListener(name, callback, capture)
   )
   window.fetch = before.fetch
+  window.setTimeout = before.setTimeout
   console.error = before.error
   console.warn = before.warn
   XMLHttpRequest.prototype.open = before.open
@@ -217,11 +246,67 @@ const renderReports = (options) => {
   )
 }
 
-afterEach(() => {
+// A test whose budget runs out goes on running: its waits can still find the
+// next test's screen, and its act() scopes can overlap the next test's, which
+// React reports with console.error, to the next test's reporter. So each body is
+// recorded, and the next test starts only once it has settled.
+// And a rejection that its screen raises after it has ended is recorded by Jest
+// against the next test: those are marked handled before the next test starts.
+let previous = { settled: true, resolved: true, done: Promise.resolve() }
+const isolated = (body) =>
+  function (...args) {
+    const run = Promise.resolve().then(() => body.apply(this, args))
+    const state = { settled: false, resolved: false }
+    state.done = run
+      .then(
+        () => {
+          state.resolved = true
+        },
+        () => {}
+      )
+      .finally(() => {
+        state.settled = true
+      })
+    previous = state
+    return run
+  }
+// The tests below use this it(), which runs each body through isolated().
+const jestIt = globalThis.it
+const it = (name, body, budget) => jestIt(name, isolated(body), budget)
+it.each = (table) => (name, body, budget) => jestIt.each(table)(name, isolated(body), budget)
+
+beforeAll(() => {
+  install({ respond: answers() })
+  loadApplication()
+  uninstall()
+  jest.restoreAllMocks()
+}, LOAD_BUDGET_MS)
+
+const reset = () => {
+  cleanup()
   if (setOidcTokenGetter) setOidcTokenGetter(null)
   uninstall()
   jest.restoreAllMocks()
-})
+  sent = []
+  beacons = []
+  held = []
+  window.sessionStorage.clear()
+}
+
+beforeEach(async () => {
+  const before = previous
+  const ranOut = !before.settled
+  await before.done
+  if (ranOut || !before.resolved) {
+    await settle()
+    const recorded = recordedRejections()
+    recorded.forEach((_, promise) => promise.catch(() => {}))
+    recorded.clear()
+  }
+  reset()
+}, RESET_BUDGET_MS)
+
+afterEach(reset)
 
 const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
 
@@ -239,16 +324,21 @@ const pagehide = async () => {
   })
 }
 
+// The unhandled rejections Jest has recorded for the running test, by promise.
+const recordedRejections = () => {
+  const key = Object.getOwnPropertySymbols(globalThis).find(
+    (s) => s.description === 'JEST_STATE_SYMBOL'
+  )
+  return globalThis[key].currentlyRunningTest.unhandledRejectionErrorByPromise
+}
+
 // jsdom fires no unhandledrejection event. Each rejection Jest has recorded for
 // the running test is dispatched to the window with its reason, as a browser
 // does, then handled so that the test can go on. Returns the messages.
 const dispatchUnhandledRejections = async () => {
   await settle()
   await settle()
-  const key = Object.getOwnPropertySymbols(globalThis).find(
-    (s) => s.description === 'JEST_STATE_SYMBOL'
-  )
-  const recorded = globalThis[key].currentlyRunningTest.unhandledRejectionErrorByPromise
+  const recorded = recordedRejections()
   const entries = Array.from(recorded.entries())
   await act(async () => {
     for (const [, reason] of entries) {
@@ -422,6 +512,8 @@ describe('POST /api/v3/clientErrors', () => {
       true
     )
     expect(fallbacks()).toEqual([])
+    // The repeat armed the reporter's delayed flush once; pagehide sent it instead.
+    expect(held).toEqual([1000])
     expect(screen.getByText('Loading Reports...')).toBeInTheDocument()
   })
 
@@ -462,6 +554,7 @@ describe('POST /api/v3/clientErrors', () => {
     expect(await dispatchUnhandledRejections()).toHaveLength(1)
     // Repeats of a signature wait; nothing more is sent before pagehide.
     expectFallbacks([fetchReport, consoleReport, rejectionReport])
+    expect(held).toEqual([1000])
 
     await pagehide()
     const repeats = [
