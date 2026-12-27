@@ -5,6 +5,11 @@
 // POST /api/v3/votes-bulk { csv, conversation_id } (BYODConfig). The browser sends
 // the file's text as read: it converts no vote sign (the server reads the file in
 // the export convention). Locators are edge's ids, so this runs against edge too.
+// The votes file is a fixture beside this test, a votes CSV that declares its
+// convention on its first line, as the server's import fixtures do; the test
+// reads each vote's sign from that declaration, never from a number of its own.
+import { readFileSync } from 'fs'
+import path from 'path'
 import { act, fireEvent, render, waitFor } from '@testing-library/react'
 import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
@@ -74,14 +79,30 @@ const choose = async ([input, button], text) => {
 const COMMENTS_CSV =
   'comment_text,original_id\r\nA made-up comment,550e8400-e29b-41d4-a716-446655440000\r\n"Une, deux é",550e8400-e29b-41d4-a716-446655440001\n'
 
-const VOTES_CSV =
-  '# vote-convention: agree=+1;disagree=-1;pass=0;format=polis-export/1\n' +
-  'vote_id,user_id,vote_value,timestamp,comment_id\r\n' +
-  'v1,made-up-user,1,2025-01-01T10:05:00Z,550e8400-e29b-41d4-a716-446655440000\r\n' +
-  'v2,made-up-user,-1,2025-01-01T10:06:00Z,550e8400-e29b-41d4-a716-446655440001\r\n' +
-  'v3,made-up-user,0,2025-01-01T10:07:00Z,550e8400-e29b-41d4-a716-446655440001\n'
+const VOTES_CSV = readFileSync(
+  path.join(__dirname, '__fixtures__', 'import-votes-declared.csv'),
+  'utf8'
+)
 
 describe('Import: requests', () => {
+  it('the votes fixture declares its convention and has an agree, a disagree and a pass row', () => {
+    const DECLARATION = '# vote-convention: '
+    const [first, header, ...rows] = VOTES_CSV.split('\n')
+    expect(first.startsWith(DECLARATION)).toBe(true)
+    const declared = Object.fromEntries(
+      first
+        .slice(DECLARATION.length)
+        .split(';')
+        .map((part) => part.split('='))
+    )
+    expect(declared.format).toBe('polis-export/1')
+    // Both line endings are in the file, so the byte-for-byte check below covers both.
+    expect(header.endsWith('\r')).toBe(true)
+    const column = header.replace(/\r$/, '').split(',').indexOf('vote_value')
+    const values = rows.filter(Boolean).map((row) => row.replace(/\r$/, '').split(',')[column])
+    expect(values).toEqual([declared.agree.replace(/^\+/, ''), declared.disagree, declared.pass])
+  })
+
   it('mounting sends nothing', async () => {
     await renderImport()
     expect(net.requests).toHaveLength(0)
