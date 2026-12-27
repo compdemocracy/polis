@@ -4,7 +4,7 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 
 import { ConversationDataProvider } from '../../util/conversation_data'
 import { renderWithProviders } from '../../test-utils'
-import { recordRequests, reply } from '../../test-request-recorder'
+import { readBlob, recordDownloads, recordRequests, reply } from '../../test-request-recorder'
 import InviteCodes from './InviteCodes'
 
 const WAVES_READ = 'GET /api/v3/treevite/waves?conversation_id=convA'
@@ -129,17 +129,42 @@ describe('Invite Codes requests', () => {
     expect(screen.getByText('Showing 1-50 of 120 items')).toBeInTheDocument()
   })
 
-  it('downloads the CSV with one authenticated GET', async () => {
+  it('downloads the CSV with one authenticated GET and saves its bytes under the file name', async () => {
     const alert = jest.spyOn(window, 'alert').mockImplementation(() => {})
+    const CSV = 'invite_code,wave\nMADEUP1,1\n'
+    const base = respond
+    respond = (r) => (r.path === '/api/v3/treevite/invites/csv' ? CSV : base(r))
     renderCodes()
     await screen.findByText('CODE1')
     net.clear()
 
+    const downloads = recordDownloads()
+    const iso = jest
+      .spyOn(Date.prototype, 'toISOString')
+      .mockReturnValue('2026-01-02T03:04:05.678Z')
     fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }))
-    await waitFor(() => expect(net.requests).toHaveLength(1))
+    await waitFor(() => expect(downloads.revoked).toHaveLength(1))
+    iso.mockRestore()
     await settle()
+    downloads.restore()
+
     expect(net.lines()).toEqual(['GET /api/v3/treevite/invites/csv?conversation_id=convA'])
     expect(net.requests[0].auth).toBe('Bearer made-up-access-token')
+    // Edge's path to its end: the reply's bytes as an object URL, an anchor in the
+    // document named treevite_invites_<conversation>_<ISO time, : and . as ->.csv,
+    // clicked once, removed, and the URL revoked; no alert.
+    expect(downloads.saved).toEqual([
+      {
+        href: 'blob:made-up-download',
+        download: 'treevite_invites_convA_2026-01-02T03-04-05-678Z.csv',
+        inDocument: true
+      }
+    ])
+    expect(downloads.blobs).toHaveLength(1)
+    expect(await readBlob(downloads.blobs[0])).toBe(CSV)
+    expect(downloads.revoked).toEqual(['blob:made-up-download'])
+    expect(document.querySelectorAll('a[download]')).toHaveLength(0)
+    expect(alert).not.toHaveBeenCalled()
     alert.mockRestore()
   })
 

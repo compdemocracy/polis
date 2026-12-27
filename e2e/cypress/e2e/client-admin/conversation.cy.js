@@ -270,7 +270,7 @@ describe('Client Admin: Conversation Management', () => {
       cy.get('h3').should('contain.text', 'Distribute')
 
       // Should see sharing URL
-      cy.contains('Share').should('exist')
+      cy.contains('Participant link').should('exist')
 
       const { host: polisHost } = getPolisURL()
 

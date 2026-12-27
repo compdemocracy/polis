@@ -108,14 +108,6 @@ describe('Distribute: requests', () => {
   })
 
   it("the XID download is one authenticated GET of the CSV, saved under edge's file name", async () => {
-    // The recorder's replies carry no blob(); give the one download reply its bytes.
-    const recorded = global.fetch
-    global.fetch = jest.fn((input, init) =>
-      recorded(input, init).then((response) => ({
-        ...response,
-        blob: () => response.text().then((t) => new Blob([t], { type: 'text/csv' }))
-      }))
-    )
     global.URL.createObjectURL = jest.fn(() => 'blob:made-up')
     global.URL.revokeObjectURL = jest.fn()
     const saved = []

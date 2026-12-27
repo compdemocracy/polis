@@ -5,7 +5,13 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 
 import { ConversationDataProvider } from '../../util/conversation_data'
 import { renderWithProviders } from '../../test-utils'
-import { deferred, recordRequests, reply } from '../../test-request-recorder'
+import {
+  deferred,
+  readBlob,
+  recordDownloads,
+  recordRequests,
+  reply
+} from '../../test-request-recorder'
 import ParticipantManagement from './ParticipantManagement'
 
 const STORED = {
@@ -219,25 +225,61 @@ describe('Participants requests', () => {
     expect(net.lines()).toEqual([XIDS_READ(), XIDS_READ(50), XIDS_READ(100)])
   })
 
-  it('downloads each list with one authenticated GET', async () => {
+  it('downloads each list with one authenticated GET and saves its bytes under the file name', async () => {
     const alert = jest.spyOn(window, 'alert').mockImplementation(() => {})
+    const IN_USE_CSV = 'pid,xid\n1,in-use-1\n'
+    const ALLOW_CSV = 'xid\nallow-1\nallow-2\n'
+    const base = respond
+    respond = (r) =>
+      r.path === '/api/v3/xids/csv'
+        ? IN_USE_CSV
+        : r.path === '/api/v3/xidAllowList/csv'
+          ? ALLOW_CSV
+          : base(r)
     renderPage()
     await screen.findByText('in-use-1')
     net.clear()
+    const downloads = recordDownloads()
+    const iso = jest
+      .spyOn(Date.prototype, 'toISOString')
+      .mockReturnValue('2026-01-02T03:04:05.678Z')
     fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }))
     await waitFor(() => expect(net.requests).toHaveLength(1))
+    await waitFor(() => expect(downloads.revoked).toHaveLength(1))
 
     fireEvent.click(screen.getByRole('button', { name: 'XIDs Allowed' }))
     await screen.findByText('allow-2')
     fireEvent.click(screen.getByRole('button', { name: 'Download CSV' }))
     await waitFor(() => expect(net.requests).toHaveLength(3))
+    await waitFor(() => expect(downloads.revoked).toHaveLength(2))
+    iso.mockRestore()
     await settle()
+    downloads.restore()
     expect(net.lines()).toEqual([
       'GET /api/v3/xids/csv?conversation_id=convA',
       ALLOW_READ,
       'GET /api/v3/xidAllowList/csv?conversation_id=convA'
     ])
     expect(net.requests.every((r) => r.auth === 'Bearer made-up-access-token')).toBe(true)
+    // Edge's path to its end for each list: the reply's bytes as an object URL, an
+    // anchor in the document named <list>_<conversation>_<ISO time, : and . as ->.csv,
+    // clicked once, removed, and the URL revoked; no alert.
+    expect(downloads.saved).toEqual([
+      {
+        href: 'blob:made-up-download',
+        download: 'xids_in_use_convA_2026-01-02T03-04-05-678Z.csv',
+        inDocument: true
+      },
+      {
+        href: 'blob:made-up-download',
+        download: 'xid_allow_list_convA_2026-01-02T03-04-05-678Z.csv',
+        inDocument: true
+      }
+    ])
+    expect(await Promise.all(downloads.blobs.map(readBlob))).toEqual([IN_USE_CSV, ALLOW_CSV])
+    expect(downloads.revoked).toEqual(['blob:made-up-download', 'blob:made-up-download'])
+    expect(document.querySelectorAll('a[download]')).toHaveLength(0)
+    expect(alert).not.toHaveBeenCalled()
     alert.mockRestore()
   })
 })

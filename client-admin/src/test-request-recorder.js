@@ -8,7 +8,13 @@
 // rawBody, auth }. body is the parsed JSON body (key order kept), rawBody the
 // string sent. respond(request) returns the reply: a plain value is a 200 JSON
 // body, reply(status, body) any other status, a promise holds the reply until it
-// settles (see deferred()), a throw rejects the fetch. Nothing else is stubbed.
+// settles (see deferred()), a throw rejects the fetch. Each reply also gives
+// blob() (the reply's text as a Blob, typed as its content-type header says),
+// so a download runs to its end. Nothing else is stubbed.
+//
+// recordDownloads() records what a download hands the browser: for each anchor
+// clicked, its href and file name, and the Blob given to URL.createObjectURL;
+// readBlob(blob) reads a Blob's text.
 import { setOidcTokenGetter } from './util/net'
 
 const REPLY = Symbol('reply')
@@ -51,6 +57,8 @@ const parseBody = (raw) => {
   }
 }
 
+const CONTENT_TYPE = 'application/json'
+
 const makeResponse = (status, body) => {
   const text =
     body === null || body === undefined
@@ -62,9 +70,10 @@ const makeResponse = (status, body) => {
     status,
     ok: status >= 200 && status < 300,
     statusText: String(status),
-    headers: { get: (name) => (name.toLowerCase() === 'content-type' ? 'application/json' : null) },
+    headers: { get: (name) => (name.toLowerCase() === 'content-type' ? CONTENT_TYPE : null) },
     json: () => Promise.resolve(JSON.parse(text)),
     text: () => Promise.resolve(text),
+    blob: () => Promise.resolve(new Blob([text], { type: CONTENT_TYPE })),
     clone: () => makeResponse(status, body)
   }
   return response
@@ -124,6 +133,44 @@ export function recordRequests({ respond = () => ({}), token = 'made-up-access-t
     restore: () => {
       globalThis.fetch = originalFetch
       if (token !== null) setOidcTokenGetter(null)
+    }
+  }
+}
+
+export const readBlob = (blob) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsText(blob)
+  })
+
+export function recordDownloads({ objectUrl = 'blob:made-up-download' } = {}) {
+  const originalCreate = window.URL.createObjectURL
+  const originalRevoke = window.URL.revokeObjectURL
+  const blobs = []
+  const saved = []
+  const revoked = []
+  window.URL.createObjectURL = jest.fn((blob) => {
+    blobs.push(blob)
+    return objectUrl
+  })
+  window.URL.revokeObjectURL = jest.fn((url) => revoked.push(url))
+  const click = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
+    saved.push({
+      href: this.getAttribute('href'),
+      download: this.download,
+      inDocument: document.body.contains(this)
+    })
+  })
+  return {
+    blobs,
+    saved,
+    revoked,
+    restore: () => {
+      window.URL.createObjectURL = originalCreate
+      window.URL.revokeObjectURL = originalRevoke
+      click.mockRestore()
     }
   }
 }

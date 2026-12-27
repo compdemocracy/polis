@@ -80,7 +80,7 @@ describe('Client Admin: Participant Management', () => {
       cy.visit(`/m/${conversationId}/participants`)
       cy.wait('@loadXids')
 
-      cy.contains('h3', 'Participant Management').should('be.visible')
+      cy.contains('h3', 'Participants').should('be.visible')
       cy.contains(`conversation ${conversationId}`).should('be.visible')
 
       cy.get('[data-testid="xid_required"]').should('not.be.checked')

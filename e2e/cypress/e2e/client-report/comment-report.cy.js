@@ -103,8 +103,8 @@ describe('Client Report: Comment Report Generation', () => {
       // Set up intercept for the report creation API call
       cy.intercept('POST', '/api/v3/reports').as('createReport')
 
-      // Click the "Create report url" button
-      cy.get('button').contains('Create report url').click()
+      // Click the "Create report link" button
+      cy.get('button').contains('Create report link').click()
 
       // Wait for the API call to complete
       cy.wait('@createReport').then((interception) => {
