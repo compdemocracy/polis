@@ -22,6 +22,7 @@ const Conversations = () => {
   const userState = useSelector((state) => state.user)
   const superAdmin = isSuperAdmin(userState)
 
+  const [interstitialVisible, setInterstitialVisible] = useState(false)
   const [activeView, setActiveView] = useState('my') // 'my' | 'all'
   const [allConversations, setAllConversations] = useState(null)
   const [allLoading, setAllLoading] = useState(false)
@@ -283,7 +284,94 @@ const Conversations = () => {
     <div className="admin-list">
       <div className="list-head">
         <h3 className="list-heading">All Conversations</h3>
-        <button className="admin-button admin-primary" onClick={() => onNewClicked()}>
+        {interstitialVisible && (
+          <div className="list-prompt-backdrop">
+            <div className="list-prompt">
+              <button
+                className="list-prompt-close"
+                title="Close"
+                aria-label="Close"
+                onClick={() => {
+                  onNewClicked()
+                  setInterstitialVisible(false)
+                }}>
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="24"
+                  height="24"
+                  fill="currentColor"
+                  viewBox="0 0 24 24">
+                  <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+                </svg>
+              </button>
+              <h2 className="list-prompt-title">Introducing Polis 2: AI-Powered Insights</h2>
+              <p className="list-prompt-lead">
+                Unlock deeper understanding from your conversations with Polis 2, our advanced
+                analytics, moderation, and AI reporting suite.
+              </p>
+
+              <div className="list-prompt-features">
+                <div>
+                  <h4>Advanced Statistical Analysis</h4>
+                  {/* eslint-disable-next-line jsx-a11y/alt-text -- edge's image, which has no alt on edge */}
+                  <img src="/bg_map.png" className="list-prompt-image" />
+                  <p>
+                    Go beyond opinion groups with interactive topic maps and advanced data
+                    visualizations. See how ideas connect and identify key areas of contention and
+                    consensus.
+                  </p>
+                </div>
+                <div>
+                  <h4>AI-Generated Reports</h4>
+                  {/* eslint-disable-next-line jsx-a11y/alt-text -- edge's image, which has no alt on edge */}
+                  <img src="/bg_collective.png" className="list-prompt-image" />
+                  <p>
+                    Let Polis 2 do the heavy lifting. Get AI-generated summaries, consensus
+                    statements, and detailed reports on conversation dynamics and key topics.
+                  </p>
+                </div>
+              </div>
+
+              <div className="list-prompt-keys">
+                <h4>Key Polis 2 Features:</h4>
+                <ul>
+                  <li>Conversation Summaries</li>
+                  <li>Automated Topic Reporting</li>
+                  <li>Identification of Consensus Statements</li>
+                  <li>Divisive Comment Analysis</li>
+                </ul>
+              </div>
+
+              <p className="list-prompt-upgrade">
+                Ready to supercharge your analysis?
+                <br />
+                <a href="https://pro.pol.is/" target="_blank" rel="noopener noreferrer">
+                  Upgrade to a Pro plan to access Polis 2.
+                </a>
+              </p>
+
+              <div className="list-prompt-actions">
+                <button
+                  className="admin-button"
+                  onClick={() => {
+                    onNewClicked()
+                    setInterstitialVisible(false)
+                  }}>
+                  Maybe Later
+                </button>
+                <button
+                  className="admin-button admin-primary"
+                  onClick={() => {
+                    onNewClicked()
+                    setInterstitialVisible(false)
+                  }}>
+                  Create Conversation
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        <button className="admin-button admin-primary" onClick={() => setInterstitialVisible(true)}>
           Create new conversation
         </button>
       </div>

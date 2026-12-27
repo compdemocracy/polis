@@ -130,6 +130,19 @@ describe('Integrate', () => {
     expect(screen.getByRole('heading', { name: 'Integrate' }).tagName).toBe('H3')
   })
 
+  it("shows edge's instructions, word for word", async () => {
+    renderAt('/integrate')
+    await screen.findByRole('heading', { name: 'Integrate' })
+    for (const words of [
+      'Copy and paste this code into your content management template. Each page (article, post) requires a unique string in the "PAGE_ID" field. This should be consistent over time and unique to each of your pages (like the article title).',
+      'When this embed code loads on your website, it will either create a new conversation (if one is not already associated with the string passed into PAGE_ID) or load an existing conversation.',
+      'This embed code will keep track of what conversations belongs on what pages via the data-page_id HTML attribute.',
+      'Simply replace "PAGE_ID", either manually or in your templates, to create new conversations and load existing ones in the right place.'
+    ]) {
+      expect(screen.getByText(words).textContent).toBe(words)
+    }
+  })
+
   it('has no control, and no click on it sends anything or moves', async () => {
     renderAt('/integrate')
     const pre = await waitFor(() => {

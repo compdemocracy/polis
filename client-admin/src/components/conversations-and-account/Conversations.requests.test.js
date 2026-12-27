@@ -1,8 +1,7 @@
 // The conversation lists' requests, read at the transport, with the real App,
 // store, router, actions and network helper. The expected requests are the ones
-// edge's code sends for the same gesture; the one departure, recorded here, is
-// that New conversation creates at once (edge opened a prompt whose every exit
-// created).
+// edge's code sends for the same gesture, New conversation's prompt and its
+// three exits included.
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Provider } from 'react-redux'
 import { configureStore } from '@reduxjs/toolkit'
@@ -127,13 +126,10 @@ const onJsdomError = (e) => {
 }
 const documentLoads = () => navigationErrors.length
 
-// Edge opened a prompt here whose Create exit created; the reskin creates on the
-// button itself. The second click finds nothing in the reskin; it lets this file
-// run unchanged against edge's code, where the expected requests were read.
+// Opens the prompt and leaves it by its Create Conversation exit.
 const create = () => {
   fireEvent.click(screen.getByRole('button', { name: 'Create new conversation' }))
-  const edgeExit = screen.queryByRole('button', { name: 'Create Conversation' })
-  if (edgeExit) fireEvent.click(edgeExit)
+  fireEvent.click(screen.getByRole('button', { name: 'Create Conversation' }))
 }
 
 const ready = async () => {
@@ -220,35 +216,137 @@ describe('the owner list', () => {
 })
 
 describe('New conversation', () => {
-  it('sends nothing until it is activated, and opens no prompt', async () => {
+  const opener = () => screen.getByRole('button', { name: 'Create new conversation' })
+  const exits = {
+    'the X': () => screen.getByRole('button', { name: 'Close' }),
+    'Maybe Later': () => screen.getByRole('button', { name: 'Maybe Later' }),
+    'Create Conversation': () => screen.getByRole('button', { name: 'Create Conversation' })
+  }
+  const promptShown = () => screen.queryByText('Introducing Polis 2: AI-Powered Insights')
+
+  it('sends nothing on page load and shows no prompt until the button is pressed', async () => {
     renderAt('/')
     await ready()
     expect(net.writes()).toEqual([])
+    expect(promptShown()).not.toBeInTheDocument()
     expect(screen.queryByText('Maybe Later')).not.toBeInTheDocument()
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
-  it('creates at once with one POST of exactly {is_draft:true,is_active:true}, then loads a new document', async () => {
+  it("opening the prompt sends nothing, with edge's exits, link and images", async () => {
     renderAt('/')
     await ready()
     net.clear()
-    create()
-    await waitFor(() => expect(documentLoads()).toBe(1))
+    fireEvent.click(opener())
     await settle()
-    expect(net.requests).toHaveLength(1)
-    const [post] = net.requests
-    expect(post).toMatchObject({
-      method: 'POST',
-      path: '/api/v3/conversations',
-      query: '',
-      auth: 'Bearer made-up-access-token'
-    })
-    expect(post.rawBody).toBe('{"is_draft":true,"is_active":true}')
-    expect(Object.keys(post.body)).toEqual(['is_draft', 'is_active'])
-    // Not a router move: the list is still the page this document shows.
-    expect(window.location.pathname).toBe('/')
-    expect(screen.getByText('First made-up topic')).toBeInTheDocument()
-    expect(documentLoads()).toBe(1)
+    expect(promptShown()).toBeInTheDocument()
+    expect(net.requests).toEqual([])
+    expect(documentLoads()).toBe(0)
+    const close = exits['the X']()
+    expect(close).toHaveAttribute('title', 'Close')
+    const link = screen.getByRole('link', { name: 'Upgrade to a Pro plan to access Polis 2.' })
+    expect(link).toHaveAttribute('href', 'https://pro.pol.is/')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(Array.from(document.querySelectorAll('img'), (i) => i.getAttribute('src'))).toEqual([
+      '/bg_map.png',
+      '/bg_collective.png'
+    ])
+    expect(document.querySelectorAll('form, input, textarea, dialog')).toHaveLength(0)
+    for (const b of Object.values(exits)) expect(b()).not.toBeDisabled()
+  })
+
+  it('pressing the button twice opens one prompt and sends nothing', async () => {
+    renderAt('/')
+    await ready()
+    net.clear()
+    fireEvent.click(opener())
+    fireEvent.click(opener())
+    await settle()
+    expect(screen.getAllByText('Introducing Polis 2: AI-Powered Insights')).toHaveLength(1)
+    expect(net.requests).toEqual([])
+    expect(documentLoads()).toBe(0)
+  })
+
+  it("the prompt's text, images and backdrop are not click targets, and Escape does not close it", async () => {
+    renderAt('/')
+    await ready()
+    net.clear()
+    fireEvent.click(opener())
+    const title = promptShown()
+    const backdrop = title.parentElement.parentElement
+    for (const el of [backdrop, ...Array.from(backdrop.querySelectorAll('*'))]) {
+      if (el.closest('button, a')) continue
+      fireEvent.click(el)
+    }
+    fireEvent.keyDown(title, { key: 'Escape', code: 'Escape' })
+    fireEvent.keyDown(document.body, { key: 'Escape', code: 'Escape' })
+    await settle()
+    expect(promptShown()).toBeInTheDocument()
+    expect(net.requests).toEqual([])
+    expect(documentLoads()).toBe(0)
+  })
+
+  it.each(Object.keys(exits))(
+    '%s sends one POST of exactly {is_draft:true,is_active:true}, closes the prompt and loads a new document',
+    async (exit) => {
+      renderAt('/')
+      await ready()
+      net.clear()
+      fireEvent.click(opener())
+      fireEvent.click(exits[exit]())
+      await waitFor(() => expect(documentLoads()).toBe(1))
+      await settle()
+      expect(net.requests).toHaveLength(1)
+      const [post] = net.requests
+      expect(post).toMatchObject({
+        method: 'POST',
+        path: '/api/v3/conversations',
+        query: '',
+        auth: 'Bearer made-up-access-token'
+      })
+      expect(post.rawBody).toBe('{"is_draft":true,"is_active":true}')
+      expect(Object.keys(post.body)).toEqual(['is_draft', 'is_active'])
+      expect(promptShown()).not.toBeInTheDocument()
+      // Not a router move: the list is still the page this document shows.
+      expect(window.location.pathname).toBe('/')
+      expect(screen.getByText('First made-up topic')).toBeInTheDocument()
+      expect(documentLoads()).toBe(1)
+    }
+  )
+
+  it.each(Object.keys(exits))(
+    'two quick clicks on %s send one POST (the prompt is gone after the first)',
+    async (exit) => {
+      renderAt('/')
+      await ready()
+      net.clear()
+      fireEvent.click(opener())
+      const button = exits[exit]()
+      fireEvent.click(button)
+      fireEvent.click(button)
+      await waitFor(() => expect(documentLoads()).toBe(1))
+      await settle()
+      expect(net.lines()).toEqual(['POST /api/v3/conversations'])
+      expect(documentLoads()).toBe(1)
+    }
+  )
+
+  it('opening the prompt again after an exit and leaving by another exit sends one more POST', async () => {
+    renderAt('/')
+    await ready()
+    net.clear()
+    fireEvent.click(opener())
+    fireEvent.click(exits['Maybe Later']())
+    await waitFor(() => expect(documentLoads()).toBe(1))
+    fireEvent.click(opener())
+    fireEvent.click(exits['Create Conversation']())
+    await waitFor(() => expect(documentLoads()).toBe(2))
+    await settle()
+    expect(net.lines()).toEqual(['POST /api/v3/conversations', 'POST /api/v3/conversations'])
+    expect(net.writes().map((w) => w.rawBody)).toEqual([
+      '{"is_draft":true,"is_active":true}',
+      '{"is_draft":true,"is_active":true}'
+    ])
   })
 
   it("assigns '/m/' + the reply's conversation_id to window.location", async () => {
@@ -261,22 +359,6 @@ describe('New conversation', () => {
     expect(window.location.pathname).toBe('/')
     expect(net.writes()).toHaveLength(1)
     window.history.replaceState({}, '', '/')
-  })
-
-  it('sends one POST per activation (two activations, two drafts)', async () => {
-    renderAt('/')
-    await ready()
-    net.clear()
-    const button = screen.getByRole('button', { name: 'Create new conversation' })
-    fireEvent.click(button)
-    fireEvent.click(button)
-    await waitFor(() => expect(documentLoads()).toBe(2))
-    await settle()
-    expect(net.lines()).toEqual(['POST /api/v3/conversations', 'POST /api/v3/conversations'])
-    expect(net.writes().map((w) => w.rawBody)).toEqual([
-      '{"is_draft":true,"is_active":true}',
-      '{"is_draft":true,"is_active":true}'
-    ])
   })
 
   it('on a refused POST still loads a new document, as edge does (its address is /m/undefined)', async () => {
