@@ -96,13 +96,27 @@ describe('Distribute: requests', () => {
     )
     expect(net.requests.every((r) => r.auth === TOKEN)).toBe(true)
     expect(net.writes()).toHaveLength(0)
+    // Both UUID reads are bodiless GETs, as edge's polisGet sends them.
+    const uuidReads = net.requests.filter((r) => r.path === '/api/v3/conversationUuid')
+    expect(uuidReads).toHaveLength(2)
+    for (const r of uuidReads) {
+      expect(r.method).toBe('GET')
+      expect(r.query).toBe('?conversation_id=convA')
+      expect(r.rawBody).toBeNull()
+      expect(r.body).toBeNull()
+      expect(r.auth).toBe(TOKEN)
+    }
   })
 
   it('clicks on the texts and the links send nothing', async () => {
     await renderShare()
     net.clear()
     const page = document.body
-    for (const el of page.querySelectorAll('h3, h6, span, p, pre, code, li')) fireEvent.click(el)
+    // The file name is part of the download button, so text inside a button is
+    // not inert: the download's own tests below click it.
+    for (const el of page.querySelectorAll('h3, h6, span, p, pre, code, li')) {
+      if (!el.closest('button')) fireEvent.click(el)
+    }
     await settle()
     expect(net.requests).toHaveLength(0)
   })
@@ -120,6 +134,29 @@ describe('Distribute: requests', () => {
     await waitFor(() => expect(saved).toHaveLength(1))
     expect(net.lines()).toEqual(['GET /api/v3/xid/made-up-uuid-xid.csv'])
     expect(net.requests[0].auth).toBe(TOKEN)
+    expect(net.requests[0].rawBody).toBeNull()
+    expect(saved[0]).toMatch(/^\d{4}-\d{2}-\d{2}-\d{4}-convA-xid\.csv$/)
+    expect(net.writes()).toHaveLength(0)
+  })
+
+  it('a click on the file name is the same download: one authenticated GET of the CSV, one save', async () => {
+    global.URL.createObjectURL = jest.fn(() => 'blob:made-up')
+    global.URL.revokeObjectURL = jest.fn()
+    const saved = []
+    jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
+      saved.push(this.download)
+    })
+    await renderShare()
+    net.clear()
+    const filename = screen.getByText(/-convA-xid\.csv$/)
+    expect(screen.getByRole('button')).toContainElement(filename)
+    fireEvent.click(filename)
+    await waitFor(() => expect(saved).toHaveLength(1))
+    await settle()
+    expect(saved).toHaveLength(1)
+    expect(net.lines()).toEqual(['GET /api/v3/xid/made-up-uuid-xid.csv'])
+    expect(net.requests[0].auth).toBe(TOKEN)
+    expect(net.requests[0].rawBody).toBeNull()
     expect(saved[0]).toMatch(/^\d{4}-\d{2}-\d{2}-\d{4}-convA-xid\.csv$/)
     expect(net.writes()).toHaveLength(0)
   })

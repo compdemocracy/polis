@@ -93,7 +93,6 @@
   max-height: calc(100dvh - 32px);
   padding: 24px clamp(18px, 4vw, 34px) 30px;
   overflow-y: auto;
-  overscroll-behavior: contain;
   border: 1px solid var(--ink);
   border-radius: 3px;
   background: var(--ground);
