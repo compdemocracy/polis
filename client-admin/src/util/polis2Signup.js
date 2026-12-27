@@ -1,6 +1,8 @@
 import polis2SignupStrings from '../strings/polis2Signup'
 
-export const POLIS2_SIGNUP_PATH = '/polis2'
+// Under /account, which the proxy and the server already send to the admin
+// page, so a reload or a direct link reaches it.
+export const POLIS2_SIGNUP_PATH = '/account/polis2'
 
 // The sign-up address comes only from the deployment setting
 // POLIS2_SIGNUP_URL, fixed into the bundle at build time. Unset, empty, or

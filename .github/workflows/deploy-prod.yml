@@ -46,6 +46,8 @@ jobs:
           AUTH_AUDIENCE: users
           AUTH_CLIENT_ID: ${{secrets.AUTH_CLIENT_ID}}
           AUTH_ISSUER: https://compdem.us.auth0.com/
+          POLIS2_SIGNUP_URL: ${{ vars.POLIS2_SIGNUP_URL }}
+          POLIS2_SIGNUP_PATH: ${{ vars.POLIS2_SIGNUP_PATH }}
           NODE_ENV: production
           OIDC_CACHE_KEY_PREFIX: oidc.user
           OIDC_CACHE_KEY_ID_TOKEN_SUFFIX: "@@user@@"

@@ -58,7 +58,7 @@ const expectNoScreen = () => {
 const expectAsUnknownRoute = async () => {
   const unknown = (await renderAt('/no-such-admin-page')).container.innerHTML
   cleanup()
-  const signup = (await renderAt('/polis2')).container.innerHTML
+  const signup = (await renderAt('/account/polis2')).container.innerHTML
   expect(signup).toBe(unknown)
   expectNoScreen()
 }
@@ -114,12 +114,12 @@ describe('the Polis 2 sign-up screen', () => {
   it('with an address and its strings: the item, the heading, the body and the link', async () => {
     process.env.POLIS2_SIGNUP_URL = ADDRESS
     setStrings(BODY, LINK)
-    await renderAt('/polis2')
+    await renderAt('/account/polis2')
 
     const nav = screen.getByRole('navigation', { name: 'Primary' })
     const item = screen.getByRole('link', { name: 'Polis 2' })
     expect(nav).toContainElement(item)
-    expect(item).toHaveAttribute('href', '/polis2')
+    expect(item).toHaveAttribute('href', '/account/polis2')
     expect(item).toHaveAttribute('aria-current', 'page')
 
     expect(screen.getByRole('heading', { level: 1, name: 'Polis 2' })).toBeInTheDocument()

@@ -189,7 +189,7 @@ describe('CommentsReport Delphi job status', () => {
       jobs: [{ jobId: 'job-pending', status: 'PENDING', visualizations: [] }],
     });
 
-    render(<CommentsReport {...props} showControls />);
+    render(<CommentsReport {...props} showControls authToken="made-up-token-queued" />);
 
     await screen.findByTestId('delphi-job-status');
     for (const button of screen.getAllByRole('button', {
@@ -201,7 +201,20 @@ describe('CommentsReport Delphi job status', () => {
 });
 
 describe('the run dialog follows the server answer on Polis 2 access', () => {
-  const UPSELL = /Upgrade at/;
+  // This build points to the admin console's sign-up screen unless a test
+  // turns it off, so the link's absence below is not merely the path unset.
+  const SIGNUP_PATH = '/account/polis2';
+  const signupLink = () => screen.queryByRole('link', { name: 'Polis 2' });
+  const savedPath = process.env.POLIS2_SIGNUP_PATH;
+
+  beforeEach(() => {
+    process.env.POLIS2_SIGNUP_PATH = SIGNUP_PATH;
+  });
+
+  afterEach(() => {
+    if (savedPath === undefined) delete process.env.POLIS2_SIGNUP_PATH;
+    else process.env.POLIS2_SIGNUP_PATH = savedPath;
+  });
 
   async function openDialog(token) {
     mockEndpoints({ jobs: [], withTopics: true });
@@ -210,30 +223,33 @@ describe('the run dialog follows the server answer on Polis 2 access', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /Generate Batch Topics/ })[0]);
   }
 
-  it('shows the checking line, and neither Run Analysis nor the upsell, while the answer is pending', async () => {
+  it('shows the checking line, and neither Run Analysis nor the sign-up link, while the answer is pending', async () => {
     fetch.mockResponse(() => new Promise(() => {}));
     await openDialog('made-up-token-dialog-pending');
     expect(await screen.findByText(/Checking Polis 2 access…/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Close/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
-    expect(screen.queryByText(UPSELL)).toBeNull();
+    expect(signupLink()).toBeNull();
   });
 
   it('offers Run Analysis when the server answers true', async () => {
     fetch.mockResponse(JSON.stringify({ delphi_entitled: true }));
     await openDialog('made-up-token-dialog-yes');
     expect(await screen.findByRole('button', { name: /Run Analysis/ })).toBeInTheDocument();
-    expect(screen.queryByText(UPSELL)).toBeNull();
+    expect(signupLink()).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch.mock.calls[0][0]).toMatch(/\/api\/v3\/delphi\/me$/);
   });
 
-  it('shows the upsell, unchanged, when the server answers false', async () => {
+  it('shows the link to the sign-up screen when the server answers false', async () => {
     fetch.mockResponse(JSON.stringify({ delphi_entitled: false }));
     await openDialog('made-up-token-dialog-no');
-    expect(await screen.findByText(UPSELL)).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'pro.pol.is' })).toBeInTheDocument();
+    const link = await screen.findByRole('link', { name: 'Polis 2' });
+    expect(link).toHaveAttribute('href', SIGNUP_PATH);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(screen.getByRole('button', { name: /Close/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
+    expect(screen.queryByText(/Upgrade at/)).toBeNull();
   });
 
   it('shows the could-not-check line when the request fails', async () => {
@@ -242,14 +258,55 @@ describe('the run dialog follows the server answer on Polis 2 access', () => {
     expect(await screen.findByText(POLIS2_UNKNOWN_TEXT)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Close/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
-    expect(screen.queryByText(UPSELL)).toBeNull();
+    expect(signupLink()).toBeNull();
   });
 
-  it('sends no request and shows the upsell to a reader who is not signed in', async () => {
+  it('sends no request and shows the sign-up link to a reader who is not signed in', async () => {
     await openDialog(undefined);
-    expect(screen.getByText(UPSELL)).toBeInTheDocument();
+    expect(signupLink()).toHaveAttribute('href', SIGNUP_PATH);
     expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  // With no sign-up path the dialog would hold only Close, so the controls
+  // that open it are not shown, and analysis stays unavailable.
+  const expectNoRunControls = async () => {
+    expect(await screen.findByRole('heading', { name: 'Analysis Actions' })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /Generate Batch Topics/ })).toBeNull()
+    );
+    expect(screen.queryByRole('button', { name: /Run New Delphi Analysis/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Close/ })).toBeNull();
+    expect(signupLink()).toBeNull();
+  };
+
+  it.each([undefined, '', 'https://example.invalid/form', '//example.invalid/form'])(
+    'shows no run controls to a denied account when the sign-up path is %p',
+    async (value) => {
+      if (value === undefined) delete process.env.POLIS2_SIGNUP_PATH;
+      else process.env.POLIS2_SIGNUP_PATH = value;
+      fetch.mockResponse(JSON.stringify({ delphi_entitled: false }));
+      mockEndpoints({ jobs: [], withTopics: true });
+      render(<CommentsReport {...props} showControls authToken={`made-up-token-no-path-${value}`} />);
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+      await expectNoRunControls();
+    }
+  );
+
+  it('shows no run controls, and sends no request, to a reader who is not signed in when there is no sign-up path', async () => {
+    delete process.env.POLIS2_SIGNUP_PATH;
+    mockEndpoints({ jobs: [], withTopics: true });
+    render(<CommentsReport {...props} showControls authToken={undefined} />);
+    await expectNoRunControls();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the run controls for an entitled account when there is no sign-up path', async () => {
+    delete process.env.POLIS2_SIGNUP_PATH;
+    fetch.mockResponse(JSON.stringify({ delphi_entitled: true }));
+    await openDialog('made-up-token-yes-no-path');
+    expect(await screen.findByRole('button', { name: /Run Analysis/ })).toBeInTheDocument();
   });
 });
 

@@ -76,6 +76,7 @@ module.exports = {
       'process.env.DD_APPLICATION_ID': JSON.stringify(process.env.DD_APPLICATION_ID),
       'process.env.DD_CLIENT_TOKEN': JSON.stringify(process.env.DD_CLIENT_TOKEN),
       'process.env.DD_SITE': JSON.stringify(process.env.DD_SITE),
+      'process.env.POLIS2_SIGNUP_PATH': JSON.stringify(process.env.POLIS2_SIGNUP_PATH),
     }),
   ],
   externals: {

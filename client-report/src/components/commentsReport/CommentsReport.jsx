@@ -10,6 +10,7 @@ import {
   POLIS2_YES,
   usePolis2Access,
 } from "../../util/polis2Access";
+import { polis2SignupPath } from "../../util/polis2Signup";
 import "./CommentsReport.css";
 
 // Durable Delphi job states in which work is still outstanding.
@@ -241,9 +242,14 @@ const CommentsReport = ({ math, comments, conversation, ptptCount, formatTid, vo
   const trackedReportRef = useRef(report_id);
   // Whether this account may run Polis 2 work, as the server answers it.
   const polis2Access = usePolis2Access(authToken);
+  // Where the account has no Polis 2 and this build has no sign-up screen to
+  // point to, the run dialog would hold only its Close button, so neither it
+  // nor the controls that open it are shown.
+  const signupPath = polis2SignupPath();
+  const runControls = !(polis2Access === POLIS2_NO && !signupPath);
 
   const DelphiModal = () => {
-    return confirmDelphiRunModalVisible ? (
+    return confirmDelphiRunModalVisible && runControls ? (
       <div style={{
         position: "fixed",
         top: 0,
@@ -267,7 +273,7 @@ const CommentsReport = ({ math, comments, conversation, ptptCount, formatTid, vo
               </>
               ) : polis2Access === POLIS2_NO ? (
               <p>
-                Discover more with Delphi - advanced data analysis and AI - Upgrade at <a target="_blank" rel="noreferrer" href="https://pro.pol.is">pro.pol.is</a> to run a new analysis.
+                <a target="_blank" rel="noreferrer" href={signupPath}>Polis 2</a>
                 <button style={{ marginTop: "1em", color: "#fff", backgroundColor: "#4caf50", padding: "8px 16px", cursor: "pointer", border: "0", borderRadius: "4px", fontWeight: "bold" }} onClick={() => setConfirmDelphiRunModalVisible(false)}>Close</button>
               </p>
               ) : (
@@ -918,11 +924,13 @@ const CommentsReport = ({ math, comments, conversation, ptptCount, formatTid, vo
 
     return (
       <>
-        <div className="section-header-actions">
-          <button className="create-job-button" onClick={() => setConfirmDelphiRunModalVisible(true)}>
-            Run New Delphi Analysis
-          </button>
-        </div>
+        {runControls && (
+          <div className="section-header-actions">
+            <button className="create-job-button" onClick={() => setConfirmDelphiRunModalVisible(true)}>
+              Run New Delphi Analysis
+            </button>
+          </div>
+        )}
 
         {!visualizationJobs ||
         !Array.isArray(visualizationJobs) ||
@@ -1340,15 +1348,17 @@ const CommentsReport = ({ math, comments, conversation, ptptCount, formatTid, vo
             The Delphi system needs to process this conversation with LLM topic generation before
             this report will be available.
           </p>
-          <div className="section-header-actions" style={{ marginTop: "20px" }}>
-            <button
-              className="create-job-button"
-              onClick={() => setConfirmDelphiRunModalVisible(true)}
-              disabled={isTrackedJobLive(activeJob)}
-            >
-              Run New Delphi Analysis
-            </button>
-          </div>
+          {runControls && (
+            <div className="section-header-actions" style={{ marginTop: "20px" }}>
+              <button
+                className="create-job-button"
+                onClick={() => setConfirmDelphiRunModalVisible(true)}
+                disabled={isTrackedJobLive(activeJob)}
+              >
+                Run New Delphi Analysis
+              </button>
+            </div>
+          )}
         </div>
       </div>
     )
@@ -1379,15 +1389,17 @@ const CommentsReport = ({ math, comments, conversation, ptptCount, formatTid, vo
               <div className="action-buttons-grid">
                 <div className="action-button-group">
                   <h3>Data Processing</h3>
-                  <div className="section-header-actions">
-                    <button
-                      className="create-job-button"
-                      onClick={() => setConfirmDelphiRunModalVisible(true)}
-                      disabled={isTrackedJobLive(activeJob)}
-                    >
-                      Run New Delphi Analysis
-                    </button>
-                  </div>
+                  {runControls && (
+                    <div className="section-header-actions">
+                      <button
+                        className="create-job-button"
+                        onClick={() => setConfirmDelphiRunModalVisible(true)}
+                        disabled={isTrackedJobLive(activeJob)}
+                      >
+                        Run New Delphi Analysis
+                      </button>
+                    </div>
+                  )}
                   {jobCreationResult && (
                     <div className={`result-message ${jobCreationResult.success ? "success" : "error"}`}> {/* eslint-disable-line quotes */}
                       {jobCreationResult.message}
@@ -1397,15 +1409,17 @@ const CommentsReport = ({ math, comments, conversation, ptptCount, formatTid, vo
 
                 <div className="action-button-group">
                   <h3>Narrative Generation</h3>
-                  <div className="section-header-actions">
-                    <button
-                      className="batch-report-button"
-                      onClick={() => setConfirmDelphiRunModalVisible("batch")}
-                      disabled={batchReportLoading || isTrackedJobLive(activeBatchJob)}
-                    >
-                      {batchReportLoading ? "Generating..." : "Generate Batch Topics"}
-                    </button>
-                  </div>
+                  {runControls && (
+                    <div className="section-header-actions">
+                      <button
+                        className="batch-report-button"
+                        onClick={() => setConfirmDelphiRunModalVisible("batch")}
+                        disabled={batchReportLoading || isTrackedJobLive(activeBatchJob)}
+                      >
+                        {batchReportLoading ? "Generating..." : "Generate Batch Topics"}
+                      </button>
+                    </div>
+                  )}
                   {batchReportResult && (
                     <div className={`result-message ${batchReportResult.success ? "success" : "error"}`}> {/* eslint-disable-line quotes */}
                       {batchReportResult.message}
