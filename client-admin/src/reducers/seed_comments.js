@@ -2,53 +2,27 @@
 
 import * as types from '../actions'
 
-const initialState = {
-  conversation_id: null,
-  seedText: '',
-  loading: false,
-  error: false,
-  success: false
-}
+const unsent = { seedText: '', loading: false, error: false, success: false }
 
-const seed_comments = (state = initialState, action) => {
-  // The text and the state of a submission belong to one conversation.
-  if (
-    (action.type === types.SUBMIT_SEED_COMMENT_SUCCESS ||
-      action.type === types.SUBMIT_SEED_COMMENT_ERROR) &&
-    action.conversation_id !== state.conversation_id
-  ) {
-    return state
-  }
+// The text, and the state of its submission, kept for each conversation by its id.
+export const selectSeedComment = (state, conversation_id) =>
+  state.seed_comments[conversation_id] || unsent
+
+const seed_comments = (state = {}, action) => {
+  const { conversation_id } = action
+  const current = state[conversation_id] || unsent
+  const update = (changes) => ({ ...state, [conversation_id]: { ...current, ...changes } })
   switch (action.type) {
     case types.SEED_COMMENT_LOCAL_UPDATE:
-      return Object.assign({}, state, {
-        conversation_id: action.conversation_id,
-        loading: false,
-        error: false,
-        seedText: action.text,
-        success: false
-      })
+      // While a submission is outstanding its text is the text that was sent.
+      if (current.loading) return state
+      return update({ seedText: action.text, loading: false, error: false, success: false })
     case types.SUBMIT_SEED_COMMENT:
-      return Object.assign({}, state, {
-        conversation_id: action.conversation_id,
-        seedText: action.conversation_id === state.conversation_id ? state.seedText : '',
-        loading: true,
-        error: false,
-        success: false
-      })
+      return update({ loading: true, error: false, success: false })
     case types.SUBMIT_SEED_COMMENT_SUCCESS:
-      return Object.assign({}, state, {
-        loading: false,
-        seedText: '',
-        error: false,
-        success: true
-      })
+      return update({ loading: false, seedText: '', error: false, success: true })
     case types.SUBMIT_SEED_COMMENT_ERROR:
-      return Object.assign({}, state, {
-        loading: false,
-        error: action.data.responseText,
-        success: false
-      })
+      return update({ loading: false, error: action.data.responseText, success: false })
     default:
       return state
   }

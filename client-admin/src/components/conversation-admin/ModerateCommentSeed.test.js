@@ -21,14 +21,16 @@ jest.mock('../../strings/strings', () => ({
 }))
 
 const createMockStore = (initialState = {}) => {
+  const { conversation_id = 'test-conversation-123', ...seed } = initialState
   const defaultState = {
     seed_comments: {
-      conversation_id: 'test-conversation-123',
-      seedText: '',
-      loading: false,
-      success: false,
-      error: null,
-      ...initialState
+      [conversation_id]: {
+        seedText: '',
+        loading: false,
+        success: false,
+        error: null,
+        ...seed
+      }
     }
   }
 

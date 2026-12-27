@@ -83,7 +83,7 @@ describe('seed CSV upload with real actions and reducer', () => {
       expect(screen.getByText(responseText)).toBeInTheDocument()
       expect(button).toBeEnabled()
       expect(button).toHaveTextContent('Submit')
-      expect(store.getState().seed_comments).toMatchObject({
+      expect(store.getState().seed_comments['test-conversation']).toMatchObject({
         loading: false,
         error: responseText,
         success: false
@@ -123,7 +123,7 @@ describe('seed CSV upload with real actions and reducer', () => {
 
       expect(button).toHaveTextContent('Success!')
       expect(button).toBeEnabled()
-      expect(store.getState().seed_comments).toMatchObject({
+      expect(store.getState().seed_comments['test-conversation']).toMatchObject({
         loading: false,
         error: false,
         success: true
