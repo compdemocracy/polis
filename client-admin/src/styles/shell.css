@@ -1,0 +1,177 @@
+/* Shared header for signed-in pages. */
+.admin-shell .shell-header {
+  position: relative;
+  z-index: 10;
+  border-top: 5px solid var(--polis);
+  border-bottom: 1px solid var(--rule);
+  color: var(--ink);
+  background: var(--ground);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+/* The sign-out link comes before the destinations in the document, as it always has;
+   it is drawn at the end of the bar. */
+.admin-shell .shell-bar {
+  display: flex;
+  align-items: stretch;
+  gap: clamp(18px, 2.1vw, 28px);
+  min-height: 62px;
+}
+
+.admin-shell .shell-brand {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  margin-right: 12px;
+  color: var(--ink);
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.055em;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.admin-shell .shell-mark {
+  display: inline-flex;
+  flex: none;
+  width: 23px;
+  color: var(--polis);
+}
+
+.admin-shell .shell-mark svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.admin-shell .shell-links {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 0 clamp(18px, 2.1vw, 28px);
+  min-width: 0;
+  order: 1;
+}
+
+.admin-shell .shell-link {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  border-block: 3px solid transparent;
+  color: var(--ink);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.admin-shell .shell-link-current {
+  border-bottom-color: var(--polis);
+  font-weight: 600;
+}
+
+.admin-shell .shell-signout {
+  order: 2;
+  color: var(--muted);
+}
+
+.admin-shell .shell-link:not(.shell-link-current):hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+.admin-shell .shell-brand:hover .shell-mark {
+  color: var(--ink);
+}
+
+.admin-shell .shell-brand:focus-visible,
+.admin-shell .shell-link:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.admin-shell .shell-content {
+  min-width: 0;
+  overflow-x: auto;
+  overflow-wrap: break-word;
+}
+
+/* About and Operations keep the content area they have always had. */
+.shell-legacy-content {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 8px;
+  overflow-x: auto;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+}
+
+@media (min-width: 48em) {
+  .shell-legacy-content {
+    padding: 12px;
+  }
+}
+
+@media (min-width: 75em) {
+  .shell-legacy-content {
+    max-width: 65em;
+    margin-inline: 16px;
+    padding: 16px;
+  }
+}
+
+/* Forced colors would otherwise paint every transparent border. */
+@media (forced-colors: active) {
+  .admin-shell .shell-link {
+    border-color: Canvas;
+  }
+
+  .admin-shell .shell-link-current {
+    border-bottom-color: Highlight;
+  }
+}
+
+/* On small screens the destinations take a second row, below the brand and sign out. */
+@media (max-width: 640px) {
+  .admin-shell .shell-header {
+    font-size: var(--size-small);
+  }
+
+  .admin-shell .shell-bar {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0 16px;
+    min-height: 0;
+  }
+
+  .admin-shell .shell-brand {
+    gap: 7px;
+    min-height: 46px;
+    margin-right: 0;
+    font-size: 21px;
+  }
+
+  .admin-shell .shell-mark {
+    width: 19px;
+  }
+
+  .admin-shell .shell-signout {
+    order: 0;
+  }
+
+  .admin-shell .shell-links {
+    flex-basis: 100%;
+    gap: 0 clamp(10px, 4vw, 24px);
+  }
+
+  .admin-shell .shell-link {
+    min-height: 44px;
+  }
+}

@@ -4,8 +4,8 @@ import strings from '../../strings/strings'
 
 const NoPermission = () => {
   return (
-    <div id="no-permission-warning">
-      <div>{strings('no_permission')}</div>
+    <div id="no-permission-warning" className="nav-denied">
+      <div className="nav-denied-message">{strings('no_permission')}</div>
     </div>
   )
 }

@@ -1,53 +1,27 @@
 import PropTypes from 'prop-types'
-import { Box } from 'theme-ui'
 import { Link } from 'react-router'
 import Logomark from './framework/Logomark'
 // import DonationBanner from './conversation-admin/DonationBanner'
 
+// The bar's children (the layout's destinations) follow the sign-out link in
+// the document, as they always have; the stylesheet draws them before it.
 const InteriorHeader = ({ children }) => {
   return (
-    <Box sx={{ width: '100%', overflowX: 'hidden' }}>
-      <Box
-        sx={{
-          width: '100%',
-          backgroundColor: 'primary',
-          color: 'background',
-          zIndex: 1000,
-          py: [2, 2, 3],
-          px: [2, 3, 4],
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: [1, 2, 3],
-          minHeight: 0
-        }}>
-        <Link
-          sx={{
-            variant: 'links.header',
-            display: 'flex',
-            alignItems: 'center',
-            gap: [1, 2, 2],
-            flexShrink: 0
-          }}
-          to="/">
-          <Logomark style={{ position: 'relative', top: 2 }} fill={'white'} />
-          <Box sx={{ fontSize: [2, 2, 2], whiteSpace: 'nowrap' }}>Polis</Box>
+    <header className="shell-header">
+      <nav className="admin-width shell-bar" aria-label="Primary">
+        <Link className="shell-brand" to="/">
+          <span className="shell-mark">
+            <Logomark fill="currentColor" />
+          </span>
+          Polis
         </Link>
-        <Link
-          id="signoutLink"
-          sx={{
-            variant: 'links.header',
-            fontSize: [1, 2, 2],
-            whiteSpace: 'nowrap',
-            flexShrink: 0
-          }}
-          to="/signout">
-          sign out
+        <Link id="signoutLink" className="shell-link shell-signout" to="/signout">
+          Sign out
         </Link>
-      </Box>
+        {children}
+      </nav>
       {/* <DonationBanner /> */}
-      <Box sx={{ width: '100%', overflowX: 'auto' }}>{children}</Box>
-    </Box>
+    </header>
   )
 }
 
