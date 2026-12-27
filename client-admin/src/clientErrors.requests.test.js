@@ -73,9 +73,12 @@ const answers =
 const refused = (status) => ({ status, body: { error: 'made-up' } })
 
 // The first require of the application's module tree (transformed, and
-// instrumented under coverage) is the one costly step of this file. It runs once,
-// in beforeAll, with its own wide budget; each test, and each of Testing Library's
-// waits, has a wide budget too, so a box loaded by other suites does not fail them.
+// instrumented under coverage) is the one costly step of this file. It runs in
+// the first test that renders, the clean load, under that test's own install, so
+// that what the import sends is recorded and checked with the render and pagehide;
+// that test has the wide load budget. Each other test, and each of Testing
+// Library's waits, has a wide budget too, so a box loaded by other suites does not
+// fail them.
 const LOAD_BUDGET_MS = 120000
 const TEST_BUDGET_MS = 30000
 const RESET_BUDGET_MS = 60000
@@ -275,13 +278,6 @@ const jestIt = globalThis.it
 const it = (name, body, budget) => jestIt(name, isolated(body), budget)
 it.each = (table) => (name, body, budget) => jestIt.each(table)(name, isolated(body), budget)
 
-beforeAll(() => {
-  install({ respond: answers() })
-  loadApplication()
-  uninstall()
-  jest.restoreAllMocks()
-}, LOAD_BUDGET_MS)
-
 const reset = () => {
   cleanup()
   if (setOidcTokenGetter) setOidcTokenGetter(null)
@@ -432,23 +428,33 @@ describe('POST /api/v3/clientErrors', () => {
     )
   })
 
-  it('a screen that loads with every read answered sends no report, also at pagehide', async () => {
-    renderReports({ respond: answers() })
-    await screen.findByText(CREATE)
-    await settle()
-    await pagehide()
-    expect(beacons).toEqual([])
-    expect(fallbacks()).toEqual([])
-    expect(sent.map((r) => `${r.method} ${r.path}`).sort()).toEqual(
-      [
-        'GET /api/v3/conversations',
-        'GET /api/v3/delphi/me',
-        'GET /api/v3/ops/whoami',
-        'GET /api/v3/reports',
-        'GET /api/v3/users'
-      ].sort()
-    )
-  })
+  // The first test that renders: one install records from the application's
+  // import through the render to pagehide, so a report sent while the modules load
+  // fails it as one sent later would.
+  it(
+    'a screen that loads with every read answered sends no report, also at pagehide',
+    async () => {
+      expect(App).toBeUndefined()
+      renderReports({ respond: answers() })
+      await screen.findByText(CREATE)
+      await settle()
+      await pagehide()
+      // The bodies first, so that a failure shows what was reported.
+      expect(await beaconBodies()).toEqual([])
+      expect(beacons).toEqual([])
+      expect(fallbacks()).toEqual([])
+      expect(sent.map((r) => `${r.method} ${r.path}`).sort()).toEqual(
+        [
+          'GET /api/v3/conversations',
+          'GET /api/v3/delphi/me',
+          'GET /api/v3/ops/whoami',
+          'GET /api/v3/reports',
+          'GET /api/v3/users'
+        ].sort()
+      )
+    },
+    LOAD_BUDGET_MS
+  )
 
   it("the shell's refused Operations read (404) is reported once, by an accepted beacon", async () => {
     renderReports({ respond: answers({ whoami: refused(404) }) })
