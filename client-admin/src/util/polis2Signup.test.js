@@ -1,5 +1,6 @@
 import polis2SignupStrings from '../strings/polis2Signup'
-import { polis2Signup, polis2SignupAddress } from './polis2Signup'
+import { POLIS2_SIGNUP_PATH, polis2Signup, polis2SignupAddress } from './polis2Signup'
+import { polis2SignupReportPath } from '../../../scripts/polis2-signup.cjs'
 
 const written = { body: 'Made-up body for the test.', link: 'Made-up link words' }
 
@@ -53,6 +54,23 @@ describe('polis2Signup', () => {
     [{}]
   ])('needs both strings: %p', (strings) => {
     expect(polis2Signup('https://example.invalid/form', strings)).toBeNull()
+  })
+
+  // The report build derives its link with the same check, so the two bundles
+  // agree on every input: the path exactly where this screen exists.
+  it.each([
+    [undefined, written],
+    ['', written],
+    ['javascript:alert(1)', written],
+    ['/account/polis2', written],
+    ['https://example.invalid/form', polis2SignupStrings],
+    ['https://example.invalid/form', { ...written, body: ' ' }],
+    ['https://example.invalid/form', { ...written, link: '' }],
+    ['https://example.invalid/form', written]
+  ])('gives the report the path only where the screen exists: %p %p', (address, strings) => {
+    expect(polis2SignupReportPath(address, strings)).toBe(
+      polis2Signup(address, strings) ? POLIS2_SIGNUP_PATH : null
+    )
   })
 
   it('returns the address and both strings when all are set', () => {

@@ -26,7 +26,9 @@ RUN npm config set fetch-retries 5 && \
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --production=false
 
 COPY VERSION VERSION_STABLE_COMMIT /app/
-COPY scripts/build_identity.py scripts/build-identity.cjs scripts/client-error-prelude.cjs /app/scripts/
+COPY scripts/build_identity.py scripts/build-identity.cjs scripts/client-error-prelude.cjs scripts/polis2-signup.cjs /app/scripts/
+# The admin console's sign-up texts: the report's link to that screen is derived from them.
+COPY client-admin/src/strings/polis2Signup.js /app/client-admin/src/strings/
 COPY client-report/ .
 
 ARG AUTH_AUDIENCE
@@ -36,7 +38,7 @@ ARG AUTH_ISSUER
 ARG DD_APPLICATION_ID
 ARG DD_CLIENT_TOKEN
 ARG DD_SITE
-ARG POLIS2_SIGNUP_PATH
+ARG POLIS2_SIGNUP_URL
 ARG SERVICE_URL
 ENV AUTH_AUDIENCE=${AUTH_AUDIENCE}
 ENV AUTH_NAMESPACE=${AUTH_NAMESPACE}
@@ -45,7 +47,7 @@ ENV AUTH_ISSUER=${AUTH_ISSUER}
 ENV DD_APPLICATION_ID=${DD_APPLICATION_ID}
 ENV DD_CLIENT_TOKEN=${DD_CLIENT_TOKEN}
 ENV DD_SITE=${DD_SITE}
-ENV POLIS2_SIGNUP_PATH=${POLIS2_SIGNUP_PATH}
+ENV POLIS2_SIGNUP_URL=${POLIS2_SIGNUP_URL}
 ENV SERVICE_URL=${SERVICE_URL}
 
 ARG GIT_HASH=unknown

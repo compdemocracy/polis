@@ -1,5 +1,6 @@
 const clientErrorPrelude = require('../scripts/client-error-prelude.cjs');
 const { buildIdentity, BuildInfoPlugin } = require('../scripts/build-identity.cjs');
+const { polis2SignupReportPath, polis2SignupStringsAt } = require('../scripts/polis2-signup.cjs');
 const buildInfo = buildIdentity();
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
@@ -76,7 +77,15 @@ module.exports = {
       'process.env.DD_APPLICATION_ID': JSON.stringify(process.env.DD_APPLICATION_ID),
       'process.env.DD_CLIENT_TOKEN': JSON.stringify(process.env.DD_CLIENT_TOKEN),
       'process.env.DD_SITE': JSON.stringify(process.env.DD_SITE),
-      'process.env.POLIS2_SIGNUP_PATH': JSON.stringify(process.env.POLIS2_SIGNUP_PATH),
+      // Derived, never read from the environment: the admin console's sign-up
+      // path only where the admin build registers that screen (the same check,
+      // the same address, the admin's own texts), otherwise null.
+      'process.env.POLIS2_SIGNUP_DERIVED_PATH': JSON.stringify(
+        polis2SignupReportPath(
+          process.env.POLIS2_SIGNUP_URL,
+          polis2SignupStringsAt(path.join(__dirname, '../client-admin/src/strings/polis2Signup.js'))
+        )
+      ),
     }),
   ],
   externals: {
