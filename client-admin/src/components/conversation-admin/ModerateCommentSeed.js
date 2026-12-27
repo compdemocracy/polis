@@ -11,15 +11,13 @@ import {
   handleSeedCommentSubmit,
   seedCommentChanged
 } from '../../actions'
-
-const unsentSeed = { seedText: '', loading: false, success: false, error: false }
+import { selectSeedComment } from '../../reducers/seed_comments'
 
 const ModerateCommentsSeed = ({ params }) => {
   const dispatch = useDispatch()
-  const seed = useSelector((state) => state.seed_comments)
-  // Text typed and submissions made in another conversation are not shown here.
-  const { seedText, loading, success, error } =
-    seed.conversation_id === params.conversation_id ? seed : unsentSeed
+  const { seedText, loading, success, error } = useSelector((state) =>
+    selectSeedComment(state, params.conversation_id)
+  )
 
   const { csvText, selectFile, fileError } = useCsvFile()
   const seedFormRef = useRef(null)
