@@ -1,4 +1,3 @@
-import { Box, Flex, Text } from 'theme-ui'
 import { useDispatch } from 'react-redux'
 import { useState } from 'react'
 import PropTypes from 'prop-types'
@@ -32,10 +31,12 @@ export const CheckboxField = ({ field, label = '', children, isIntegerBool = fal
     dispatch(handleConversationDataUpdate(conversationData, field, val))
   }
 
+  // Only the checkbox changes the setting: the text beside it is not its label.
   return (
-    <Flex sx={{ alignItems: 'flex-start', mb: [3] }}>
-      <Box sx={{ flexShrink: 0, position: 'relative', top: -0.5 }}>
+    <div className="config-setting">
+      <div className="config-setting-control">
         <input
+          className="config-switch"
           type="checkbox"
           label={label}
           data-testid={field}
@@ -48,18 +49,11 @@ export const CheckboxField = ({ field, label = '', children, isIntegerBool = fal
               : () => handleBoolValueChange(field)
           }
         />
-      </Box>
-      <Box
-        sx={{
-          ml: [2],
-          flex: '1 1 auto',
-          maxWidth: ['100%', '100%', '35em'],
-          wordWrap: 'break-word',
-          overflowWrap: 'break-word'
-        }}>
-        <Text>{children}</Text>
-      </Box>
-    </Flex>
+      </div>
+      <div className="config-setting-copy">
+        <span className="config-setting-note">{children}</span>
+      </div>
+    </div>
   )
 }
 CheckboxField.propTypes = {
