@@ -1,1 +1,142 @@
-/* Area 3, Configure, Import and Distribute: Import. Filled by that area's builder. */
+/* Area 3, Import. Presentation only. */
+.admin-shell .admin-import {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-shell .admin-import .import-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--size-page);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+.admin-shell .admin-import .import-intro {
+  max-width: 64ch;
+  margin-block: 20px 28px;
+}
+
+.admin-shell .admin-import .import-complete {
+  display: block;
+  max-width: 56ch;
+  margin-top: 24px;
+  font-size: var(--size-lead);
+  line-height: 1.45;
+}
+
+.admin-shell .import-step {
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr);
+  align-items: baseline;
+  padding-block: 24px 28px;
+  border-top: 1px solid var(--rule);
+}
+
+.admin-shell .import-number {
+  color: var(--muted);
+  font-size: var(--size-heading);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.admin-shell .import-body {
+  grid-column: 2;
+  min-width: 0;
+}
+
+.admin-shell .import-heading {
+  margin: 0 0 12px;
+  color: var(--ink);
+  font-size: var(--size-heading);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+}
+
+.admin-shell .import-heading code {
+  font-family: var(--mono);
+  font-size: 0.8em;
+}
+
+.admin-shell .import-format-label {
+  display: block;
+  margin-top: 8px;
+  font-weight: 550;
+}
+
+.admin-shell .import-example {
+  max-width: 100%;
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  background: var(--pale);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.admin-shell .import-example code {
+  font: inherit;
+}
+
+.admin-shell .admin-import .import-help {
+  color: var(--muted);
+}
+
+.admin-shell .import-help code {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+}
+
+.admin-shell .import-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 20px;
+  margin-top: 16px;
+}
+
+.admin-shell .import-file {
+  flex: 1 1 16rem;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted);
+  font: 400 var(--size-small) / 1.5 var(--sans);
+}
+
+.admin-shell .import-file::file-selector-button {
+  min-height: 42px;
+  margin: 0;
+  margin-inline-end: 14px;
+  padding: 8px 14px;
+  border: 1px solid var(--form-border);
+  border-radius: 3px;
+  background: var(--ground);
+  color: var(--ink);
+  font: 550 15px / 1.4 var(--sans);
+  cursor: pointer;
+}
+
+.admin-shell .import-file:hover::file-selector-button {
+  border-color: var(--ink);
+  background: var(--pale);
+}
+
+.admin-shell .admin-import .import-error {
+  display: block;
+  margin-top: 16px;
+}
+
+@media (max-width: 480px) {
+  .admin-shell .import-step {
+    grid-template-columns: 1.75rem minmax(0, 1fr);
+    padding-block: 20px 24px;
+  }
+}

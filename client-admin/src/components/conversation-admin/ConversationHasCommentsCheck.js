@@ -62,7 +62,7 @@ const ConversationHasCommentsCheck = ({ conversation_id, strict_moderation, load
       } else {
         s = strings('share_but_no_comments_warning')
       }
-      return <div>{s}</div>
+      return <div className="share-notice">{s}</div>
     } else {
       return null
     }
@@ -79,8 +79,12 @@ const ConversationHasCommentsCheck = ({ conversation_id, strict_moderation, load
     unmoderated_comments === null
 
   return (
-    <div>
-      {!shouldShowLoading ? createCommentMarkup() : <span> Loading accepted comments... </span>}
+    <div className="share-check">
+      {!shouldShowLoading ? (
+        createCommentMarkup()
+      ) : (
+        <span className="share-loading admin-muted"> Loading accepted comments... </span>
+      )}
     </div>
   )
 }

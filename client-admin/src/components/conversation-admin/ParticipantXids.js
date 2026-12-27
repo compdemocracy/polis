@@ -1,6 +1,6 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Button, Heading, Link, Text } from 'theme-ui'
+import { Link } from 'theme-ui'
 import { useState, useEffect } from 'react'
 import PropTypes from 'prop-types'
 
@@ -102,104 +102,61 @@ const ParticipantXids = ({ conversation_id }) => {
   const downloadFilename = getDownloadFilename(conversation_id)
 
   return (
-    <div>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4],
-          display: 'block'
-        }}>
-        DOWNLOAD XID CSV
-      </Heading>
+    <div className="share-xids">
+      <h3 className="share-xid-heading">External participant IDs</h3>
+      <p className="share-text">
+        If you supplied an external ID (XID) for each participant, use this file to match those IDs
+        to the participant numbers in your export.
+      </p>
 
       {uuidLoading ? (
         // Show loading indicator while fetching UUID
-        <Text
-          sx={{
-            display: 'block',
-            mb: [3]
-          }}>
+        <span className="share-status admin-muted">
           Loading conversation UUID for XID download...
-        </Text>
+        </span>
       ) : error ? (
         // Show error message if failed to fetch UUID
-        <Text
-          sx={{
-            display: 'block',
-            mb: [3],
-            color: 'error'
-          }}>
+        <span className="share-status admin-error">
           Could not load conversation UUID for XID download
-        </Text>
+        </span>
       ) : conversationUuid ? (
         // Only show download links if we have the UUID
         <>
-          <Text
-            sx={{
-              display: 'block',
-              mb: [2]
-            }}>
-            <Button type="button" onClick={downloadXidCsv}>
-              xid csv download: {downloadFilename}
-            </Button>
-          </Text>
+          <span className="share-download">
+            <span className="share-filename admin-muted">{downloadFilename}</span>
+            <button className="admin-button" type="button" onClick={downloadXidCsv}>
+              Download CSV
+            </button>
+          </span>
 
-          {downloadError ? (
-            <Text
-              sx={{
-                display: 'block',
-                mb: [2],
-                color: 'error'
-              }}>
-              {downloadError}
-            </Text>
-          ) : null}
+          {downloadError ? <span className="share-status admin-error">{downloadError}</span> : null}
 
-          <Text
-            sx={{
-              display: 'block',
-              mb: [3]
-            }}>
+          <span className="share-command">
             {`curl -H "Authorization: Bearer <admin token>" ${urlPrefix}api/v3/xid/${conversationUuid}-xid.csv`}
-          </Text>
+          </span>
         </>
       ) : (
         // Fallback message when UUID is null but no error occurred
-        <Text
-          sx={{
-            display: 'block',
-            mb: [3]
-          }}>
-          No conversation UUID available for XID download
-        </Text>
+        <span className="share-status">No conversation UUID available for XID download</span>
       )}
 
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4],
-          mt: 4,
-          display: 'block'
-        }}>
-        WHAT IS AN XID? GET UP AND RUNNING WITH PARTICIPANT IDENTITY!
-      </Heading>
+      <h3 className="share-xid-heading share-xid-docs">What is an XID?</h3>
 
-      <ul>
+      <ul className="share-docs">
         <li>
           Sometimes, the{' '}
-          <Link target="_blank" href="https://compdemocracy.org/owner">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/owner">
             owner
           </Link>{' '}
           of a{' '}
-          <Link target="_blank" href="https://compdemocracy.org/conversation">
+          <Link
+            className="admin-link"
+            target="_blank"
+            href="https://compdemocracy.org/conversation">
             conversation
           </Link>{' '}
           has some existing linkage to the identity of their{' '}
-          <Link target="_blank" href="https://compdemocracy.org/participant">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/participant">
             participants
           </Link>
           , i.e., they are sending out an email campaign or people are participating behind a login
@@ -208,29 +165,32 @@ const ParticipantXids = ({ conversation_id }) => {
 
         <li>
           A note: using{' '}
-          <Link target="_blank" href="https://compdemocracy.org/xid">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/xid">
             xid
           </Link>{' '}
           assumes that the{' '}
-          <Link target="_blank" href="https://compdemocracy.org/owners">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/owners">
             owner
           </Link>{' '}
           has the token, this is different from{' '}
-          <Link target="_blank" href="https://compdemocracy.org/creating-single-use-urls">
+          <Link
+            className="admin-link"
+            target="_blank"
+            href="https://compdemocracy.org/creating-single-use-urls">
             creating single use urls
           </Link>
         </li>
 
         <li>
-          <Link target="_blank" href="https://compdemocracy.org/xid">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/xid">
             xid
           </Link>{' '}
           works in the embedded case — i.e., the{' '}
-          <Link target="_blank" href="https://compdemocracy.org/owners">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/owners">
             owner
           </Link>{' '}
           has added the{' '}
-          <Link target="_blank" href="https://compdemocracy.org/embed-code">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/embed-code">
             embed code
           </Link>{' '}
           to a page on their own web property
@@ -238,7 +198,10 @@ const ParticipantXids = ({ conversation_id }) => {
 
         <li>
           Once the{' '}
-          <Link target="_blank" href="https://compdemocracy.org/conversation">
+          <Link
+            className="admin-link"
+            target="_blank"
+            href="https://compdemocracy.org/conversation">
             conversation
           </Link>{' '}
           has been embedded on a third party webpage, that page can, however it likes, via
@@ -248,30 +211,33 @@ const ParticipantXids = ({ conversation_id }) => {
 
         <li>
           The{' '}
-          <Link target="_blank" href="https://compdemocracy.org/xid">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/xid">
             xid
           </Link>{' '}
           value for each participant will be available on the participation record in the{' '}
-          <Link target="_blank" href="https://compdemocracy.org/export">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/export">
             export
           </Link>
         </li>
 
         <li>
-          <Link target="_blank" href="https://compdemocracy.org/xid">
+          <Link className="admin-link" target="_blank" href="https://compdemocracy.org/xid">
             Example
           </Link>
           <ul>
             <li>
               A common workflow for using{' '}
-              <Link target="_blank" href="https://compdemocracy.org/xid">
+              <Link className="admin-link" target="_blank" href="https://compdemocracy.org/xid">
                 xid
               </Link>{' '}
               involves a table of demographic data available from a polling provider
             </li>
 
             <li>
-              <Link target="_blank" href="https://compdemocracy.org/participant">
+              <Link
+                className="admin-link"
+                target="_blank"
+                href="https://compdemocracy.org/participant">
                 Participants
               </Link>{' '}
               are sent an email and invited to participate
@@ -279,13 +245,16 @@ const ParticipantXids = ({ conversation_id }) => {
 
             <li>
               Then, when the{' '}
-              <Link target="_blank" href="https://compdemocracy.org/participant">
+              <Link
+                className="admin-link"
+                target="_blank"
+                href="https://compdemocracy.org/participant">
                 participant
               </Link>{' '}
               clicks through the email to a custom url, custom JavaScript written by whoever is
               controlling the third party website on which polis is embedded grabs a token out of
               the url and adds it to the
-              <div sx={{ display: 'inline-block' }}>
+              <div className="share-inline">
                 <code>data-xid=&quot;someTokenFromTheURLBarThatIdentifiesTheUser&quot;</code>
               </div>
             </li>
@@ -295,9 +264,9 @@ const ParticipantXids = ({ conversation_id }) => {
         <li>Embed code parameter that allows login-less participation by known users</li>
 
         <li>
-          Usage: <code>data-xid=&quot;guid&quot;</code>, or{' '}
-          <code>data-xid=&quot;5647434556754623&quot;</code>, or less anonymously and not
-          recommended <code>data-xid=&quot;foo@bar.com&quot;</code>
+          Use a unique ID such as <code>data-xid=&quot;guid&quot;</code> or{' '}
+          <code>data-xid=&quot;5647434556754623&quot;</code>. Avoid using an email address because
+          it identifies the participant.
         </li>
       </ul>
     </div>

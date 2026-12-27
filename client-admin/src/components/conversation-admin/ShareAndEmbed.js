@@ -1,6 +1,5 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Heading, Text, Box } from 'theme-ui'
 import { Link, useParams } from 'react-router'
 
 import { useConversationData } from '../../util/conversation_data'
@@ -17,9 +16,9 @@ const ShareAndEmbed = () => {
 
   const constructEmbeddedOnMarkup = () => {
     return (
-      <p data-testid="embed-page">
+      <p className="share-embedded" data-testid="embed-page">
         {'Embedded on: '}
-        <a style={{ color: 'black' }} target="blank" href={conversationData.parent_url}>
+        <a className="admin-link" target="blank" href={conversationData.parent_url}>
           {conversationData.parent_url}
         </a>
       </p>
@@ -27,47 +26,25 @@ const ShareAndEmbed = () => {
   }
 
   return (
-    <div>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        Distribute
-      </Heading>
+    <div className="admin-share">
+      <div className="admin-title">
+        <h3 className="share-title">Distribute</h3>
+      </div>
       <ConversationHasCommentsCheck
         conversation_id={params.conversation_id}
         strict_moderation={conversationData.strict_moderation}
       />
-      <Box sx={{ mb: [3] }}>
-        <Text
-          sx={{
-            display: 'block',
-            mb: [2]
-          }}>
-          Share
-        </Text>
-        <Text
-          sx={{
-            display: 'block',
-            mb: [2]
-          }}>
-          <a target="blank" href={participantUrl}>
+      <div className="share-link">
+        <span className="share-label">Participant link</span>
+        <span className="share-url-line">
+          <a className="share-url" target="blank" href={participantUrl}>
             {participantUrl}
           </a>
-        </Text>
-      </Box>
-      <Box sx={{ mb: [5] }}>
-        <Text
-          sx={{
-            display: 'block',
-            mb: [2]
-          }}>
-          Embed
-        </Text>
-        <div>
+        </span>
+      </div>
+      <div className="share-group">
+        <span className="share-label share-heading">Embed on your site</span>
+        <div className="share-code">
           <pre>
             {'<div'}
             {" class='polis'"}
@@ -76,17 +53,14 @@ const ShareAndEmbed = () => {
             {"<script async src='" + Url.urlPrefix + "embed.js'></script>"}
           </pre>
         </div>
-        <Text
-          sx={{
-            display: 'block',
-            maxWidth: ['100%', '100%', '35em'],
-            mt: [2]
-          }}>
+        <span className="share-text">
           This embed code can only be used to embed a single conversation.{' '}
-          <Link to="/integrate">I want to integrate pol.is on my entire site.</Link>
-        </Text>
+          <Link className="admin-link" to="/integrate">
+            I want to integrate pol.is on my entire site.
+          </Link>
+        </span>
         <div>{conversationData.parent_url ? constructEmbeddedOnMarkup() : ''}</div>
-      </Box>
+      </div>
 
       <ParticipantXids conversation_id={params.conversation_id} />
     </div>
