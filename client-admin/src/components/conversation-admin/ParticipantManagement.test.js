@@ -151,6 +151,61 @@ describe('ParticipantManagement settings', () => {
     expect(PolisNet.polisPut.mock.calls[0][1]).not.toHaveProperty('xid_required')
   })
 
+  // An enable that the server may already have applied stays in force until its
+  // answer arrives, even when a later click asks for the list to be off again.
+  it.each([
+    ['saved, then the undo is refused', 'ok', 'refused'],
+    ['saved, then the undo is saved', 'ok', 'ok'],
+    ['refused, then the undo is saved', 'refused', 'ok']
+  ])(
+    'keeps the XID requirement locked while an allow list enable is unanswered (%s)',
+    async (_, enableOutcome, undoOutcome) => {
+      const start = { ...conversationData, use_xid_whitelist: false, xid_required: true }
+      const held = []
+      const holdPut = () =>
+        new Promise((resolve, reject) => {
+          held.push({ resolve, reject })
+        })
+      PolisNet.polisPut
+        .mockImplementationOnce(holdPut)
+        .mockImplementationOnce(holdPut)
+        .mockResolvedValue(start)
+      const answer = (i, outcome, listValue) =>
+        outcome === 'ok'
+          ? held[i].resolve({ ...start, use_xid_whitelist: listValue })
+          : held[i].reject(whitelistFixed())
+      const { store } = renderPage(start)
+      const required = screen.getByTestId('xid_required')
+      const allowList = screen.getByTestId('use_xid_whitelist')
+
+      fireEvent.click(allowList)
+      fireEvent.click(allowList)
+      // Read now, asserted after every answer so that a failure leaves no PUT pending.
+      const lockedWhileUnanswered = required.disabled
+      fireEvent.click(required)
+
+      answer(0, enableOutcome, true)
+      await waitFor(() => expect(held).toHaveLength(2))
+      answer(1, undoOutcome, false)
+      await waitFor(() => expect(store.getState().conversationData.pending).toEqual([]))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      const listInForce = enableOutcome === 'ok' && undoOutcome === 'refused'
+      expect(lockedWhileUnanswered).toBe(true)
+      expect(PolisNet.polisPut).toHaveBeenCalledTimes(2)
+      expect(PolisNet.polisPut.mock.calls.map(([, body]) => body.use_xid_whitelist)).toEqual([
+        true,
+        false
+      ])
+      for (const [, body] of PolisNet.polisPut.mock.calls) {
+        expect(body).not.toHaveProperty('xid_required')
+      }
+      expect(allowList.checked).toBe(listInForce)
+      expect(required).toBeChecked()
+      expect(required.disabled).toBe(listInForce)
+    }
+  )
+
   it.each(['xid_required', 'use_xid_whitelist'])(
     'saves a quick undo of %s after the first response',
     async (field) => {

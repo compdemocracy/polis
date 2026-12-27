@@ -14,6 +14,13 @@ export const pendingChange = (data, field) => {
 
 export const settingValue = (data, field) => pendingChange(data, field)?.value ?? data?.[field]
 
+// Every value a setting can hold until its waiting changes are answered: the
+// saved one and each one requested, since any of them may be saved or refused.
+export const possibleSettingValues = (data, field) => [
+  data?.[field],
+  ...(data?.pending || []).filter((change) => change.field === field).map((change) => change.value)
+]
+
 export const ConversationDataProvider = ({ children }) => {
   const conversationData = useSelector((state) => state.conversationData)
   const unsaved = Boolean(

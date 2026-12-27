@@ -2,7 +2,11 @@ import { useParams } from 'react-router'
 import { useEffect, useMemo, useState } from 'react'
 import { useDispatch } from 'react-redux'
 
-import { settingValue, useConversationData } from '../../util/conversation_data'
+import {
+  possibleSettingValues,
+  settingValue,
+  useConversationData
+} from '../../util/conversation_data'
 import { handleConversationDataUpdate } from '../../actions'
 import Pagination from './Pagination'
 import XidsInUseTable from './ParticipantManagement/XidsInUseTable.js'
@@ -41,8 +45,10 @@ const ParticipantManagement = () => {
 
   const useXidAllowList = Boolean(settingValue(conversationData, 'use_xid_whitelist'))
   // The allow list stays in force until a change to it is saved, so the XID
-  // requirement is locked while either the saved or the requested value is on.
-  const allowListInForce = useXidAllowList || Boolean(conversationData?.use_xid_whitelist)
+  // requirement is locked while the saved value or any requested value is on.
+  const allowListInForce = possibleSettingValues(conversationData, 'use_xid_whitelist').some(
+    Boolean
+  )
   // An allow list requires an XID even when the standalone switch is off.
   const xidRequired = allowListInForce || Boolean(settingValue(conversationData, 'xid_required'))
   const [activeTab, setActiveTab] = useState('inUse') // 'inUse' | 'allowList'
