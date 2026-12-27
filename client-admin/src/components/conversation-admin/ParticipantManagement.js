@@ -1,4 +1,3 @@
-import { Heading, Box, Text, Flex, Button } from 'theme-ui'
 import { useParams } from 'react-router'
 import { useEffect, useMemo, useState } from 'react'
 import { useDispatch } from 'react-redux'
@@ -48,9 +47,9 @@ const ParticipantManagement = () => {
   const settingError = settingErrorMessage(conversationData?.error)
   const errorFor = (field) =>
     changedSetting === field && settingError ? (
-      <Text data-testid={`${field}_error`} sx={{ ml: [2], color: 'error', fontSize: [0] }}>
+      <span data-testid={`${field}_error`} className="people-setting-note people-setting-error">
         {settingError}
-      </Text>
+      </span>
     ) : null
 
   const handleXidAllowListToggle = () => {
@@ -97,99 +96,83 @@ const ParticipantManagement = () => {
   }
 
   return (
-    <Box>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        Participant Management
-      </Heading>
-      <Text sx={{ mb: [3] }}>Manage participants for conversation {conversationId}.</Text>
+    <div className="admin-people">
+      <div className="admin-title">
+        <h3>Participants</h3>
+      </div>
+      <p className="admin-muted people-intro">
+        External IDs (XIDs) for conversation {conversationId}.
+      </p>
 
-      <Flex sx={{ alignItems: 'flex-start', mb: [2] }}>
-        <Box sx={{ flexShrink: 0, position: 'relative', top: -0.5 }}>
-          <input
-            type="checkbox"
-            data-testid="xid_required"
-            checked={xidRequired}
-            onChange={handleXidRequiredToggle}
-            disabled={useXidAllowList}
-          />
-        </Box>
-        <Box
-          sx={{
-            ml: [2],
-            flex: '1 1 auto',
-            maxWidth: ['100%', '100%', '35em'],
-            wordWrap: 'break-word',
-            overflowWrap: 'break-word'
-          }}>
-          <Text>XID Required to Vote</Text>
-          {useXidAllowList && (
-            <Text sx={{ ml: [2], color: 'mediumGray', fontSize: [0] }}>
-              Required because XID Allow List is enabled.
-            </Text>
-          )}
-          {errorFor('xid_required')}
-        </Box>
-      </Flex>
+      <div className="people-settings">
+        <div className="people-setting">
+          <div className="people-setting-box">
+            <input
+              type="checkbox"
+              data-testid="xid_required"
+              checked={xidRequired}
+              onChange={handleXidRequiredToggle}
+              disabled={useXidAllowList}
+            />
+          </div>
+          <div className="people-setting-text">
+            <span className="people-setting-name">XID Required to Vote</span>
+            {useXidAllowList && (
+              <span className="people-setting-note">
+                Required because XID Allow List is enabled.
+              </span>
+            )}
+            {errorFor('xid_required')}
+          </div>
+        </div>
 
-      <Flex sx={{ alignItems: 'flex-start', mb: [3] }}>
-        <Box sx={{ flexShrink: 0, position: 'relative', top: -0.5 }}>
-          <input
-            type="checkbox"
-            data-testid="use_xid_whitelist"
-            checked={useXidAllowList}
-            onChange={handleXidAllowListToggle}
-          />
-        </Box>
-        <Box
-          sx={{
-            ml: [2],
-            flex: '1 1 auto',
-            maxWidth: ['100%', '100%', '35em'],
-            wordWrap: 'break-word',
-            overflowWrap: 'break-word'
-          }}>
-          <Text>Use XID Allow List</Text>
-          {errorFor('use_xid_whitelist')}
-        </Box>
-      </Flex>
+        <div className="people-setting">
+          <div className="people-setting-box">
+            <input
+              type="checkbox"
+              data-testid="use_xid_whitelist"
+              checked={useXidAllowList}
+              onChange={handleXidAllowListToggle}
+            />
+          </div>
+          <div className="people-setting-text">
+            <span className="people-setting-name">Use XID Allow List</span>
+            {errorFor('use_xid_whitelist')}
+          </div>
+        </div>
+      </div>
 
-      {/* Tab controls */}
-      <Flex sx={{ gap: [2], mb: [3], flexWrap: 'wrap' }}>
-        <Button
-          variant={activeTab === 'inUse' ? 'primary' : 'outline'}
-          size="small"
-          onClick={() => setActiveTab('inUse')}>
-          XIDs in Use
-        </Button>
-        <Button
-          variant={activeTab === 'allowList' ? 'primary' : 'outline'}
-          size="small"
-          onClick={() => setActiveTab('allowList')}>
-          XIDs Allowed
-        </Button>
-      </Flex>
+      <div className="people-lists">
+        {/* Tab controls */}
+        <div className="people-tabs" role="group" aria-label="Participant lists">
+          <button
+            className={activeTab === 'inUse' ? 'people-tab people-tab-current' : 'people-tab'}
+            onClick={() => setActiveTab('inUse')}>
+            XIDs in Use
+          </button>
+          <button
+            className={activeTab === 'allowList' ? 'people-tab people-tab-current' : 'people-tab'}
+            onClick={() => setActiveTab('allowList')}>
+            XIDs Allowed
+          </button>
+        </div>
 
-      {activeTab === 'inUse' && loading && !xids.length ? (
-        <Spinner />
-      ) : activeTab === 'inUse' && error ? (
-        <Text sx={{ color: 'error', mb: [3] }}>{error}</Text>
-      ) : activeTab === 'inUse' && xids.length === 0 ? (
-        <Text sx={{ color: 'mediumGray', mb: [3] }}>No XIDs found for this conversation.</Text>
-      ) : activeTab === 'inUse' ? (
-        <>
-          <XidsInUseTable xids={xids} conversationId={conversationId} />
-          <Pagination pagination={pagination} onPageChange={handlePageChange} loading={loading} />
-        </>
-      ) : (
-        <XidAllowListTable conversationId={conversationId} />
-      )}
-    </Box>
+        {activeTab === 'inUse' && loading && !xids.length ? (
+          <Spinner />
+        ) : activeTab === 'inUse' && error ? (
+          <p className="admin-error people-message">{error}</p>
+        ) : activeTab === 'inUse' && xids.length === 0 ? (
+          <p className="people-empty">No XIDs found for this conversation.</p>
+        ) : activeTab === 'inUse' ? (
+          <>
+            <XidsInUseTable xids={xids} conversationId={conversationId} />
+            <Pagination pagination={pagination} onPageChange={handlePageChange} loading={loading} />
+          </>
+        ) : (
+          <XidAllowListTable conversationId={conversationId} />
+        )}
+      </div>
+    </div>
   )
 }
 
