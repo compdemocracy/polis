@@ -152,17 +152,25 @@ describe('Invite Codes requests', () => {
     expect(net.requests[0].auth).toBe('Bearer made-up-access-token')
     // Edge's path to its end: the reply's bytes as an object URL, an anchor in the
     // document named treevite_invites_<conversation>_<ISO time, : and . as ->.csv,
-    // clicked once, removed, and the URL revoked; no alert.
+    // clicked once, removed, and the URL revoked; no alert. The save uses the
+    // address made for this Blob, and that same address is revoked after it.
+    const URL_1 = 'blob:made-up-download-1'
+    expect(downloads.urls).toEqual([URL_1])
     expect(downloads.saved).toEqual([
       {
-        href: 'blob:made-up-download',
+        href: URL_1,
         download: 'treevite_invites_convA_2026-01-02T03-04-05-678Z.csv',
         inDocument: true
       }
     ])
     expect(downloads.blobs).toHaveLength(1)
-    expect(await readBlob(downloads.blobs[0])).toBe(CSV)
-    expect(downloads.revoked).toEqual(['blob:made-up-download'])
+    expect(await readBlob(downloads.blobAt(URL_1))).toBe(CSV)
+    expect(downloads.revoked).toEqual([URL_1])
+    expect(downloads.events).toEqual([
+      ['create', URL_1],
+      ['save', URL_1],
+      ['revoke', URL_1]
+    ])
     expect(document.querySelectorAll('a[download]')).toHaveLength(0)
     expect(alert).not.toHaveBeenCalled()
     alert.mockRestore()
