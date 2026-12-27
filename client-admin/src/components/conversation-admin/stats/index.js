@@ -1,6 +1,5 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Heading, Box } from 'theme-ui'
 import { useAuth } from 'react-oidc-context'
 import { useParams } from 'react-router'
 import { useSelector, useDispatch } from 'react-redux'
@@ -100,19 +99,13 @@ const ConversationStats = () => {
 
   const loading = !conversation_stats.firstCommentTimes || !conversation_stats.firstVoteTimes
 
-  if (loading) return <Box>Loading...</Box>
+  if (loading) return <div className="admin-stats stats-loading">Loading...</div>
 
   return (
-    <div>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        Monitor
-      </Heading>
+    <div className="admin-stats">
+      <div className="admin-title">
+        <h3>Monitor</h3>
+      </div>
       <NumberCards data={conversation_stats} />
       <Voters
         firstVoteTimes={conversation_stats.firstVoteTimes}
