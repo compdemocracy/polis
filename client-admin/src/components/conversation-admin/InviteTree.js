@@ -1,6 +1,5 @@
-import { Heading, Box, Text, Button } from 'theme-ui'
 import { useEffect, useMemo, useState } from 'react'
-import { useParams } from 'react-router'
+import { Link, useParams } from 'react-router'
 
 import { useConversationData } from '../../util/conversation_data'
 import PolisNet from '../../util/net'
@@ -14,6 +13,7 @@ const InviteTree = () => {
     () => conversationData?.conversation_id || params.conversation_id,
     [conversationData?.conversation_id, params.conversation_id]
   )
+  const baseUrl = `/m/${params.conversation_id}`
 
   const [waves, setWaves] = useState([])
   const [loading, setLoading] = useState(false)
@@ -25,7 +25,8 @@ const InviteTree = () => {
   const [creating, setCreating] = useState(false)
   const [createdSummary, setCreatedSummary] = useState(null)
 
-  const hasWaves = waves && waves.length > 0
+  const hasWaves = waves.length > 0
+  const latestWave = waves.reduce((latest, row) => Math.max(latest, Number(row.wave)), 0)
 
   const loadWaves = async () => {
     if (!conversationId) return
@@ -52,11 +53,11 @@ const InviteTree = () => {
   const canCreate = useMemo(() => {
     const ipu = Number(invitesPerUser || 0)
     const oi = Number(ownerInvites || 0)
-    return ipu > 0 || oi > 0
+    return [ipu, oi].every((n) => Number.isInteger(n) && n >= 0) && (ipu > 0 || oi > 0)
   }, [invitesPerUser, ownerInvites])
 
   const handleCreateWave = async () => {
-    if (!conversationId || !canCreate) return
+    if (!conversationId || creating || !canCreate) return
     setCreating(true)
     setError(null)
     setCreatedSummary(null)
@@ -70,7 +71,8 @@ const InviteTree = () => {
 
       const res = await PolisNet.polisPost('/api/v3/treevite/waves', body)
       setCreatedSummary({ wave: res?.wave, invites_created: res?.invites_created })
-      // Refresh list and clear only the owner/ipu fields (keep parent selector as-is)
+      setInvitesPerUser('')
+      setOwnerInvites('')
       await loadWaves()
     } catch (e) {
       setError(e?.responseText || e?.message || 'Failed to create wave')
@@ -80,124 +82,159 @@ const InviteTree = () => {
   }
 
   return (
-    <Box>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        Invite Tree
-      </Heading>
+    <div className="admin-tree">
+      <header className="admin-title">
+        <h1>Invite Tree</h1>
+      </header>
 
       {!enabled ? (
-        <Text>
-          Invite Tree is not enabled. To use this feature, enable Invite Tree in the Conversation
-          Configure options.
-        </Text>
+        <div className="tree-intro">
+          <p className="tree-lead">
+            Invite Tree is off. Turn it on in Configure to invite people in waves.
+          </p>
+          <Link className="admin-link" to={baseUrl}>
+            Configure
+          </Link>
+        </div>
       ) : (
         <>
-          <Box sx={{ mb: [3] }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
+          <div className="tree-intro">
+            <p className="tree-lead">
               This conversation is invite only. Participants must enter a valid invite code to vote
               or comment.
-            </Text>
-          </Box>
+            </p>
+            <Link className="admin-link" to={`${baseUrl}/invite-codes`}>
+              Invite Codes
+            </Link>
+          </div>
 
-          <Heading
-            as="h6"
-            sx={{
-              fontSize: [1, null, 2],
-              lineHeight: 'body',
-              my: [3, null, 3]
-            }}>
-            Waves
-          </Heading>
-          {loading ? (
-            <Spinner />
-          ) : error ? (
-            <Text sx={{ color: 'error' }}>{String(error)}</Text>
-          ) : hasWaves ? (
-            <Box as="ul" sx={{ pl: [3], mb: [3] }}>
-              {waves.map((w) => (
-                <li key={w.id}>
-                  <Text>
-                    Wave {w.wave} (parent {w.parent_wave || 0}) — ipu {w.invites_per_user || 0},
-                    owner {w.owner_invites || 0}, size {w.size || 0}
-                  </Text>
-                </li>
-              ))}
-            </Box>
-          ) : (
-            <Text>No waves yet. Create the initial wave below.</Text>
-          )}
+          <details className="tree-help">
+            <summary>How invites work</summary>
+            <p>
+              Each person in the parent wave gets the number of invites you set. Choose Root to
+              start a new branch. Owner invites are additional codes for you to share directly.
+            </p>
+            <p>Capacity is the maximum size of a wave, including unused invites.</p>
+          </details>
 
-          <Heading
-            as="h6"
-            sx={{
-              fontSize: [1, null, 2],
-              lineHeight: 'body',
-              my: [3, null, 3]
-            }}>
-            Create Next Wave
-          </Heading>
+          <section className="tree-section" aria-labelledby="tree-waves-title">
+            <h2 id="tree-waves-title">Waves</h2>
+            {loading ? (
+              <Spinner />
+            ) : error ? (
+              <p className="admin-error" role="alert">
+                {String(error)}
+              </p>
+            ) : hasWaves ? (
+              <table className="tree-waves" aria-labelledby="tree-waves-title">
+                <thead>
+                  <tr>
+                    <th scope="col">Wave</th>
+                    <th scope="col">Parent</th>
+                    <th scope="col">Per person</th>
+                    <th scope="col">Owner invites</th>
+                    <th scope="col">Capacity</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {waves.map((w) => (
+                    <tr key={w.id}>
+                      <th scope="row">{w.wave}</th>
+                      <td>{Number(w.parent_wave) || 'Root'}</td>
+                      <td>{w.invites_per_user ?? 0}</td>
+                      <td>{w.owner_invites ?? 0}</td>
+                      <td>{w.size == null ? '—' : Number(w.size).toLocaleString('en-US')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <p className="admin-note">No waves yet. Create the initial wave below.</p>
+            )}
+          </section>
 
-          <Box sx={{ mb: [3] }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
-              Invites per user (granted to each participant in the parent wave)
-            </Text>
-            <input
-              type="number"
-              min={0}
-              max={1000}
-              value={invitesPerUser}
-              onChange={(e) => setInvitesPerUser(e.target.value)}
-            />
-          </Box>
+          <section className="tree-section" aria-labelledby="tree-create-title">
+            <h2 id="tree-create-title">
+              {loading || error ? 'Create a wave' : `Create wave ${latestWave + 1}`}
+            </h2>
 
-          <Box sx={{ mb: [3] }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
-              Owner invites (additional invites for you to distribute this wave)
-            </Text>
-            <input
-              type="number"
-              min={0}
-              max={1000}
-              value={ownerInvites}
-              onChange={(e) => setOwnerInvites(e.target.value)}
-            />
-          </Box>
+            <div className="tree-fields">
+              <div className="tree-field tree-field-parent">
+                <label htmlFor="tree-parent-wave">Parent wave</label>
+                <select
+                  className="admin-input"
+                  id="tree-parent-wave"
+                  disabled={creating}
+                  value={parentWaveOverride}
+                  onChange={(e) => setParentWaveOverride(e.target.value)}>
+                  <option value="">
+                    {hasWaves ? `Latest (wave ${latestWave})` : 'Latest (default)'}
+                  </option>
+                  <option value="0">Root (0)</option>
+                  {waves.map((w) => (
+                    <option key={w.id} value={w.wave}>{`Wave ${w.wave}`}</option>
+                  ))}
+                </select>
+              </div>
 
-          <Box sx={{ mb: [3] }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
-              Parent wave (optional override). Default is latest existing wave; use 0 for root.
-            </Text>
-            <select
-              value={parentWaveOverride}
-              onChange={(e) => setParentWaveOverride(e.target.value)}>
-              <option value="">Latest (default)</option>
-              <option value="0">Root (0)</option>
-              {waves.map((w) => (
-                <option key={w.id} value={w.wave}>{`Wave ${w.wave}`}</option>
-              ))}
-            </select>
-          </Box>
+              <div className="tree-field">
+                <label htmlFor="tree-invites-per-user">Invites per person</label>
+                <input
+                  className="admin-input"
+                  id="tree-invites-per-user"
+                  type="number"
+                  min={0}
+                  max={1000}
+                  disabled={creating}
+                  aria-describedby="tree-limits"
+                  value={invitesPerUser}
+                  onChange={(e) => setInvitesPerUser(e.target.value)}
+                />
+              </div>
 
-          <Box sx={{ mb: [3], mt: [3] }}>
-            <Button sx={{ mt: [2] }} onClick={handleCreateWave} disabled={!canCreate || creating}>
-              {creating ? 'Creating…' : 'Create Wave'}
-            </Button>
-          </Box>
+              <div className="tree-field">
+                <label htmlFor="tree-owner-invites">Owner invites</label>
+                <input
+                  className="admin-input"
+                  id="tree-owner-invites"
+                  type="number"
+                  min={0}
+                  max={1000}
+                  disabled={creating}
+                  aria-describedby="tree-limits"
+                  value={ownerInvites}
+                  onChange={(e) => setOwnerInvites(e.target.value)}
+                />
+              </div>
+            </div>
 
-          {createdSummary ? (
-            <Text>
-              Created wave {createdSummary.wave}. Invites created: {createdSummary.invites_created}
-            </Text>
-          ) : null}
+            <div className="tree-submit">
+              <p id="tree-limits" className="admin-note">
+                {canCreate || (invitesPerUser === '' && ownerInvites === '')
+                  ? 'Enter invites per person, owner invites, or both.'
+                  : 'Use whole numbers from 0 to 1,000, with at least one invite.'}
+              </p>
+              <button
+                type="button"
+                className="admin-button admin-primary"
+                onClick={handleCreateWave}
+                disabled={!canCreate || creating || loading}>
+                {creating ? 'Creating…' : 'Create wave'}
+              </button>
+              {/* Stays mounted so that assistive technology announces the result. */}
+              <div className="tree-feedback" role="status">
+                {createdSummary ? (
+                  <p>
+                    Created wave {createdSummary.wave} with {createdSummary.invites_created}{' '}
+                    {createdSummary.invites_created === 1 ? 'invite' : 'invites'}.
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          </section>
         </>
       )}
-    </Box>
+    </div>
   )
 }
 

@@ -45,9 +45,24 @@ const ModerateCommentsList = ({
   }
 
   const createCommentMarkup = () => {
-    // Add safety check to ensure comments is an array
+    // Anything other than an array means the comments have not arrived yet
     if (!Array.isArray(comments)) {
-      return null
+      return (
+        <p className="mod-status" role="status">
+          {loadingText}
+        </p>
+      )
+    }
+
+    if (comments.length === 0) {
+      // The three lists share one page number, so a shorter list can be empty on a later page
+      return (
+        <p className="mod-status" role="status">
+          {pagination?.total > 0
+            ? `No ${variant} comments on this page.`
+            : `No ${variant} comments.`}
+        </p>
+      )
     }
 
     const commentsToRender = maxComments ? comments.slice(0, maxComments) : comments
@@ -59,7 +74,7 @@ const ModerateCommentsList = ({
 
       return (
         <Comment
-          key={i}
+          key={comment.tid ?? i}
           acceptButton={showAcceptButton}
           rejectButton={showRejectButton}
           acceptClickHandler={onCommentAccepted}
@@ -74,16 +89,20 @@ const ModerateCommentsList = ({
     })
   }
 
+  const showPages =
+    pagination?.total > 0 && (pagination.offset > 0 || pagination.total > pagination.limit)
   return (
     <div data-testid={testId}>
-      {pagination && (
-        <Pagination pagination={pagination} onPageChange={onPageChange} loading={loading} />
+      {showPages && (
+        <div className="mod-pager">
+          <Pagination pagination={pagination} onPageChange={onPageChange} loading={loading} />
+        </div>
       )}
-      <div>
-        {comments !== null && Array.isArray(comments) ? createCommentMarkup() : loadingText}
-      </div>
-      {pagination && (
-        <Pagination pagination={pagination} onPageChange={onPageChange} loading={loading} />
+      <div className="mod-list">{createCommentMarkup()}</div>
+      {showPages && (
+        <div className="mod-pager">
+          <Pagination pagination={pagination} onPageChange={onPageChange} loading={loading} />
+        </div>
       )}
     </div>
   )

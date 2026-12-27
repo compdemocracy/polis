@@ -35,18 +35,20 @@ ARG POLIS_BUILD_TAG
 ARG POLIS_BUILD_SOURCE=unverified-archive
 ENV GIT_HASH=$GIT_HASH POLIS_BUILD_DISTANCE=$POLIS_BUILD_DISTANCE POLIS_BUILD_TAG=$POLIS_BUILD_TAG POLIS_BUILD_SOURCE=$POLIS_BUILD_SOURCE
 COPY VERSION VERSION_STABLE_COMMIT /
-COPY scripts/build_identity.py scripts/build-identity.cjs scripts/client-error-prelude.cjs /scripts/
+COPY scripts/build_identity.py scripts/build-identity.cjs scripts/client-error-prelude.cjs scripts/polis2-signup.cjs /scripts/
 
 ARG ADMIN_UIDS
 ARG AUTH_AUDIENCE
 ARG AUTH_CLIENT_ID
 ARG AUTH_ISSUER
 ARG AUTH_NAMESPACE
+ARG POLIS2_SIGNUP_URL
 ENV ADMIN_UIDS=${ADMIN_UIDS}
 ENV AUTH_AUDIENCE=${AUTH_AUDIENCE}
 ENV AUTH_CLIENT_ID=${AUTH_CLIENT_ID}
 ENV AUTH_ISSUER=${AUTH_ISSUER}
 ENV AUTH_NAMESPACE=${AUTH_NAMESPACE}
+ENV POLIS2_SIGNUP_URL=${POLIS2_SIGNUP_URL}
 
 RUN npm run build:prod
 
@@ -124,7 +126,9 @@ ARG POLIS_BUILD_TAG
 ARG POLIS_BUILD_SOURCE=unverified-archive
 ENV GIT_HASH=$GIT_HASH POLIS_BUILD_DISTANCE=$POLIS_BUILD_DISTANCE POLIS_BUILD_TAG=$POLIS_BUILD_TAG POLIS_BUILD_SOURCE=$POLIS_BUILD_SOURCE
 COPY VERSION VERSION_STABLE_COMMIT /
-COPY scripts/build_identity.py scripts/build-identity.cjs scripts/client-error-prelude.cjs /scripts/
+COPY scripts/build_identity.py scripts/build-identity.cjs scripts/client-error-prelude.cjs scripts/polis2-signup.cjs /scripts/
+# The admin console's sign-up texts: the report's link to that screen is derived from them.
+COPY client-admin/src/strings/polis2Signup.js /client-admin/src/strings/
 
 ARG AUTH_AUDIENCE
 ARG AUTH_NAMESPACE
@@ -133,6 +137,7 @@ ARG AUTH_ISSUER
 ARG DD_APPLICATION_ID
 ARG DD_CLIENT_TOKEN
 ARG DD_SITE
+ARG POLIS2_SIGNUP_URL
 ARG SERVICE_URL
 ENV AUTH_AUDIENCE=${AUTH_AUDIENCE}
 ENV AUTH_CLIENT_ID=${AUTH_CLIENT_ID}
@@ -141,6 +146,7 @@ ENV AUTH_ISSUER=${AUTH_ISSUER}
 ENV DD_APPLICATION_ID=${DD_APPLICATION_ID}
 ENV DD_CLIENT_TOKEN=${DD_CLIENT_TOKEN}
 ENV DD_SITE=${DD_SITE}
+ENV POLIS2_SIGNUP_URL=${POLIS2_SIGNUP_URL}
 ENV SERVICE_URL=${SERVICE_URL}
 
 RUN npm run build:prod

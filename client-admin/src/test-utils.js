@@ -72,12 +72,7 @@ export const createTestStore = (preloadedState = {}) => {
       loading: false,
       error: null
     },
-    seed_comments: {
-      seedText: '',
-      loading: false,
-      error: null,
-      success: false
-    },
+    seed_comments: {},
     mod_comments_unmoderated: {
       unmoderated_comments: [],
       loading: false,

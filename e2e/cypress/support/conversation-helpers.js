@@ -78,11 +78,11 @@ export function createTestConversation(options = {}) {
 
   // Navigate to admin dashboard and create conversation
   cy.visit('/')
-  cy.get('h3').should('contain.text', 'All Conversations')
+  cy.get('h1').should('have.text', 'Conversations')
 
   // Click create new conversation
   cy.get('button, a')
-    .contains(/create new conversation/i)
+    .contains(/^new conversation$/i)
     .click()
 
   cy.get('button')
@@ -96,23 +96,23 @@ export function createTestConversation(options = {}) {
   cy.get('h1, h2, h3').should('contain.text', 'Configure')
 
   // Wait for the form to be ready - check for the existence of key form elements
-  cy.get('input[data-testid="topic"]').should('exist')
+  cy.get('textarea[data-testid="topic"]').should('exist')
   cy.get('textarea[data-testid="description"]').should('exist')
 
   // Set up API intercepts like the robust admin tests
   cy.intercept('PUT', '/api/v3/conversations').as('updateConversation')
 
   // Wait for topic input to be enabled and configured before typing
-  cy.get('input[data-testid="topic"]')
+  cy.get('textarea[data-testid="topic"]')
     .should('exist')
     .should('be.visible')
     .should('not.be.disabled')
     .should('have.attr', 'data-testid', 'topic')
 
   // Clear and type in separate commands to avoid ESLint error
-  cy.get('input[data-testid="topic"]').clear()
-  cy.get('input[data-testid="topic"]').type(topic)
-  cy.get('input[data-testid="topic"]').blur() // Trigger the onBlur save
+  cy.get('textarea[data-testid="topic"]').clear()
+  cy.get('textarea[data-testid="topic"]').type(topic)
+  cy.get('textarea[data-testid="topic"]').blur() // Trigger the onBlur save
 
   // Wait for description textarea to be enabled before typing
   cy.get('textarea[data-testid="description"]')

@@ -55,7 +55,7 @@ const mockDownload = ({ ok = true, status = 200 } = {}) => {
   return jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
 }
 
-const findDownloadButton = () => screen.findByRole('button', { name: /xid csv download:/ })
+const findDownloadButton = () => screen.findByRole('button', { name: 'Download CSV' })
 
 describe('ParticipantXids', () => {
   beforeEach(() => {
@@ -74,7 +74,7 @@ describe('ParticipantXids', () => {
     it('renders the main heading', () => {
       PolisNet.polisGet.mockResolvedValue({ conversation_uuid: 'test-uuid-123' })
       renderWithProviders(<ParticipantXids conversation_id="conv123" />)
-      expect(screen.getByText('DOWNLOAD XID CSV')).toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: 'External participant IDs' })).toBeInTheDocument()
     })
 
     it('shows loading state initially', () => {
@@ -97,6 +97,17 @@ describe('ParticipantXids', () => {
           conversation_id: 'conv123'
         })
       })
+    })
+
+    it('sends one request per attempt and retries a failed lookup', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {})
+      PolisNet.polisGet
+        .mockRejectedValueOnce(new Error('Offline'))
+        .mockResolvedValueOnce({ conversation_uuid: 'test-uuid' })
+      renderWithProviders(<ParticipantXids conversation_id="conv123" />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+      expect(await findDownloadButton()).toBeEnabled()
+      expect(PolisNet.polisGet).toHaveBeenCalledTimes(2)
     })
 
     it('waits for auth to be ready before fetching UUID', () => {
@@ -217,7 +228,7 @@ describe('ParticipantXids', () => {
         ).toBeInTheDocument()
       })
 
-      expect(screen.queryByText(/xid csv download:/)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Download CSV' })).not.toBeInTheDocument()
       expect(screen.queryByText(/curl/)).not.toBeInTheDocument()
     })
   })
@@ -230,9 +241,7 @@ describe('ParticipantXids', () => {
 
       const button = await findDownloadButton()
       // The timestamp format is YYYY-MM-DD-HHMM
-      expect(button.textContent).toMatch(
-        /^xid csv download: \d{4}-\d{2}-\d{2}-\d{4}-my-conv-id-xid\.csv$/
-      )
+      expect(button).toHaveAccessibleDescription(/^\d{4}-\d{2}-\d{2}-\d{4}-my-conv-id-xid\.csv$/)
     })
 
     it('pads single-digit months and days with zeros', async () => {
@@ -243,7 +252,7 @@ describe('ParticipantXids', () => {
 
       const button = await findDownloadButton()
       // Just verify padding format YYYY-MM-DD-HHMM (not exact time due to timezone)
-      expect(button.textContent).toMatch(/^xid csv download: \d{4}-0\d-0\d-\d{4}-conv-xid\.csv$/)
+      expect(button).toHaveAccessibleDescription(/^\d{4}-0\d-0\d-\d{4}-conv-xid\.csv$/)
     })
   })
 
@@ -252,9 +261,7 @@ describe('ParticipantXids', () => {
       PolisNet.polisGet.mockResolvedValue({ conversation_uuid: 'test-uuid' })
       renderWithProviders(<ParticipantXids conversation_id="conv123" />)
 
-      expect(
-        screen.getByText(/WHAT IS AN XID\? GET UP AND RUNNING WITH PARTICIPANT IDENTITY!/)
-      ).toBeInTheDocument()
+      expect(screen.getByText('What is an XID?')).toBeInTheDocument()
     })
 
     it('renders documentation links', () => {
@@ -345,7 +352,7 @@ describe('ParticipantXids', () => {
       renderWithProviders(<ParticipantXids conversation_id="conv123" />)
 
       await waitFor(() => {
-        expect(screen.queryByText(/xid csv download:/)).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Download CSV' })).not.toBeInTheDocument()
       })
     })
 

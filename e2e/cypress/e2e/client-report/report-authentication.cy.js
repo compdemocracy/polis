@@ -2,6 +2,7 @@ import {
   createTestConversationAPI,
   addCommentsToConversation,
 } from '../../support/conversation-helpers.js'
+import { getCreateReportButton } from '../../support/admin-helpers.js'
 import { getAuthToken } from '../../support/auth-helpers.js'
 
 describe('Reports - Authentication & Access Control', () => {
@@ -95,7 +96,7 @@ describe('Reports - Authentication & Access Control', () => {
       cy.get('h1, h2, h3, h4').should('be.visible')
 
       // Should see create button
-      cy.get('button').contains('Create report url').should('be.visible')
+      getCreateReportButton()
     })
 
     it('should prevent unauthorized users from accessing report creation', () => {
@@ -147,7 +148,7 @@ describe('Reports - Authentication & Access Control', () => {
           'Your account does not have the permissions to view this page.',
         )
         cy.get('#no-permission-warning').should('be.visible')
-        expect(bodyText).to.not.include('Create report url')
+        expect(bodyText).to.not.include('Create report link')
       })
 
       cy.logout()

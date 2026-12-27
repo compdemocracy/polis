@@ -1,10 +1,9 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Heading, Box } from 'theme-ui'
 import { useAuth } from 'react-oidc-context'
 import { useParams } from 'react-router'
 import { useSelector, useDispatch } from 'react-redux'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 
 import { populateConversationStatsStore } from '../../../actions'
 import { useConversationData } from '../../../util/conversation_data'
@@ -19,11 +18,17 @@ const ConversationStats = () => {
   const { isAuthenticated, isLoading } = useAuth()
   const stats = useSelector((state) => state.stats)
   const conversationData = useConversationData()
-  const { conversation_stats } = stats
+  // Totals are shown only for the conversation in the address.
+  const conversation_stats =
+    stats.conversation_id === params.conversation_id ? stats.conversation_stats : {}
   const times = dateSetupUtil()
+  const containerRef = useRef(null)
 
-  // Responsive chart sizing based on viewport
+  // Charts are drawn at the width of their column, so that axis labels keep their size.
+  // Until the column can be measured, estimate from the viewport.
   const getChartSize = () => {
+    const columnWidth = containerRef.current?.clientWidth
+    if (columnWidth) return columnWidth
     if (typeof window === 'undefined') return 350
     const width = window.innerWidth
     if (width < 480) return Math.min(width - 64, 350) // Mobile: viewport - padding
@@ -31,7 +36,8 @@ const ConversationStats = () => {
     return 500 // Desktop
   }
 
-  const [chartSize, setChartSize] = useState(getChartSize())
+  const [chartSize, setChartSize] = useState(getChartSize)
+  const chartHeight = chartSize < 480 ? 236 : 262
   const chartMargins = { top: 20, right: 20, bottom: 50, left: 70 }
 
   const [state] = useState({
@@ -41,12 +47,13 @@ const ConversationStats = () => {
 
   const getStatsRepeatedlyRef = useRef(null)
 
-  // Update chart size on window resize
-  useEffect(() => {
+  // Measure the column before first paint, then again on window resize
+  useLayoutEffect(() => {
     const handleResize = () => {
       setChartSize(getChartSize())
     }
 
+    handleResize()
     window.addEventListener('resize', handleResize)
     return () => window.removeEventListener('resize', handleResize)
   }, [])
@@ -100,30 +107,32 @@ const ConversationStats = () => {
 
   const loading = !conversation_stats.firstCommentTimes || !conversation_stats.firstVoteTimes
 
-  if (loading) return <Box>Loading...</Box>
-
   return (
-    <div>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        Monitor
-      </Heading>
-      <NumberCards data={conversation_stats} />
-      <Voters
-        firstVoteTimes={conversation_stats.firstVoteTimes}
-        size={chartSize}
-        margin={chartMargins}
-      />
-      <Commenters
-        firstCommentTimes={conversation_stats.firstCommentTimes}
-        size={chartSize}
-        margin={chartMargins}
-      />
+    <div className="admin-stats" ref={containerRef}>
+      <header className="admin-title">
+        <h1>Monitor</h1>
+      </header>
+      {loading ? (
+        <p className="admin-muted stats-loading" role="status">
+          Loading...
+        </p>
+      ) : (
+        <>
+          <NumberCards data={conversation_stats} />
+          <Voters
+            firstVoteTimes={conversation_stats.firstVoteTimes}
+            size={chartSize}
+            height={chartHeight}
+            margin={chartMargins}
+          />
+          <Commenters
+            firstCommentTimes={conversation_stats.firstCommentTimes}
+            size={chartSize}
+            height={chartHeight}
+            margin={chartMargins}
+          />
+        </>
+      )}
     </div>
   )
 }

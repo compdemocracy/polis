@@ -81,6 +81,32 @@ describe('CheckboxField', () => {
     expect(actions.handleConversationDataUpdate).toHaveBeenCalled()
   })
 
+  it.each([
+    ['is_active', false, true],
+    ['vis_type', true, 1]
+  ])('retries %s against the server value after a failed save', (field, isIntegerBool, next) => {
+    actions.handleConversationDataUpdate.mockReturnValue({ type: 'TEST' })
+    const store = createMockStore({ [field]: isIntegerBool ? 0 : false, error: 'Save failed' })
+    renderWithProviders(
+      <CheckboxField field={field} label="Setting" isIntegerBool={isIntegerBool}>
+        Test content
+      </CheckboxField>,
+      { store }
+    )
+
+    // The server has not accepted the change. Both clicks must send the same value.
+    const checkbox = screen.getByRole('checkbox')
+    fireEvent.click(checkbox)
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    expect(actions.handleConversationDataUpdate).toHaveBeenCalledTimes(2)
+    expect(actions.handleConversationDataUpdate).toHaveBeenLastCalledWith(
+      expect.any(Object),
+      field,
+      next
+    )
+  })
+
   it('handles integer boolean field changes', () => {
     actions.handleConversationDataUpdate.mockReturnValue({ type: 'TEST' })
 

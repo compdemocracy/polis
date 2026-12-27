@@ -132,26 +132,34 @@ describe('Client Admin: Comment Moderation', () => {
       cy.log('✅ Unmoderated comments are visible')
     })
 
-    it('should display pagination controls and metadata', () => {
-      // Ensure we're on the unmoderated tab
+    it('omits pagination when all pending comments fit on one page', () => {
       cy.get('[data-testid="mod-queue"]').click()
+      cy.get('article[data-testid="pending-comment"]').should(
+        'have.length',
+        participantComments.length,
+      )
+      cy.get('[data-testid="mod-queue"]').should('contain.text', participantComments.length)
+      cy.get('nav[aria-label="Pagination"]').should('not.exist')
+    })
 
-      // Pagination summary text should be visible when pagination metadata is present
-      cy.contains(/Showing\s+\d+-\d+\s+of\s+\d+\s+items/i).should('exist')
-      cy.contains(/Page\s+\d+\s+of\s+\d+/i).should('exist')
-
-      // Pagination buttons should exist
-      cy.contains('button', 'First').should('exist')
-      cy.contains('button', 'Previous').should('exist')
-      cy.contains('button', 'Next').should('exist')
-      cy.contains('button', 'Last').should('exist')
-
-      // With few comments, we should be on page 1 and Next/Last are disabled
-      cy.contains('button', 'Next').should('be.disabled')
-      cy.contains('button', 'Last').should('be.disabled')
-      // First/Previous should be disabled on first page
+    it('paginates the real queue and resets when the moderator changes tabs', () => {
+      // Ask the server for small pages so these three comments exercise both ends.
+      cy.intercept('GET', '/api/v3/comments?moderation=true*', (req) => {
+        req.query.limit = '1'
+      })
+      cy.reload()
+      cy.contains(/Showing 1-1 of 3 items/i).should('be.visible')
+      cy.contains(/Page 1 of 3/i).should('be.visible')
       cy.contains('button', 'First').should('be.disabled')
       cy.contains('button', 'Previous').should('be.disabled')
+      cy.contains('button', 'Next').should('be.enabled').click()
+      cy.contains(/Page 2 of 3/i).should('be.visible')
+      cy.contains('button', 'Last').should('be.enabled').click()
+      cy.contains(/Showing 3-3 of 3 items/i).should('be.visible')
+      cy.contains('button', 'Next').should('be.disabled')
+      cy.contains('button', 'Last').should('be.disabled')
+      cy.get('[data-testid="filter-approved"]').click()
+      cy.get('[data-testid="approved-comments"]').should('contain.text', 'Page 1 of 3')
     })
 
     it('should show accepted comments section', () => {

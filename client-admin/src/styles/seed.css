@@ -1,0 +1,117 @@
+.admin-seed {
+  min-width: 0;
+  margin-top: 18px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.admin-seed .seed-single,
+.admin-seed .seed-csv {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.admin-seed .seed-single + .seed-csv {
+  margin-top: 28px;
+  padding-top: 22px;
+  border-top: 1px solid var(--rule);
+}
+
+.admin-seed .seed-label {
+  display: block;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: -0.015em;
+}
+
+.admin-seed .seed-single .seed-label {
+  margin-top: 6px;
+}
+
+.admin-seed .seed-textarea {
+  display: block;
+  width: 100%;
+  min-height: 7em;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.admin-seed .seed-textarea:hover {
+  border-color: var(--ink);
+}
+
+.admin-seed .seed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
+.admin-seed .seed-count {
+  color: var(--muted);
+  font-size: var(--size-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-seed .seed-error {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+/* Long rows wrap so the whole example is readable without sideways scrolling. */
+.admin-seed .seed-example {
+  min-width: 0;
+  margin: 0;
+  padding: 10px 14px;
+  border-left: 2px solid var(--rule);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.admin-seed .seed-example code {
+  font: inherit;
+}
+
+.admin-seed .seed-csv .import-format {
+  margin-top: 0;
+}
+
+.admin-seed .seed-file {
+  flex: 1 1 16rem;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding-block: 4px;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 15px;
+}
+
+.admin-seed .seed-file:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.admin-seed .seed-file::file-selector-button {
+  min-height: 42px;
+  margin-right: 12px;
+  padding: 8px 16px;
+  border: 1px solid var(--form-border);
+  border-radius: 3px;
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.admin-seed .seed-file::file-selector-button:hover {
+  border-color: var(--ink);
+  background: var(--pale);
+}

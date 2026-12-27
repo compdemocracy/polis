@@ -130,7 +130,7 @@ pages = ['/', '/4fixture', '/4fixture/suffix', '/m/4fixture/topics', '/polis_sit
          '/robots.txt', '/ROBOTS.TXT/', '/perfStats_9182738127',
          '/explore/4fixture', '/share/4fixture', '/summary/4fixture', '/ot/4fixture', '/demo/4fixture',
          '/conversation/create', '/user/create', '/user/login', '/user/logout', '/settings',
-         '/integrate', '/other-conversations', '/account', '/ops', '/bot', '/conversations', '/signout', '/signin',
+         '/integrate', '/other-conversations', '/account', '/account/polis2', '/ops', '/bot', '/conversations', '/signout', '/signin',
          '/gov', '/createuser', '/contrib', '/bot/install', '/bot/support', '/inbox', '/hk', '/s', '/s/CTE',
          '/hk/new', '/inboxApiTest', '/pwresetinit', '/pwreset', '/home',
          '/football', '/pdf', '/nabi', '/privacy', '/tos', '/donate', '/demo', '/company', '/embed',
@@ -163,6 +163,11 @@ assert 'GET /static/blocs/index.html ' in node_log, 'blocs preview must reach it
 assert 'GET /blocs_preview/' not in node_log, 'blocs preview must not reach the report shell'
 assert 'GET /report_polis2_beta/' not in node_log, 'Node has no page at /report_polis2_beta'
 assert 'GET /collective_statements_polis2_beta/' not in node_log, 'Node has no page at /collective_statements_polis2_beta'
+# The admin console's Polis 2 sign-up screen lives under /account so that a
+# reload or a direct link reaches the admin page; a top-level /polis2 does not.
+status, headers, body = request(edge_port, 'GET', '/polis2')
+assert status == 404 and headers.get('x-upstream') is None, (status, headers)
+assert 'GET /polis2 ' not in docker('logs', prefix + '-node'), 'a top-level /polis2 must not reach Node'
 print(f'ok {len(pages)} page samples (GET/HEAD), both embed scripts and alpha assets', flush=True)
 
 output = os.environ.get('NGINX_RENDERED_DIR')

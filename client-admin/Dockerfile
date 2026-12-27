@@ -24,7 +24,7 @@ RUN npm config set fetch-retries 5 && \
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --production=false
 
 COPY VERSION VERSION_STABLE_COMMIT /app/
-COPY scripts/build_identity.py scripts/build-identity.cjs scripts/client-error-prelude.cjs /app/scripts/
+COPY scripts/build_identity.py scripts/build-identity.cjs scripts/client-error-prelude.cjs scripts/polis2-signup.cjs /app/scripts/
 COPY client-admin/ .
 
 ARG ADMIN_UIDS
@@ -32,11 +32,13 @@ ARG AUTH_AUDIENCE
 ARG AUTH_CLIENT_ID
 ARG AUTH_ISSUER
 ARG AUTH_NAMESPACE
+ARG POLIS2_SIGNUP_URL
 ENV ADMIN_UIDS=${ADMIN_UIDS}
 ENV AUTH_AUDIENCE=${AUTH_AUDIENCE}
 ENV AUTH_CLIENT_ID=${AUTH_CLIENT_ID}
 ENV AUTH_ISSUER=${AUTH_ISSUER}
 ENV AUTH_NAMESPACE=${AUTH_NAMESPACE}
+ENV POLIS2_SIGNUP_URL=${POLIS2_SIGNUP_URL}
 
 
 ARG GIT_HASH=unknown

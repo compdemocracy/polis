@@ -4,22 +4,25 @@ import PropTypes from 'prop-types'
 import NumberCard from './NumberCard'
 
 const NumberCards = ({ data }) => {
-  const averageVotes = (data.voteTimes.length / data.firstVoteTimes.length).toFixed(2)
+  const averageVotes = data.firstVoteTimes.length
+    ? Number((data.voteTimes.length / data.firstVoteTimes.length).toFixed(2))
+    : 0
   return (
-    <div>
+    <dl className="stats-numbers">
       <NumberCard datum={data.firstVoteTimes.length} subheading="participants voted" icon="users" />
-      <NumberCard datum={data.voteTimes.length} subheading="votes were cast" icon="tags" />
+      <NumberCard datum={data.voteTimes.length} subheading="votes cast" icon="tags" />
+      <NumberCard datum={averageVotes} subheading="votes per voter" />
       <NumberCard
-        datum={isNaN(averageVotes) ? 0 : Number(averageVotes)}
-        subheading="votes per participant on average"
+        datum={data.firstCommentTimes.length}
+        subheading="participants who commented"
+        icon="users"
       />
-      <NumberCard datum={data.firstCommentTimes.length} subheading="commented" icon="users" />
       <NumberCard
         datum={data.commentTimes.length}
         subheading="comments submitted"
         icon="comments"
       />
-    </div>
+    </dl>
   )
 }
 

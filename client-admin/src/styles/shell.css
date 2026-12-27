@@ -1,0 +1,231 @@
+/* Shared header for signed-in pages. */
+.admin-shell .shell-header {
+  position: relative;
+  z-index: 10;
+  border-top: 5px solid var(--polis);
+  border-bottom: 1px solid var(--rule);
+  color: var(--ink);
+  background: var(--ground);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+.admin-shell .shell-bar {
+  display: flex;
+  align-items: stretch;
+  gap: clamp(18px, 2.1vw, 28px);
+  min-height: 62px;
+}
+
+.admin-shell .shell-brand {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  margin-right: 12px;
+  color: var(--ink);
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.055em;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.admin-shell .shell-mark {
+  flex: none;
+  width: 23px;
+  color: var(--polis);
+}
+
+.admin-shell .shell-mark svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.admin-shell .shell-links {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: stretch;
+  gap: inherit;
+  min-width: 0;
+}
+
+.admin-shell .shell-link {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--ink);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.admin-shell .shell-link[aria-current] {
+  font-weight: 600;
+}
+
+/* A border, unlike a background, stays visible in forced-colors mode. */
+.admin-shell .shell-link[aria-current]::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 -1px;
+  border-bottom: 3px solid var(--polis);
+}
+
+.admin-shell .shell-signout {
+  color: var(--muted);
+}
+
+.admin-shell .shell-link:not([aria-current]):hover,
+.admin-shell .shell-menu-toggle:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+.admin-shell .shell-brand:hover .shell-mark {
+  color: var(--ink);
+}
+
+.admin-shell .shell-brand:focus-visible,
+.admin-shell .shell-link:focus-visible,
+.admin-shell .shell-menu-toggle:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.admin-shell .shell-menu {
+  position: relative;
+  flex: none;
+  align-self: center;
+  margin-left: auto;
+}
+
+.admin-shell .shell-menu-toggle {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 44px;
+  color: var(--muted);
+  list-style: none;
+  cursor: pointer;
+}
+
+.admin-shell .shell-menu-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.admin-shell .shell-menu-toggle::after {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-right: 3px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.admin-shell .shell-menu[open] > .shell-menu-toggle {
+  color: var(--ink);
+}
+
+.admin-shell .shell-menu[open] > .shell-menu-toggle::after {
+  transform: translateY(2px) rotate(225deg);
+}
+
+.admin-shell .shell-menu-panel {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  width: 174px;
+  padding: 6px;
+  border: 1px solid var(--ink);
+  border-radius: 3px;
+  background: var(--ground);
+}
+
+.admin-shell .shell-menu-link {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 10px;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.admin-shell .shell-menu-link:hover {
+  background: var(--pale);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+.admin-shell .shell-menu-link:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+
+.admin-shell .shell-content {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+/* On small screens the links take a second row, below the brand and sign out. */
+@media (max-width: 640px) {
+  .admin-shell .shell-header {
+    font-size: var(--size-small);
+  }
+
+  .admin-shell .shell-brand {
+    gap: 7px;
+    min-height: 46px;
+    margin-right: 0;
+    font-size: 21px;
+  }
+
+  .admin-shell .shell-mark {
+    width: 19px;
+  }
+
+  .admin-shell .shell-bar-global {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0 16px;
+    min-height: 0;
+  }
+
+  .admin-shell .shell-bar-global .shell-links {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    gap: 0 clamp(10px, 4vw, 24px);
+    order: 1;
+  }
+
+  .admin-shell .shell-bar-global .shell-link {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 480px) {
+  .admin-shell .shell-bar-dashboard {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0 16px;
+    min-height: 0;
+  }
+
+  .admin-shell .shell-bar-dashboard .shell-links {
+    flex-basis: 100%;
+    order: 1;
+  }
+
+  .admin-shell .shell-bar-dashboard .shell-link {
+    min-height: 44px;
+  }
+}

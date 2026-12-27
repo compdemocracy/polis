@@ -31,9 +31,7 @@ export function loginStandardUser(email, password, options = {}) {
 
   // Check if already authenticated
   cy.get('body').then(($body) => {
-    const bodyText = $body.text().toLowerCase()
-
-    if (bodyText.includes('all conversations')) {
+    if ($body.find('main h1').text() === 'Conversations') {
       cy.log('✅ Already authenticated')
       return
     }
@@ -57,7 +55,7 @@ export function loginStandardUser(email, password, options = {}) {
 
     // Wait for redirect and OIDC initialization with proper assertions
     cy.url({ timeout }).should('not.include', authHost)
-    cy.get('h3', { timeout }).should('contain.text', 'All Conversations')
+    cy.get('h1', { timeout }).should('have.text', 'Conversations')
 
     // Wait for OIDC tokens to be stored in localStorage
     const oidcCacheKeyPrefix = Cypress.env('OIDC_CACHE_KEY_PREFIX')

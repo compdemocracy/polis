@@ -1,0 +1,581 @@
+.admin-list {
+  min-width: 0;
+  padding-bottom: 64px;
+  color: var(--ink);
+}
+
+.list-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 44px 0 32px;
+}
+
+/* Choice between the two lists, for accounts that have both */
+.list-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin-bottom: 24px;
+}
+
+.list-switcher button {
+  min-height: 42px;
+  padding: 0;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.list-switcher button:hover {
+  color: var(--ink);
+  border-bottom-color: var(--rule);
+}
+
+.list-switcher button[aria-pressed='true'] {
+  color: var(--ink);
+  border-bottom-color: var(--polis);
+  font-weight: 600;
+}
+
+/* Search, status and order */
+.list-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.list-search,
+.list-sort {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+
+.list-search .admin-input,
+.list-sort .admin-input {
+  width: 100%;
+}
+
+.list-search .admin-input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.list-sort {
+  width: 182px;
+}
+
+.list-filters {
+  display: flex;
+  gap: 4px;
+}
+
+.list-filters .admin-button {
+  color: var(--muted);
+}
+
+.list-filters .admin-button[aria-pressed='true'] {
+  color: var(--ink);
+  border-color: var(--ink);
+  background: var(--pale);
+}
+
+.list-all-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  align-items: end;
+  gap: 16px 12px;
+  margin-bottom: 24px;
+}
+
+.list-all-filters label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+.list-all-filters .admin-input {
+  width: 100%;
+}
+
+.list-state:not(:empty) {
+  padding-block: 16px;
+  color: var(--muted);
+}
+
+.list-empty {
+  padding-block: 32px;
+  border-top: 1px solid var(--ink);
+  color: var(--muted);
+}
+
+/* Tables */
+.list-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.list-table th,
+.list-table td {
+  position: relative;
+  padding: 0;
+  font-weight: 400;
+  text-align: left;
+}
+
+.list-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--ground);
+  color: var(--muted);
+  font-size: var(--size-small);
+  line-height: 20px;
+}
+
+.list-table thead th {
+  padding-block: 8px;
+  border-bottom: 1px solid var(--ink);
+  vertical-align: bottom;
+}
+
+.list-table tbody th,
+.list-table tbody td {
+  padding-block: 18px;
+  border-bottom: 1px solid var(--rule);
+  vertical-align: top;
+  line-height: 26px;
+  overflow-wrap: anywhere;
+}
+
+.list-table tbody td {
+  font-size: 17px;
+}
+
+.list-table .list-people,
+.list-table .list-comments,
+.list-table .list-date {
+  text-align: right;
+}
+
+.list-table .list-people {
+  width: clamp(108px, 11vw, 136px);
+}
+
+.list-table .list-comments {
+  width: clamp(94px, 10vw, 122px);
+}
+
+.list-table .list-status {
+  width: clamp(112px, 13vw, 152px);
+  padding-left: clamp(24px, 4vw, 56px);
+}
+
+.list-table .list-date {
+  width: clamp(104px, 10vw, 124px);
+}
+
+.list-table tbody .list-status,
+.list-table tbody .list-date,
+.list-table tbody .list-owner {
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+.list-table tbody .list-none {
+  padding-block: 32px;
+  color: var(--muted);
+  font-size: var(--size-body);
+}
+
+.list-table-all .list-people {
+  width: 100px;
+}
+
+.list-table-all .list-comments {
+  width: 88px;
+}
+
+.list-table-all .list-date {
+  width: 112px;
+}
+
+.list-table-all .list-owner {
+  width: 212px;
+  padding-left: 24px;
+}
+
+.list-table-all .list-status {
+  width: 104px;
+  padding-left: 20px;
+}
+
+.list-count {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 16px;
+}
+
+.list-title-cell {
+  cursor: pointer;
+}
+
+.list-title {
+  display: block;
+  color: var(--ink);
+  font-size: var(--size-lead);
+  font-weight: 550;
+  letter-spacing: -0.023em;
+  line-height: 26px;
+  text-decoration: none;
+  text-wrap: pretty;
+  /* Keeps a focused title clear of the sticky table head */
+  scroll-margin-top: 56px;
+}
+
+.list-title:hover,
+.list-title:focus-visible {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+
+.list-title:focus-visible,
+.list-switcher button:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.list-table tbody tr:has(.list-title:hover),
+.list-table tbody tr:has(.list-title:focus-visible) {
+  background: var(--pale);
+}
+
+.list-description,
+.list-embed {
+  color: var(--muted);
+  font-size: var(--size-small);
+  line-height: 20px;
+}
+
+.list-description {
+  margin-top: 4px;
+  white-space: pre-line;
+}
+
+.list-state-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.list-state-mark::before {
+  content: '';
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border: 1px solid var(--form-border);
+  border-radius: 50%;
+}
+
+.list-state-on {
+  color: var(--ink);
+}
+
+.list-state-on::before {
+  border-color: var(--ink);
+  background: var(--polis);
+}
+
+.list-label {
+  display: none;
+}
+
+.list-phrase {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* New conversation dialog */
+.list-dialog {
+  width: min(580px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 24px clamp(18px, 4vw, 34px) 30px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--ink);
+  border-radius: 3px;
+  background: var(--ground);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.list-dialog form {
+  display: grid;
+  gap: 24px;
+}
+
+.list-dialog::backdrop {
+  background: rgb(21 24 29 / 45%);
+}
+
+.list-dialog .list-field {
+  display: grid;
+  gap: 7px;
+  font-weight: 600;
+}
+
+.list-field .admin-input {
+  width: 100%;
+  resize: vertical;
+  font-weight: 400;
+}
+
+.list-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.list-open input {
+  margin: 0;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--ink);
+}
+
+.list-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+/* The seven-column list stacks first */
+@media (max-width: 960px) {
+  .list-table-all,
+  .list-table-all tbody {
+    display: block;
+  }
+
+  .list-table-all thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .list-table-all tbody {
+    border-top: 1px solid var(--ink);
+  }
+
+  .list-table-all tbody tr {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 16px;
+    padding-block: 15px;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .list-table.list-table-all tbody :is(th, td) {
+    width: auto;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    font-size: var(--size-small);
+    line-height: 20px;
+  }
+
+  .list-table-all tbody th {
+    flex: 0 0 100%;
+    min-width: 0;
+  }
+
+  .list-table-all .list-label {
+    display: inline;
+  }
+
+  .list-table-all .list-number {
+    display: none;
+  }
+
+  .list-table-all .list-phrase {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+    white-space: normal;
+  }
+}
+
+@media (max-width: 860px) {
+  .list-tools {
+    gap: 12px;
+  }
+
+  .list-filters .admin-button {
+    padding-inline: 10px;
+    font-size: var(--size-small);
+  }
+
+  .list-sort {
+    width: 164px;
+  }
+
+  .list-title {
+    font-size: 17px;
+    line-height: 24px;
+  }
+
+  .list-table-owned tbody th,
+  .list-table-owned tbody td {
+    line-height: 24px;
+  }
+
+  .list-table-owned tbody td {
+    font-size: var(--size-body);
+  }
+
+  .list-table-owned .list-status {
+    padding-left: 24px;
+  }
+}
+
+@media (max-width: 739px) {
+  .list-head {
+    padding: 32px 0 24px;
+  }
+
+  .list-tools {
+    margin-bottom: 14px;
+  }
+
+  .list-table-owned,
+  .list-table-owned thead,
+  .list-table-owned tbody,
+  .list-table-owned thead tr,
+  .list-table-owned thead th:first-child {
+    display: block;
+  }
+
+  .list-table-owned thead th:not(:first-child) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .list-table-owned tbody tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 5px 18px;
+    padding: 15px 0 16px;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .list-table.list-table-owned tbody :is(th, td) {
+    width: auto;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    font-size: var(--size-small);
+    line-height: 20px;
+  }
+
+  .list-table-owned tbody .list-status {
+    grid-area: 1 / 1;
+  }
+
+  .list-table.list-table-owned tbody .list-date {
+    grid-area: 1 / 2;
+    text-align: right;
+  }
+
+  .list-table-owned tbody th {
+    grid-area: 2 / 1 / 3 / -1;
+    min-width: 0;
+  }
+
+  .list-table.list-table-owned tbody .list-none {
+    grid-column: 1 / -1;
+    padding-block: 16px;
+  }
+
+  .list-table-owned .list-label {
+    display: inline;
+  }
+
+  .list-table-owned .list-number {
+    display: none;
+  }
+
+  .list-table-owned .list-phrase {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+    white-space: normal;
+  }
+
+  .list-title {
+    font-size: 18px;
+  }
+}
+
+@media (max-width: 640px) {
+  .list-head {
+    padding: 24px 0 20px;
+  }
+
+  .list-tools {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .list-search {
+    grid-column: 1 / -1;
+  }
+
+  .list-sort {
+    justify-self: end;
+    width: 100%;
+    max-width: 178px;
+  }
+}
+
+@media (max-width: 374px) {
+  .list-tools {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .list-sort {
+    justify-self: stretch;
+    max-width: none;
+  }
+}

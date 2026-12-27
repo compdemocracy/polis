@@ -1,10 +1,9 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Flex, Box } from 'theme-ui'
 import { Routes, Route, Link, useParams, useLocation } from 'react-router'
 import { useAuth } from 'react-oidc-context'
 import { useEffect, useState } from 'react'
-import { useSelector, useDispatch } from 'react-redux'
+import { useDispatch } from 'react-redux'
 
 import { checkConvoPermissions, useUser } from '../../util/auth'
 import { POLIS2_YES, usePolis2Access } from '../../util/polis2Access'
@@ -26,7 +25,10 @@ import TopicModeration from './topic-moderation/'
 const ConversationAdmin = () => {
   const params = useParams()
   const location = useLocation()
+  const dispatch = useDispatch()
   const conversationData = useConversationData()
+  const isCurrent = conversationData?.conversation_id === params.conversation_id
+  const loadFailed = isCurrent && conversationData.loadFailed
   const userContext = useUser()
   const polis2Access = usePolis2Access()
 
@@ -39,7 +41,7 @@ const ConversationAdmin = () => {
     // until the user or conversation_id changes, avoiding flicker from
     // optimistic updates.
 
-    if (conversationData.loading || !conversationData || !userContext.user) {
+    if (!isCurrent || loadFailed || conversationData.loading || !userContext.user) {
       // Not ready to check permissions yet.
       return
     }
@@ -48,20 +50,56 @@ const ConversationAdmin = () => {
       const hasPermission = checkConvoPermissions(userContext, conversationData)
       setPermissionState(hasPermission ? 'PERMITTED' : 'DENIED')
     }
-  }, [userContext, conversationData, permissionState])
-
-  useEffect(() => {
-    // Reset permission check when conversation changes
-    setPermissionState('CHECKING')
-  }, [params.conversation_id])
+  }, [isCurrent, loadFailed, userContext, conversationData, permissionState])
 
   const url = location.pathname.split('/')[3]
   const baseUrl = `/m/${params.conversation_id}`
 
+  // The name and state appear only once access is confirmed, and only when the
+  // loaded data belongs to the conversation in the address.
+  const showConversation = isCurrent && permissionState === 'PERMITTED'
+
+  const topic = conversationData?.topic?.trim()
+  const shortName = topic?.split(/:\s+/)[0] || conversationData?.conversation_id
+
+  // Topic moderation has a route below but no link here.
+  const sections = [
+    { label: 'Configure', path: '' },
+    { label: 'Distribute', path: 'share' },
+    { label: 'Moderate', path: 'comments', testId: 'moderate-comments' },
+    { label: 'Monitor', path: 'stats' },
+    { label: 'Reports', path: 'reports' },
+    { label: 'Invite Tree', path: 'invite-tree' },
+    isCurrent &&
+      conversationData?.treevite_enabled && { label: 'Invite Codes', path: 'invite-codes' },
+    polis2Access === POLIS2_YES && { label: 'Participants', path: 'participants' },
+    polis2Access === POLIS2_YES && { label: 'Import', path: 'import' }
+  ].filter(Boolean)
+
   const renderContent = () => {
-    switch (permissionState) {
+    if (loadFailed) {
+      if (conversationData.error?.status === 403) return <NoPermission />
+      return (
+        <div className="nav-checking">
+          <p className="admin-error" role="alert">
+            Could not load this conversation.
+          </p>
+          <button
+            type="button"
+            className="admin-link"
+            onClick={() => dispatch(populateConversationDataStore(params.conversation_id))}>
+            Try again
+          </button>
+        </div>
+      )
+    }
+    switch (isCurrent ? permissionState : 'CHECKING') {
       case 'CHECKING':
-        return <Spinner />
+        return (
+          <div className="nav-checking">
+            <Spinner />
+          </div>
+        )
       case 'DENIED':
         return <NoPermission />
       case 'PERMITTED':
@@ -96,147 +134,40 @@ const ConversationAdmin = () => {
   }
 
   return (
-    <Flex
-      sx={{
-        flexDirection: ['column', 'column', 'row'], // Column on mobile/tablet/iPad, row on desktop
-        width: '100%',
-        maxWidth: '100vw',
-        overflowX: 'hidden'
-      }}>
-      {/* Conversation Navigation - horizontal on mobile/tablet/iPad, sidebar on large desktop */}
-      <Box
-        sx={{
-          py: [2, 2, 4],
-          px: [2, 3, 4],
-          flex: '0 0 auto',
-          width: ['100%', '100%', 'auto'],
-          borderBottom: ['2px solid', '2px solid', 'none'],
-          borderBottomColor: ['secondary', 'secondary', 'transparent'],
-          display: 'flex',
-          flexDirection: ['row', 'row', 'column'],
-          columnGap: [2, 3, 0],
-          rowGap: [2, 2, 0],
-          flexWrap: ['wrap', 'wrap', 'nowrap'],
-          justifyContent: ['flex-start', 'flex-start', 'flex-start'],
-          overflowX: ['auto', 'auto', 'visible'],
-          minWidth: 0
-        }}>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link sx={{ variant: 'links.nav' }} to={`/`}>
-            All
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link sx={{ variant: url ? 'links.nav' : 'links.activeNav' }} to={baseUrl}>
-            Configure
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'share' ? 'links.activeNav' : 'links.nav'
-            }}
-            to={`${baseUrl}/share`}>
-            Distribute
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'comments' ? 'links.activeNav' : 'links.nav'
-            }}
-            data-testid="moderate-comments"
-            to={`${baseUrl}/comments`}>
-            Moderate
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'stats' ? 'links.activeNav' : 'links.nav'
-            }}
-            to={`${baseUrl}/stats`}>
-            Monitor
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'reports' ? 'links.activeNav' : 'links.nav'
-            }}
-            to={`${baseUrl}/reports`}>
-            Reports
-          </Link>
-        </Box>
-        {/* <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'topics' ? 'links.activeNav' : 'links.nav'
-            }}
-            data-test-id="moderate-topics"
-            to={`${baseUrl}/topics`}>
-            Topic Mod
-          </Link>
-        </Box> */}
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'invite-tree' ? 'links.activeNav' : 'links.nav'
-            }}
-            to={`${baseUrl}/invite-tree`}>
-            Invite Tree
-          </Link>
-        </Box>
-        {conversationData?.treevite_enabled && (
-          <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-            <Link
-              sx={{
-                variant: url === 'invite-codes' ? 'links.activeNav' : 'links.nav'
-              }}
-              to={`${baseUrl}/invite-codes`}>
-              Invite Codes
-            </Link>
-          </Box>
-        )}
-        {polis2Access === POLIS2_YES && (
-          <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-            <Link
-              sx={{
-                variant: url === 'participants' ? 'links.activeNav' : 'links.nav'
-              }}
-              to={`${baseUrl}/participants`}>
-              Participants
-            </Link>
-          </Box>
-        )}
-        {polis2Access === POLIS2_YES && (
-          <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-            <Link
-              sx={{
-                variant: url === 'import' ? 'links.activeNav' : 'links.nav'
-              }}
-              to={`${baseUrl}/import`}>
-              Import
-            </Link>
-          </Box>
-        )}
-      </Box>
-      {/* Content Area */}
-      <Box
-        sx={{
-          p: [2, 3, 4],
-          flex: '1 1 auto',
-          maxWidth: ['100%', '100%', '60em'],
-          width: '100%',
-          minWidth: 0,
-          mx: [0, 0, 4],
-          overflowX: 'auto', // Allow horizontal scroll if content needs it
-          wordWrap: 'break-word',
-          overflowWrap: 'break-word'
-        }}>
+    <div className="admin-width nav-layout">
+      <div className="nav-side">
+        <div className="nav-context">
+          {showConversation && (
+            <>
+              <p className="nav-name" title={topic} dir="auto">
+                {shortName}
+              </p>
+              {typeof conversationData.is_active === 'boolean' && (
+                <p className="nav-state">{conversationData.is_active ? 'Open' : 'Closed'}</p>
+              )}
+            </>
+          )}
+        </div>
+        <nav className="admin-nav" aria-label="Conversation">
+          <ul className="nav-list">
+            {sections.map(({ label, path, testId }) => (
+              <li key={label}>
+                <Link
+                  className="nav-link"
+                  aria-current={(url || '') === path ? 'page' : undefined}
+                  data-testid={testId}
+                  to={path ? `${baseUrl}/${path}` : baseUrl}>
+                  {label}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      </div>
+      <main className="nav-main" aria-busy={!loadFailed && permissionState === 'CHECKING'}>
         {renderContent()}
-      </Box>
-    </Flex>
+      </main>
+    </div>
   )
 }
 
@@ -244,37 +175,24 @@ const ConversationAdminContainer = () => {
   const dispatch = useDispatch()
   const params = useParams()
   const { isAuthenticated } = useAuth()
-  const conversationData = useSelector((state) => state.conversationData)
-
-  const loadConversationData = () => {
-    dispatch(populateConversationDataStore(params.conversation_id))
-  }
-
-  const resetMetadata = () => {
-    dispatch(resetMetadataStore())
-  }
+  const { conversation_id } = params
 
   useEffect(() => {
-    if (!conversationData.loading && isAuthenticated) {
-      loadConversationData()
+    if (isAuthenticated && conversation_id) {
+      dispatch(populateConversationDataStore(conversation_id))
     }
-  }, [isAuthenticated])
+  }, [dispatch, isAuthenticated, conversation_id])
 
-  useEffect(() => {
-    return () => {
-      resetMetadata()
-    }
-  }, [])
-
-  useEffect(() => {
-    if (params.conversation_id) {
-      loadConversationData()
-    }
-  }, [params.conversation_id])
+  useEffect(
+    () => () => {
+      dispatch(resetMetadataStore())
+    },
+    [dispatch]
+  )
 
   return (
     <ConversationDataProvider>
-      <ConversationAdmin />
+      <ConversationAdmin key={conversation_id} />
     </ConversationDataProvider>
   )
 }

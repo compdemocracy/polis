@@ -1,4 +1,3 @@
-import { Box, Text, Button, Flex } from 'theme-ui'
 import { useEffect, useState } from 'react'
 import PropTypes from 'prop-types'
 import PolisNet from '../../../util/net'
@@ -6,7 +5,7 @@ import Spinner from '../../framework/Spinner'
 import Pagination from '../Pagination'
 import UploadXidsModal from './UploadXidsModal'
 
-const XidAllowListTable = ({ conversationId }) => {
+const XidAllowListTable = ({ conversationId, onTotalChange }) => {
   const [xids, setXids] = useState([])
   const [pagination, setPagination] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -29,6 +28,7 @@ const XidAllowListTable = ({ conversationId }) => {
 
       setXids(res?.xids || [])
       setPagination(res?.pagination || null)
+      onTotalChange?.(res?.pagination?.total ?? null)
     } catch (e) {
       setError(e?.responseText || e?.message || 'Failed to load XID Allow List')
     } finally {
@@ -106,157 +106,77 @@ const XidAllowListTable = ({ conversationId }) => {
     }
   }
 
-  if (loading && !xids.length) {
-    return <Spinner />
-  }
-
   if (error) {
-    return <Text sx={{ color: 'error', mb: [3] }}>{error}</Text>
-  }
-
-  if (xids.length === 0) {
     return (
-      <>
-        <Flex sx={{ justifyContent: 'flex-end', mb: [2], gap: [2] }}>
-          <Button
-            variant="outline"
-            size="small"
-            onClick={() => setIsUploadModalOpen(true)}
-            disabled={!conversationId}>
-            Upload XIDs
-          </Button>
-          <Button
-            variant="outline"
-            size="small"
-            onClick={handleDownloadCsv}
-            disabled={downloadLoading || !conversationId}>
-            {downloadLoading ? 'Preparing…' : 'Download CSV'}
-          </Button>
-        </Flex>
-        <UploadXidsModal
-          isOpen={isUploadModalOpen}
-          onClose={() => setIsUploadModalOpen(false)}
-          onUpload={handleUploadXids}
-          conversationId={conversationId}
-        />
-        <Text sx={{ color: 'mediumGray', mb: [3] }}>
-          No XIDs in the allow list for this conversation.
-        </Text>
-      </>
+      <p className="admin-error people-message" role="alert">
+        {error}
+      </p>
     )
   }
 
   return (
     <>
-      <Flex sx={{ justifyContent: 'flex-end', mb: [2], gap: [2] }}>
-        <Button
-          variant="outline"
-          size="small"
+      <div className="people-actions">
+        <button
+          type="button"
+          className="admin-button admin-primary"
           onClick={() => setIsUploadModalOpen(true)}
           disabled={!conversationId}>
           Upload XIDs
-        </Button>
-        <Button
-          variant="outline"
-          size="small"
+        </button>
+        <button
+          type="button"
+          className="admin-button"
           onClick={handleDownloadCsv}
           disabled={downloadLoading || !conversationId}>
           {downloadLoading ? 'Preparing…' : 'Download CSV'}
-        </Button>
-      </Flex>
+        </button>
+      </div>
       <UploadXidsModal
         isOpen={isUploadModalOpen}
         onClose={() => setIsUploadModalOpen(false)}
         onUpload={handleUploadXids}
+        busy={loading}
         conversationId={conversationId}
       />
-      <Box
-        as="table"
-        sx={{
-          width: '100%',
-          borderCollapse: 'collapse',
-          mb: [3]
-        }}>
-        <Box
-          as="thead"
-          sx={{
-            backgroundColor: 'lightGray',
-            borderBottom: '2px solid',
-            borderColor: 'mediumGray'
-          }}>
-          <Box as="tr">
-            <Box
-              as="th"
-              sx={{
-                px: [2, 3],
-                py: [2],
-                textAlign: 'left',
-                fontWeight: 'bold',
-                fontSize: [1],
-                borderRight: '1px solid',
-                borderColor: 'mediumGray'
-              }}>
-              PID
-            </Box>
-            <Box
-              as="th"
-              sx={{
-                px: [2, 3],
-                py: [2],
-                textAlign: 'left',
-                fontWeight: 'bold',
-                fontSize: [1]
-              }}>
-              XID
-            </Box>
-          </Box>
-        </Box>
-        <Box as="tbody">
-          {xids.map((xidRecord, index) => (
-            <Box
-              key={`${xidRecord.xid}-${index}`}
-              as="tr"
-              sx={{
-                borderBottom: '1px solid',
-                borderColor: 'lightGray',
-                '&:hover': {
-                  backgroundColor: 'lightGray'
-                }
-              }}>
-              <Box
-                as="td"
-                sx={{
-                  px: [2, 3],
-                  py: [2],
-                  fontSize: [1],
-                  borderRight: '1px solid',
-                  borderColor: 'lightGray',
-                  color: xidRecord.pid ? 'text' : 'mediumGray',
-                  fontStyle: xidRecord.pid ? 'normal' : 'italic'
-                }}>
-                {xidRecord.pid ?? '—'}
-              </Box>
-              <Box
-                as="td"
-                sx={{
-                  px: [2, 3],
-                  py: [2],
-                  fontSize: [1],
-                  wordBreak: 'break-all'
-                }}>
-                {xidRecord.xid}
-              </Box>
-            </Box>
-          ))}
-        </Box>
-      </Box>
-      <Pagination pagination={pagination} onPageChange={handlePageChange} loading={loading} />
+      {loading && !xids.length ? (
+        <div className="people-loading">
+          <Spinner />
+        </div>
+      ) : xids.length === 0 ? (
+        <p className="people-empty">No XIDs in the allow list for this conversation.</p>
+      ) : (
+        <>
+          <table className="people-table" aria-label="XIDs Allowed">
+            <thead>
+              <tr>
+                <th scope="col" className="people-pid">
+                  PID
+                </th>
+                <th scope="col" className="people-xid">
+                  XID
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {xids.map((xidRecord, index) => (
+                <tr key={`${xidRecord.xid}-${index}`}>
+                  <td className="people-pid">{xidRecord.pid ?? '—'}</td>
+                  <td className="people-xid">{xidRecord.xid}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <Pagination pagination={pagination} onPageChange={handlePageChange} loading={loading} />
+        </>
+      )}
     </>
   )
 }
 
 XidAllowListTable.propTypes = {
-  conversationId: PropTypes.string
+  conversationId: PropTypes.string,
+  onTotalChange: PropTypes.func
 }
 
 // Expected xids format: [{pid: number | null, xid: string}, ...]

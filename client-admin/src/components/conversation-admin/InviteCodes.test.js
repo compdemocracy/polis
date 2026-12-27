@@ -1,7 +1,7 @@
 import { BrowserRouter as Router } from 'react-router'
 import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { ThemeUIProvider } from 'theme-ui'
 
 import { ConversationDataProvider } from '../../util/conversation_data'
@@ -328,6 +328,9 @@ describe('InviteCodes', () => {
           expect(screen.getByText('Filters')).toBeInTheDocument()
         })
 
+        // The wave can only be selected once its option has loaded
+        await screen.findByRole('option', { name: 'Wave 1' })
+
         const selects = screen.getAllByRole('combobox')
         fireEvent.change(selects[0], { target: { value: '1' } })
 
@@ -336,8 +339,14 @@ describe('InviteCodes', () => {
           expect(screen.getByText('FILTERED123')).toBeInTheDocument()
         })
 
-        // Verify that polisGet was called at least 3 times (initial + waves + filter)
+        // Verify that polisGet was called exactly 3 times (initial + waves + filter)
         expect(PolisNet.polisGet).toHaveBeenCalledTimes(3)
+        expect(PolisNet.polisGet).toHaveBeenLastCalledWith('/api/v3/treevite/invites', {
+          conversation_id: 'test123',
+          limit: 50,
+          offset: 0,
+          wave_id: 1
+        })
       })
 
       it('reloads invites when status filter changes', async () => {
@@ -454,6 +463,191 @@ describe('InviteCodes', () => {
           // Verify that an additional API call was made after clicking next page
           expect(PolisNet.polisGet.mock.calls.length).toBeGreaterThan(initialCallCount)
         })
+      })
+    })
+
+    describe('Request ordering', () => {
+      let inviteRequests
+
+      // Invite requests stay pending until a test settles them, in any order
+      beforeEach(() => {
+        inviteRequests = []
+        PolisNet.polisGet.mockImplementation((url, params) => {
+          if (url !== '/api/v3/treevite/invites') {
+            return Promise.resolve([{ id: 7, wave: 1 }])
+          }
+          return new Promise((resolve, reject) => {
+            inviteRequests.push({ params, resolve, reject })
+          })
+        })
+      })
+
+      const resultWith = (code) => ({
+        invites: [{ id: code, invite_code: code, wave: 1, status: 0 }],
+        pagination: { total: 100, limit: 50, offset: 0, hasMore: true }
+      })
+
+      const resolveRequest = (index, code) =>
+        act(async () => {
+          inviteRequests[index].resolve(resultWith(code))
+        })
+
+      const rejectRequest = (index, message) =>
+        act(async () => {
+          inviteRequests[index].reject({ message })
+        })
+
+      const changeStatus = (value) =>
+        fireEvent.change(screen.getByLabelText('Status'), { target: { value } })
+
+      const renderEnabled = async (store = createMockStore({ treevite_enabled: true })) => {
+        renderWithProviders(<InviteCodes />, { store })
+        await screen.findByRole('option', { name: 'Wave 1' })
+      }
+
+      it('requests invites once on mount', async () => {
+        await renderEnabled()
+
+        expect(inviteRequests).toHaveLength(1)
+        expect(PolisNet.polisGet).toHaveBeenCalledTimes(2)
+      })
+
+      it('keeps the latest filter results when earlier responses arrive afterwards', async () => {
+        await renderEnabled()
+        changeStatus('0')
+        changeStatus('1')
+
+        expect(inviteRequests.map(({ params }) => params.status)).toEqual([undefined, 0, 1])
+
+        await resolveRequest(2, 'LATEST')
+        await resolveRequest(1, 'STALE1')
+        await resolveRequest(0, 'STALE0')
+
+        expect(screen.getByText('LATEST')).toBeInTheDocument()
+        expect(screen.queryByText(/STALE/)).not.toBeInTheDocument()
+      })
+
+      it('keeps loading when only an earlier response has arrived', async () => {
+        await renderEnabled()
+        changeStatus('0')
+
+        await resolveRequest(0, 'STALE')
+
+        expect(screen.getByTestId('spinner')).toBeInTheDocument()
+        expect(screen.queryByText('STALE')).not.toBeInTheDocument()
+
+        await resolveRequest(1, 'LATEST')
+
+        expect(screen.queryByTestId('spinner')).not.toBeInTheDocument()
+        expect(screen.getByText('LATEST')).toBeInTheDocument()
+      })
+
+      it('ignores the failure of an earlier request', async () => {
+        await renderEnabled()
+        changeStatus('0')
+
+        await rejectRequest(0, 'Stale failure')
+
+        expect(screen.getByTestId('spinner')).toBeInTheDocument()
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+        await resolveRequest(1, 'LATEST')
+
+        expect(screen.getByText('LATEST')).toBeInTheDocument()
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      })
+
+      it('keeps the latest failure and retries it with the current filters', async () => {
+        await renderEnabled()
+        changeStatus('0')
+
+        await rejectRequest(1, 'Latest failure')
+        await resolveRequest(0, 'STALE')
+
+        expect(screen.getByRole('alert')).toHaveTextContent('Latest failure')
+        expect(screen.queryByText('STALE')).not.toBeInTheDocument()
+
+        fireEvent.click(screen.getByText('Retry'))
+
+        expect(inviteRequests).toHaveLength(3)
+        expect(inviteRequests[2].params).toEqual({
+          conversation_id: 'test123',
+          limit: 50,
+          offset: 0,
+          status: 0
+        })
+
+        await resolveRequest(2, 'RETRIED')
+
+        expect(screen.getByText('RETRIED')).toBeInTheDocument()
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      })
+
+      it('retries the page that failed to load', async () => {
+        await renderEnabled()
+        await resolveRequest(0, 'FIRST')
+
+        fireEvent.click(screen.getByText('Next Page'))
+        await rejectRequest(1, 'Page failure')
+        fireEvent.click(screen.getByText('Retry'))
+
+        expect(inviteRequests).toHaveLength(3)
+        expect(inviteRequests[2].params.offset).toBe(50)
+      })
+
+      it('replaces a pending page change when a filter changes', async () => {
+        await renderEnabled()
+        await resolveRequest(0, 'FIRST')
+
+        fireEvent.click(screen.getByText('Next Page'))
+        changeStatus('1')
+
+        expect(inviteRequests[1].params.offset).toBe(50)
+        expect(inviteRequests[2].params).toEqual({
+          conversation_id: 'test123',
+          limit: 50,
+          offset: 0,
+          status: 1
+        })
+
+        await resolveRequest(2, 'LATEST')
+        await resolveRequest(1, 'STALE')
+
+        expect(screen.getByText('LATEST')).toBeInTheDocument()
+        expect(screen.queryByText('STALE')).not.toBeInTheDocument()
+      })
+
+      it('ignores a response for the previous conversation', async () => {
+        const initialState = {
+          conversationData: {
+            conversation_id: 'test123',
+            treevite_enabled: true,
+            loading: false,
+            error: null
+          }
+        }
+        const store = configureStore({
+          reducer: (state = initialState, action) =>
+            action.type === 'test/conversationChanged'
+              ? {
+                  conversationData: { ...state.conversationData, conversation_id: action.payload }
+                }
+              : state
+        })
+        await renderEnabled(store)
+
+        await act(async () => {
+          store.dispatch({ type: 'test/conversationChanged', payload: 'test456' })
+        })
+
+        expect(inviteRequests).toHaveLength(2)
+        expect(inviteRequests[1].params.conversation_id).toBe('test456')
+
+        await resolveRequest(1, 'LATEST')
+        await resolveRequest(0, 'STALE')
+
+        expect(screen.getByText('LATEST')).toBeInTheDocument()
+        expect(screen.queryByText('STALE')).not.toBeInTheDocument()
       })
     })
 

@@ -1407,6 +1407,7 @@ services:
         NODE_ENV: production
         OIDC_CACHE_KEY_ID_TOKEN_SUFFIX: ${OIDC_CACHE_KEY_ID_TOKEN_SUFFIX}
         OIDC_CACHE_KEY_PREFIX: ${OIDC_CACHE_KEY_PREFIX}
+        POLIS2_SIGNUP_URL: ${POLIS2_SIGNUP_URL:-}
     labels:
       polis_tag: ${TAG:-dev}
     environment:

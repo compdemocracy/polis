@@ -3,9 +3,12 @@
 import { useSelector } from 'react-redux'
 import PropTypes from 'prop-types'
 import ModerateCommentsList from './ModerateCommentsList'
+import { selectModerationQueue } from '../../../reducers/createModerationReducer'
 
 const ModerateCommentsTodo = ({ pagination, onPageChange, loading = false }) => {
-  const { unmoderated_comments } = useSelector((state) => state.mod_comments_unmoderated)
+  const { unmoderated_comments } = useSelector((state) =>
+    selectModerationQueue(state, 'mod_comments_unmoderated')
+  )
 
   return (
     <ModerateCommentsList

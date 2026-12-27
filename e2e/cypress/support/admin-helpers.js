@@ -83,7 +83,7 @@ export function verifyAdminInterfaceElements(section = 'configure') {
 
   switch (section.toLowerCase()) {
     case 'configure':
-      cy.get('input[data-testid="topic"], input[id*="topic"]').should('be.visible')
+      cy.get('textarea[data-testid="topic"]').should('be.visible')
       cy.get('textarea[data-testid="description"]').should('be.visible')
       cy.get('body').should('contain.text', 'Seed Comments')
       cy.get('button')
@@ -92,7 +92,7 @@ export function verifyAdminInterfaceElements(section = 'configure') {
       break
 
     case 'distribute':
-      cy.get('body').should('contain.text', 'Share')
+      cy.contains('h2', 'Participant link').should('be.visible')
       cy.get('body').should('contain.text', 'Embed')
       cy.get('body').should('contain.text', 'XID')
       break
@@ -116,6 +116,16 @@ export function verifyAdminInterfaceElements(section = 'configure') {
   cy.log(`✅ Admin interface elements verified for ${section}`)
 }
 
+// Creation starts expanded for an empty conversation and folds when it has report links.
+export function getCreateReportButton() {
+  cy.contains('summary', 'Create a report').then(($summary) => {
+    if (!$summary.closest('details').prop('open')) {
+      cy.wrap($summary).click()
+    }
+  })
+  return cy.contains('button', 'Create report link').should('be.visible')
+}
+
 /**
  * Moderate a comment (approve or reject)
  * @param {string} conversationId - The conversation ID
@@ -128,30 +138,12 @@ export function moderateComment(conversationId, commentText, action) {
   // Navigate to moderation page
   navigateToConversationSection(conversationId, 'moderate')
 
-  // Set up API intercept
-  cy.intercept('PUT', '/api/v3/comments/*').as('moderateComment')
-
-  // Find the comment
-  cy.contains(commentText)
-    .parent()
-    .within(() => {
-      // Look for action button
-      cy.get('button, a').then(($buttons) => {
-        const actionBtn = Array.from($buttons).find((btn) =>
-          btn.textContent?.toLowerCase().includes(action.toLowerCase()),
-        )
-
-        if (actionBtn) {
-          cy.wrap(actionBtn).click()
-
-          // Wait for API call
-          cy.wait('@moderateComment').then((interception) => {
-            expect(interception.response.statusCode).to.be.oneOf([200, 204])
-            cy.log(`✅ Comment ${action}d successfully`)
-          })
-        } else {
-          cy.log(`⚠️ ${action} button not found for comment`)
-        }
-      })
-    })
+  cy.intercept('PUT', '/api/v3/comments').as('moderateComment')
+  cy.contains('[data-testid="pending-comment"]', commentText).within(() => {
+    cy.contains('button', action === 'approve' ? /^accept$/i : /^reject$/i).click()
+  })
+  cy.wait('@moderateComment').then(({ request, response }) => {
+    expect(response.statusCode).to.be.oneOf([200, 204])
+    expect(request.body).to.have.property('mod', action === 'approve' ? 1 : -1)
+  })
 }

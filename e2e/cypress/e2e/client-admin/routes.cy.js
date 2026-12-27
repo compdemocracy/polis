@@ -77,7 +77,7 @@ describe('Client Admin: Routes', () => {
       cy.visit('/')
 
       // Should see conversations list
-      cy.get('h3').should('contain.text', 'All Conversations')
+      cy.get('h1').should('have.text', 'Conversations')
 
       // Should see our test conversation in the list
       cy.get('body').should('contain.text', 'Route Testing Conversation')
@@ -123,7 +123,7 @@ describe('Client Admin: Routes', () => {
 
       // Should see configuration interface
       cy.get('h1, h2, h3').should('contain.text', 'Configure')
-      cy.get('input[data-testid="topic"], input[id*="topic"]').should('be.visible')
+      cy.get('textarea[data-testid="topic"]').should('be.visible')
 
       cy.log(`✅ Configure page accessible at /m/${testConversationId}`)
     })
@@ -133,7 +133,7 @@ describe('Client Admin: Routes', () => {
 
       // Should see distribute/share interface
       cy.get('h1, h2, h3').should('contain.text', 'Distribute')
-      cy.get('body').should('contain.text', 'Share')
+      cy.contains('h2', 'Participant link').should('be.visible')
 
       cy.log(`✅ Distribute page accessible at /m/${testConversationId}/share`)
     })

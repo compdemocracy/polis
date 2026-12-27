@@ -6,7 +6,13 @@ import theme from '../../theme'
 
 // Wrapper to provide theme context
 const renderWithTheme = (component) => {
-  return render(<ThemeUIProvider theme={theme}>{component}</ThemeUIProvider>)
+  return render(
+    <ThemeUIProvider theme={theme}>
+      <table>
+        <tbody>{component}</tbody>
+      </table>
+    </ThemeUIProvider>
+  )
 }
 
 describe('Conversation', () => {
@@ -17,7 +23,7 @@ describe('Conversation', () => {
       parent_url: 'https://example.com/embed',
       participant_count: 42
     },
-    i: 0,
+    href: '/m/example',
     goToConversation: jest.fn()
   }
 
@@ -31,7 +37,7 @@ describe('Conversation', () => {
   })
 
   it('displays all conversation information', () => {
-    renderWithTheme(<Conversation {...mockProps} />)
+    renderWithTheme(<Conversation {...mockProps} showDescription />)
     expect(screen.getByText('Test Conversation Topic')).toBeInTheDocument()
     expect(screen.getByText('This is a test conversation description')).toBeInTheDocument()
     expect(screen.getByText('Embedded on https://example.com/embed')).toBeInTheDocument()
@@ -40,8 +46,9 @@ describe('Conversation', () => {
 
   it('handles click events', () => {
     renderWithTheme(<Conversation {...mockProps} />)
-    const card = screen.getByText('Test Conversation Topic').closest('div')
-    fireEvent.click(card)
+    const title = screen.getByRole('link', { name: 'Test Conversation Topic' })
+    expect(title).toHaveAttribute('href', mockProps.href)
+    fireEvent.click(title)
     expect(mockProps.goToConversation).toHaveBeenCalledTimes(1)
   })
 

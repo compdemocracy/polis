@@ -21,13 +21,16 @@ jest.mock('../../strings/strings', () => ({
 }))
 
 const createMockStore = (initialState = {}) => {
+  const { conversation_id = 'test-conversation-123', ...seed } = initialState
   const defaultState = {
     seed_comments: {
-      seedText: '',
-      loading: false,
-      success: false,
-      error: null,
-      ...initialState
+      [conversation_id]: {
+        seedText: '',
+        loading: false,
+        success: false,
+        error: null,
+        ...seed
+      }
     }
   }
 
@@ -83,7 +86,10 @@ describe('ModerateCommentsSeed', () => {
     it('renders CSV upload section', () => {
       renderWithProviders(<ModerateCommentsSeed {...defaultProps} />)
       expect(screen.getByText('Upload a CSV of seed comments')).toBeInTheDocument()
-      expect(screen.getByText(/CSV Format:/)).toBeInTheDocument()
+      const example = screen.getByText('CSV format')
+      expect(example.closest('details')).not.toHaveAttribute('open')
+      fireEvent.click(example)
+      expect(example.closest('details')).toHaveAttribute('open')
     })
 
     it('renders CSV format example', () => {
@@ -117,7 +123,10 @@ describe('ModerateCommentsSeed', () => {
 
       fireEvent.change(textarea, { target: { value: 'New seed comment' } })
 
-      expect(actions.seedCommentChanged).toHaveBeenCalledWith('New seed comment')
+      expect(actions.seedCommentChanged).toHaveBeenCalledWith(
+        'New seed comment',
+        'test-conversation-123'
+      )
     })
 
     it('displays current seed text from Redux state', () => {
@@ -175,6 +184,7 @@ describe('ModerateCommentsSeed', () => {
       // Mock FileReader
       mockFileReader = {
         readAsText: jest.fn(),
+        abort: jest.fn(),
         onload: null
       }
       global.FileReader = jest.fn(() => mockFileReader)
@@ -309,7 +319,7 @@ describe('ModerateCommentsSeed', () => {
         }
       }
 
-      const store = createMockStore({ seedText: 'Test' })
+      const store = createMockStore({ seedText: 'Test', conversation_id: 'custom-conv-456' })
       renderWithProviders(<ModerateCommentsSeed {...customProps} />, { store })
 
       const submitButton = screen.getAllByText('Submit')[0]
@@ -327,6 +337,7 @@ describe('ModerateCommentsSeed', () => {
     it('can submit single comment and then bulk upload in sequence', async () => {
       const mockFileReader = {
         readAsText: jest.fn(),
+        abort: jest.fn(),
         onload: null
       }
       global.FileReader = jest.fn(() => mockFileReader)

@@ -69,7 +69,7 @@ describe('Client Admin: Participant Management', () => {
   beforeEach(() => {
     loginStandardUserAPI(ADMIN_EMAIL, ADMIN_PASSWORD).then(() => {
       cy.visit('/')
-      cy.contains('h3', 'All Conversations', { timeout: 15000 }).should('be.visible')
+      cy.contains('h1', 'Conversations', { timeout: 15000 }).should('be.visible')
     })
   })
 
@@ -80,7 +80,7 @@ describe('Client Admin: Participant Management', () => {
       cy.visit(`/m/${conversationId}/participants`)
       cy.wait('@loadXids')
 
-      cy.contains('h3', 'Participant Management').should('be.visible')
+      cy.contains('h1', 'Participants').should('be.visible')
       cy.contains(`conversation ${conversationId}`).should('be.visible')
 
       cy.get('[data-testid="xid_required"]').should('not.be.checked')

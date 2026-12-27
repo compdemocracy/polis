@@ -1,0 +1,124 @@
+.admin-stats {
+  container: admin-stats / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-stats .stats-loading {
+  margin-top: 24px;
+}
+
+.admin-stats .stats-numbers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 7%;
+  margin: 24px 0 0;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.admin-stats .stats-number {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.admin-stats .stats-number dt {
+  font-size: var(--size-body);
+  line-height: 1.45;
+}
+
+.admin-stats .stats-number dt::first-letter {
+  text-transform: uppercase;
+}
+
+.admin-stats .stats-number dd {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--size-lead);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  text-align: right;
+}
+
+.admin-stats .stats-chart {
+  min-width: 0;
+  margin: 32px 0 0;
+}
+
+.admin-stats .stats-chart figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+  margin-bottom: 12px;
+}
+
+.admin-stats .stats-chart-plot {
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.admin-stats .stats-chart-plot svg {
+  display: block;
+}
+
+.admin-stats .stats-days {
+  font-size: var(--size-small);
+}
+
+.admin-stats .stats-days summary {
+  width: fit-content;
+  padding: 10px 0;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.admin-stats .stats-days summary:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.admin-stats .stats-days table {
+  width: 100%;
+  max-width: 440px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-stats .stats-days caption {
+  padding-bottom: 8px;
+  color: var(--muted);
+  text-align: left;
+}
+
+.admin-stats .stats-days :is(th, td) {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--rule);
+  font-weight: 400;
+  text-align: left;
+}
+
+.admin-stats .stats-days thead th {
+  font-weight: 600;
+}
+
+.admin-stats .stats-days :is(th, td):last-child {
+  text-align: right;
+}
+
+@container admin-stats (min-width: 620px) {
+  /* Voting totals fill the first column, commenting totals the second. */
+  .admin-stats .stats-numbers {
+    grid-template-rows: repeat(3, auto);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-flow: column;
+  }
+
+  .admin-stats .stats-chart {
+    margin-top: 40px;
+  }
+}
