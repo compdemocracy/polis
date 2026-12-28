@@ -132,6 +132,23 @@ const create = () => {
   fireEvent.click(screen.getByRole('button', { name: 'Create new conversation' }))
 }
 
+// One activation as a browser sends it: for a focused button and a held Enter,
+// each repeated keydown clicks it (detail 0); for a pointer, a press, a release
+// and the click (detail 1).
+const pressEnter = (b) => {
+  fireEvent.keyDown(b, { key: 'Enter', code: 'Enter', repeat: true })
+  fireEvent.click(b, { detail: 0 })
+}
+const pressPointer = (b) => {
+  fireEvent.mouseDown(b)
+  fireEvent.mouseUp(b)
+  fireEvent.click(b, { detail: 1 })
+}
+const PRESSES = [
+  ['a held Enter', pressEnter],
+  ['repeated pointer presses', pressPointer]
+]
+
 const ready = async () => {
   await screen.findByText('First made-up topic')
   await settle()
@@ -221,7 +238,11 @@ describe('the owner list', () => {
 // Later exits do not exist, and one activation of the button creates: the same
 // one POST, body and document load as edge's Create Conversation exit. A second
 // activation before that create is answered sends nothing, so two quick clicks
-// make one draft, edge's count. Every other expectation in this file is edge's.
+// make one draft, edge's count. Once a create has succeeded the list sends no
+// other: the document it started to load is the conversation, and edge removes
+// its focused exit, so a held Enter there makes one draft too. After a refused or
+// lost create the button works again. Every other expectation in this file is
+// edge's.
 describe('New conversation', () => {
   const button = () => screen.getByRole('button', { name: 'Create new conversation' })
   const expectTheCreate = (post) => {
@@ -298,7 +319,7 @@ describe('New conversation', () => {
     expect(net.lines()).toEqual(['POST /api/v3/conversations'])
   })
 
-  it('once a create is answered, another activation creates again', async () => {
+  it('once a create has succeeded, further activations on the same list send nothing', async () => {
     renderAt('/')
     await ready()
     net.clear()
@@ -306,14 +327,47 @@ describe('New conversation', () => {
     await waitFor(() => expect(documentLoads()).toBe(1))
     await settle()
     fireEvent.click(button())
-    await waitFor(() => expect(documentLoads()).toBe(2))
+    fireEvent.click(button())
     await settle()
-    expect(net.lines()).toEqual(['POST /api/v3/conversations', 'POST /api/v3/conversations'])
-    expect(net.writes().map((w) => w.rawBody)).toEqual([
-      '{"is_draft":true,"is_active":true}',
-      '{"is_draft":true,"is_active":true}'
-    ])
+    expect(net.lines()).toEqual(['POST /api/v3/conversations'])
+    expect(documentLoads()).toBe(1)
+    expect(screen.getByText('First made-up topic')).toBeInTheDocument()
+    expect(button()).not.toBeDisabled()
+    expect(button()).not.toHaveAttribute('aria-disabled')
   })
+
+  it.each(PRESSES)(
+    '%s across the reply (before it, as it lands, and after it with the list still shown) sends one POST',
+    async (_n, press) => {
+      const held = deferred()
+      renderAt('/', { create: () => held.promise })
+      await ready()
+      net.clear()
+      const b = button()
+      b.focus()
+      press(b)
+      await waitFor(() => expect(net.lines()).toEqual(['POST /api/v3/conversations']))
+      press(b)
+      press(b)
+      await settle()
+      await act(async () => {
+        held.resolve({ conversation_id: 'convNew' })
+        for (let i = 0; i < 25; i += 1) {
+          press(b)
+          await Promise.resolve()
+        }
+      })
+      await waitFor(() => expect(documentLoads()).toBeGreaterThanOrEqual(1))
+      for (let i = 0; i < 5; i += 1) {
+        press(b)
+        await settle()
+      }
+      expect(screen.getByText('First made-up topic')).toBeInTheDocument()
+      expect(document.activeElement).toBe(b)
+      expect(net.lines()).toEqual(['POST /api/v3/conversations'])
+      expect(documentLoads()).toBe(1)
+    }
+  )
 
   it("assigns '/m/' + the reply's conversation_id to window.location", async () => {
     // A reply id that resolves back to this document turns the assignment into a
@@ -337,7 +391,7 @@ describe('New conversation', () => {
     expect(net.lines()).toEqual(['POST /api/v3/conversations'])
   })
 
-  it.each([
+  const FAILURES = [
     ['after a refused POST', () => reply(500, { error: 'made-up' })],
     [
       'after a POST lost on the network',
@@ -345,26 +399,41 @@ describe('New conversation', () => {
         throw new Error('made-up network failure')
       }
     ]
-  ])('%s, the button works again exactly as before', async (_n, failure) => {
-    let posts = 0
-    renderAt('/', {
-      create: () => {
-        posts += 1
-        return posts === 1 ? failure() : { conversation_id: 'convNew' }
-      }
-    })
-    await ready()
-    net.clear()
-    fireEvent.click(button())
-    await waitFor(() => expect(documentLoads()).toBe(1))
-    await settle()
-    expect(button()).not.toBeDisabled()
-    fireEvent.click(button())
-    await waitFor(() => expect(documentLoads()).toBe(2))
-    await settle()
-    expect(net.requests).toHaveLength(2)
-    net.requests.forEach(expectTheCreate)
-  })
+  ]
+  it.each(
+    FAILURES.flatMap(([failed, failure]) =>
+      PRESSES.map(([pressed, press]) => [failed, pressed, failure, press])
+    )
+  )(
+    '%s, with %s, the button works again: one POST per deliberate activation, none after the retry succeeds',
+    async (_f, _p, failure, press) => {
+      let posts = 0
+      renderAt('/', {
+        create: () => {
+          posts += 1
+          return posts === 1 ? failure() : { conversation_id: 'convNew' }
+        }
+      })
+      await ready()
+      net.clear()
+      const b = button()
+      b.focus()
+      press(b)
+      await waitFor(() => expect(documentLoads()).toBe(1))
+      await settle()
+      expect(net.requests).toHaveLength(1)
+      expect(button()).not.toBeDisabled()
+      press(b)
+      await waitFor(() => expect(documentLoads()).toBe(2))
+      await settle()
+      expect(net.requests).toHaveLength(2)
+      net.requests.forEach(expectTheCreate)
+      press(b)
+      await settle()
+      expect(net.requests).toHaveLength(2)
+      expect(documentLoads()).toBe(2)
+    }
+  )
 
   it.each(['Enter', ' '])(
     'the key %j: a native button outside any form, focusable, with no key handler of its own; the click a browser sends for the key creates once',

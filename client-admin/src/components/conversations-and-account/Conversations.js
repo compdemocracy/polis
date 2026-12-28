@@ -125,17 +125,42 @@ const Conversations = () => {
     }
   }, [loadConversationsIfNeeded, isAuthenticated, isLoading])
 
-  // True from an activation of the create button until its create is answered:
-  // a second activation in that span sends nothing, so two quick clicks make one
-  // draft. A ref, not state: nothing on the page changes while it is set.
+  // Set by an activation of the create button; while it is set, activations send
+  // nothing, so two quick clicks make one draft. A create that fails (refused or
+  // lost) clears it, so a retry creates. A create that succeeds leaves it set: the
+  // new conversation's document is loading while this list is still on screen, and
+  // a held key would otherwise click again and make a second draft. A ref, not
+  // state: nothing on the page changes while it is set.
   const creating = useRef(false)
 
   const onNewClicked = (isActive = true) => {
     if (creating.current) return
     creating.current = true
-    Promise.resolve(dispatch(handleCreateConversationSubmit(navigate, isActive))).finally(() => {
-      creating.current = false
-    })
+    let created = false
+    const create = handleCreateConversationSubmit(navigate, isActive)
+    // The action is edge's, unchanged; this reads its success from what it dispatches.
+    const createAndWatch = (storeDispatch, ...rest) =>
+      create(
+        (action) => {
+          if (
+            action?.type === 'CREATE_NEW_CONVERSATION_SUCCESS' &&
+            action.data?.conversation_id != null
+          ) {
+            created = true
+          }
+          return storeDispatch(action)
+        },
+        ...rest
+      )
+    Promise.resolve(dispatch(createAndWatch)).then(
+      () => {
+        creating.current = created
+      },
+      (e) => {
+        creating.current = false
+        throw e
+      }
+    )
   }
 
   const goToConversation = (conversation_id) => {
