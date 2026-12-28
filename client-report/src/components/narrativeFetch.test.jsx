@@ -30,15 +30,21 @@ jest.mock('./globals.js', () => ({
   brandColors: { agree: 'green', disagree: 'red', pass: 'yellow' },
 }));
 
+// The app reads its route from the address when it is loaded, and loading it
+// transforms the report's whole component tree, which on a cold transform cache
+// costs more than a test's timeout. So it is loaded here, when this file loads,
+// where no test or hook timeout applies, as the other app tests load it.
+jest.spyOn(console, 'log').mockImplementation(() => {});
+jest.spyOn(console, 'error').mockImplementation(() => {});
+jest.spyOn(console, 'warn').mockImplementation(() => {});
+window.history.pushState({}, '', '/narrativeReport/r1abc');
+const App = require('./app').default;
+
 describe('narrative fetch', () => {
   const originalClientId = process.env.AUTH_CLIENT_ID;
 
   beforeAll(() => {
-    jest.spyOn(console, 'log').mockImplementation(() => {});
-    jest.spyOn(console, 'error').mockImplementation(() => {});
-    jest.spyOn(console, 'warn').mockImplementation(() => {});
     process.env.AUTH_CLIENT_ID = 'test-client';
-    window.history.pushState({}, '', '/narrativeReport/r1abc');
   });
 
   afterAll(() => {
@@ -55,7 +61,6 @@ describe('narrative fetch', () => {
         : Promise.resolve({})
     );
     fetch.mockResponse('');
-    const App = require('./app').default;
     render(<App />);
 
     await waitFor(() => {
