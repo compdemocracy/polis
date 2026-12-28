@@ -139,4 +139,10 @@
   .admin-reports .reports-link {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  /* The longest choice that fits the column is shown whole, clear of the arrow. */
+  .admin-reports .reports-select {
+    padding-inline: 10px;
+    font-size: 15px;
+  }
 }

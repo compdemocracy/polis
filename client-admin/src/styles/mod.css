@@ -131,7 +131,7 @@
 .admin-mod .mod-meta {
   display: inline-flex;
   align-items: center;
-  justify-self: start;
+  justify-self: end;
   gap: 8px;
   min-height: 40px;
   color: var(--muted);
