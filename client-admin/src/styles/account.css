@@ -106,8 +106,9 @@
   font-family: var(--mono);
   font-size: var(--size-small);
   line-height: 24px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
   hyphens: none;
 }
 

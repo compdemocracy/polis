@@ -146,6 +146,15 @@
     max-width: none;
   }
 
+  /* A ten-character code fits on one line, clear of the wave. */
+  .codes-table .codes-col-code {
+    width: 37%;
+  }
+
+  .codes-table .codes-col-wave {
+    width: 13%;
+  }
+
   .codes-table th,
   .codes-table td {
     padding-right: 8px;
