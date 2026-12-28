@@ -57,6 +57,8 @@ const readsAt = (limit, offset, conversation = 'convA') =>
 
 let net
 let queues
+// When set, the PUT's reply (for holding it); otherwise an empty 200.
+let putReply
 
 const respond = (request) => {
   if (request.method === 'GET' && request.path === '/api/v3/comments') {
@@ -64,7 +66,9 @@ const respond = (request) => {
     const q = queues[mod]
     return typeof q === 'function' ? q(request) : q
   }
-  if (request.method === 'PUT' && request.path === '/api/v3/comments') return {}
+  if (request.method === 'PUT' && request.path === '/api/v3/comments') {
+    return putReply ? putReply(request) : {}
+  }
   // Anything else is not the server's moderation route: refused, so that a
   // request to another target cannot be followed by the refresh.
   return reply(404)
@@ -110,6 +114,7 @@ beforeEach(() => {
   mockAuth.isAuthenticated = true
   mockAuth.isLoading = false
   queues = { 0: page([]), 1: page([]), '-1': page([]) }
+  putReply = null
   net = recordRequests({ respond: (r) => respond(r) })
 })
 
@@ -123,6 +128,13 @@ describe('Moderate: reads', () => {
     await settle()
     expect(net.lines()).toEqual(readsAt(50, 0))
     expect(net.requests.every((r) => r.auth === TOKEN)).toBe(true)
+  })
+
+  it('nothing is read while the reader is not signed in', async () => {
+    mockAuth.isAuthenticated = false
+    renderAt('/m/convA/comments')
+    await settle()
+    expect(net.lines()).toEqual([])
   })
 
   it('changing queue by its link sends nothing', async () => {
@@ -325,6 +337,46 @@ describe('Moderate: PUT /api/v3/comments', () => {
     expectSent([{ ...r, active: true, mod: 1 }], [PUT, ...readsAt(50, 0, 'convB')])
   })
 
+  it('a list without pagination shows its first 100 comments; the 100th sends, the 101st is not shown', async () => {
+    const rows = Array.from({ length: 101 }, (_, i) => row(i + 1))
+    queues[0] = rows
+    renderAt('/m/convA/comments')
+    await settle()
+    expect(screen.getAllByText('accept')).toHaveLength(100)
+    expect(screen.queryByText('Made-up comment 101')).not.toBeInTheDocument()
+    net.clear()
+    fireEvent.click(within(rowOf('Made-up comment 100')).getByText('accept'))
+    await settle()
+    expectSent([{ ...rows[99], active: true, mod: 1 }], [PUT, ...readsAt(50, 0)])
+  })
+
+  it('metadata clicked twice before the first PUT is answered: both PUTs carry the box value, true', async () => {
+    const r = row(1)
+    queues[0] = page([r])
+    renderAt('/m/convA/comments')
+    await settle()
+    net.clear()
+    const held = deferred()
+    putReply = () => held.promise.then(() => ({}))
+    const box = within(rowOf('Made-up comment 1')).getByRole('checkbox')
+    fireEvent.click(box)
+    await settle()
+    // The box shows the row as last read until the refresh, so the second click
+    // checks it again, while the row object already carries the first change.
+    expect(box).not.toBeChecked()
+    fireEvent.click(box)
+    await settle()
+    held.resolve()
+    await settle()
+    expectSent(
+      [
+        { ...r, is_meta: true },
+        { ...r, is_meta: true }
+      ],
+      [PUT, PUT, ...readsAt(50, 0), ...readsAt(50, 0)]
+    )
+  })
+
   it('a double activation sends two identical PUTs and two refreshes', async () => {
     const r = row(1)
     queues[0] = page([r])
@@ -484,6 +536,37 @@ describe('Moderate: the pager', () => {
     fireEvent.click(screen.getAllByText('First')[0])
     await settle()
     expect(net.lines()).toEqual(readsAt(50, 0))
+  })
+
+  it('while a page of the unmoderated queue is being read its pager is disabled: further clicks send nothing', async () => {
+    const held = deferred()
+    queues[0] = (request) => {
+      const offset = Number(new URLSearchParams(request.query).get('offset'))
+      const answer = page([row(100 + offset)], {
+        limit: 50,
+        offset,
+        total: 120,
+        hasMore: offset + 50 < 120
+      })
+      return offset === 50 ? held.promise.then(() => answer) : answer
+    }
+    renderAt('/m/convA/comments')
+    await settle()
+    net.clear()
+    fireEvent.click(screen.getAllByText('Next')[0])
+    await settle()
+    expect(net.lines()).toEqual(readsAt(50, 50))
+    for (const name of ['First', 'Previous', 'Next', 'Last']) {
+      screen.getAllByText(name).forEach((b) => expect(b).toBeDisabled())
+    }
+    fireEvent.click(screen.getAllByText('Next')[0])
+    fireEvent.click(screen.getAllByText('Last')[1])
+    await settle()
+    expect(net.lines()).toEqual(readsAt(50, 50))
+    held.resolve()
+    await settle()
+    expect(screen.getAllByText('Showing 51-100 of 120 items')).toHaveLength(2)
+    expect(net.lines()).toEqual(readsAt(50, 50))
   })
 
   it('the page is computed from the returned limit and requested at size 50', async () => {
