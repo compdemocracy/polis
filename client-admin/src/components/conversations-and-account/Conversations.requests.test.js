@@ -1,7 +1,7 @@
 // The conversation lists' requests, read at the transport, with the real App,
 // store, router, actions and network helper. The expected requests are the ones
-// edge's code sends for the same gesture, New conversation's prompt and its
-// three exits included.
+// edge's code sends for the same gesture, except New conversation's, where this
+// option has no prompt (the block above that describe says what differs).
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Provider } from 'react-redux'
 import { configureStore } from '@reduxjs/toolkit'
@@ -126,10 +126,9 @@ const onJsdomError = (e) => {
 }
 const documentLoads = () => navigationErrors.length
 
-// Opens the prompt and leaves it by its Create Conversation exit.
+// One activation of New conversation's button, which creates at once.
 const create = () => {
   fireEvent.click(screen.getByRole('button', { name: 'Create new conversation' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Create Conversation' }))
 }
 
 const ready = async () => {
@@ -215,131 +214,97 @@ describe('the owner list', () => {
   })
 })
 
+// What this file expects that edge does not send: edge's Create new conversation
+// button opens a prompt, and the draft is made by one of its three exits (the X,
+// Maybe Later, Create Conversation). Here there is no prompt, so the X and Maybe
+// Later exits do not exist, and one activation of the button creates: the same
+// one POST, body and document load as edge's Create Conversation exit. A second
+// activation before that create is answered sends nothing, so two quick clicks
+// make one draft, edge's count. Every other expectation in this file is edge's.
 describe('New conversation', () => {
-  const opener = () => screen.getByRole('button', { name: 'Create new conversation' })
-  const exits = {
-    'the X': () => screen.getByRole('button', { name: 'Close' }),
-    'Maybe Later': () => screen.getByRole('button', { name: 'Maybe Later' }),
-    'Create Conversation': () => screen.getByRole('button', { name: 'Create Conversation' })
+  const button = () => screen.getByRole('button', { name: 'Create new conversation' })
+  const expectTheCreate = (post) => {
+    expect(post).toMatchObject({
+      method: 'POST',
+      path: '/api/v3/conversations',
+      query: '',
+      auth: 'Bearer made-up-access-token'
+    })
+    expect(post.rawBody).toBe('{"is_draft":true,"is_active":true}')
+    expect(Object.keys(post.body)).toEqual(['is_draft', 'is_active'])
   }
-  const promptShown = () => screen.queryByText('Introducing Polis 2: AI-Powered Insights')
 
-  it('sends nothing on page load and shows no prompt until the button is pressed', async () => {
+  it('sends nothing on page load, and the page has no prompt, link or image of one', async () => {
     renderAt('/')
     await ready()
     expect(net.writes()).toEqual([])
-    expect(promptShown()).not.toBeInTheDocument()
-    expect(screen.queryByText('Maybe Later')).not.toBeInTheDocument()
-  })
-
-  it("opening the prompt sends nothing, with edge's exits, link and images", async () => {
-    renderAt('/')
-    await ready()
-    net.clear()
-    fireEvent.click(opener())
-    await settle()
-    expect(promptShown()).toBeInTheDocument()
-    expect(net.requests).toEqual([])
+    expect(net.lines().filter((l) => l.startsWith('POST'))).toEqual([])
     expect(documentLoads()).toBe(0)
-    const close = exits['the X']()
-    expect(close).toHaveAttribute('title', 'Close')
-    const link = screen.getByRole('link', { name: 'Upgrade to a Pro plan to access Polis 2.' })
-    expect(link).toHaveAttribute('href', 'https://pro.pol.is/')
-    expect(link).toHaveAttribute('target', '_blank')
-    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
-    expect(Array.from(document.querySelectorAll('img'), (i) => i.getAttribute('src'))).toEqual([
-      '/bg_map.png',
-      '/bg_collective.png'
-    ])
+    expect(screen.queryByText(/Introducing Polis 2/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Maybe Later' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Close' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Create Conversation' })).not.toBeInTheDocument()
+    expect(document.querySelector('a[href*="pro.pol.is"]')).toBeNull()
+    expect(document.querySelectorAll('img')).toHaveLength(0)
     expect(document.querySelectorAll('form, input, textarea, dialog')).toHaveLength(0)
-    for (const b of Object.values(exits)) expect(b()).not.toBeDisabled()
+    expect(button()).not.toBeDisabled()
   })
 
-  it('pressing the button twice opens one prompt and sends nothing', async () => {
+  it('one activation sends one POST of exactly {is_draft:true,is_active:true} and loads a new document', async () => {
     renderAt('/')
     await ready()
     net.clear()
-    fireEvent.click(opener())
-    fireEvent.click(opener())
-    await settle()
-    expect(screen.getAllByText('Introducing Polis 2: AI-Powered Insights')).toHaveLength(1)
-    expect(net.requests).toEqual([])
-    expect(documentLoads()).toBe(0)
-  })
-
-  it("the prompt's text, images and backdrop are not click targets, and Escape does not close it", async () => {
-    renderAt('/')
-    await ready()
-    net.clear()
-    fireEvent.click(opener())
-    const title = promptShown()
-    const backdrop = title.parentElement.parentElement
-    for (const el of [backdrop, ...Array.from(backdrop.querySelectorAll('*'))]) {
-      if (el.closest('button, a')) continue
-      fireEvent.click(el)
-    }
-    fireEvent.keyDown(title, { key: 'Escape', code: 'Escape' })
-    fireEvent.keyDown(document.body, { key: 'Escape', code: 'Escape' })
-    await settle()
-    expect(promptShown()).toBeInTheDocument()
-    expect(net.requests).toEqual([])
-    expect(documentLoads()).toBe(0)
-  })
-
-  it.each(Object.keys(exits))(
-    '%s sends one POST of exactly {is_draft:true,is_active:true}, closes the prompt and loads a new document',
-    async (exit) => {
-      renderAt('/')
-      await ready()
-      net.clear()
-      fireEvent.click(opener())
-      fireEvent.click(exits[exit]())
-      await waitFor(() => expect(documentLoads()).toBe(1))
-      await settle()
-      expect(net.requests).toHaveLength(1)
-      const [post] = net.requests
-      expect(post).toMatchObject({
-        method: 'POST',
-        path: '/api/v3/conversations',
-        query: '',
-        auth: 'Bearer made-up-access-token'
-      })
-      expect(post.rawBody).toBe('{"is_draft":true,"is_active":true}')
-      expect(Object.keys(post.body)).toEqual(['is_draft', 'is_active'])
-      expect(promptShown()).not.toBeInTheDocument()
-      // Not a router move: the list is still the page this document shows.
-      expect(window.location.pathname).toBe('/')
-      expect(screen.getByText('First made-up topic')).toBeInTheDocument()
-      expect(documentLoads()).toBe(1)
-    }
-  )
-
-  it.each(Object.keys(exits))(
-    'two quick clicks on %s send one POST (the prompt is gone after the first)',
-    async (exit) => {
-      renderAt('/')
-      await ready()
-      net.clear()
-      fireEvent.click(opener())
-      const button = exits[exit]()
-      fireEvent.click(button)
-      fireEvent.click(button)
-      await waitFor(() => expect(documentLoads()).toBe(1))
-      await settle()
-      expect(net.lines()).toEqual(['POST /api/v3/conversations'])
-      expect(documentLoads()).toBe(1)
-    }
-  )
-
-  it('opening the prompt again after an exit and leaving by another exit sends one more POST', async () => {
-    renderAt('/')
-    await ready()
-    net.clear()
-    fireEvent.click(opener())
-    fireEvent.click(exits['Maybe Later']())
+    fireEvent.click(button())
     await waitFor(() => expect(documentLoads()).toBe(1))
-    fireEvent.click(opener())
-    fireEvent.click(exits['Create Conversation']())
+    await settle()
+    expect(net.requests).toHaveLength(1)
+    expectTheCreate(net.requests[0])
+    // Not a router move: the list is still the page this document shows.
+    expect(window.location.pathname).toBe('/')
+    expect(screen.getByText('First made-up topic')).toBeInTheDocument()
+    expect(documentLoads()).toBe(1)
+  })
+
+  it("two quick activations send one POST and load one document (edge's count)", async () => {
+    renderAt('/')
+    await ready()
+    net.clear()
+    fireEvent.click(button())
+    fireEvent.click(button())
+    await waitFor(() => expect(documentLoads()).toBe(1))
+    await settle()
+    expect(net.lines()).toEqual(['POST /api/v3/conversations'])
+    expect(documentLoads()).toBe(1)
+  })
+
+  it('while the create is unanswered, more activations send nothing and the button is unchanged', async () => {
+    const held = deferred()
+    renderAt('/', { create: () => held.promise })
+    await ready()
+    net.clear()
+    fireEvent.click(button())
+    await waitFor(() => expect(net.lines()).toEqual(['POST /api/v3/conversations']))
+    fireEvent.click(button())
+    fireEvent.click(button())
+    await settle()
+    expect(net.lines()).toEqual(['POST /api/v3/conversations'])
+    expect(documentLoads()).toBe(0)
+    expect(button()).not.toBeDisabled()
+    expect(button()).not.toHaveAttribute('aria-disabled')
+    await act(async () => held.resolve({ conversation_id: 'convNew' }))
+    await waitFor(() => expect(documentLoads()).toBe(1))
+    await settle()
+    expect(net.lines()).toEqual(['POST /api/v3/conversations'])
+  })
+
+  it('once a create is answered, another activation creates again', async () => {
+    renderAt('/')
+    await ready()
+    net.clear()
+    fireEvent.click(button())
+    await waitFor(() => expect(documentLoads()).toBe(1))
+    await settle()
+    fireEvent.click(button())
     await waitFor(() => expect(documentLoads()).toBe(2))
     await settle()
     expect(net.lines()).toEqual(['POST /api/v3/conversations', 'POST /api/v3/conversations'])
@@ -370,6 +335,63 @@ describe('New conversation', () => {
     await settle()
     expect(net.lines()).toEqual(['POST /api/v3/conversations'])
   })
+
+  it.each([
+    ['after a refused POST', () => reply(500, { error: 'made-up' })],
+    [
+      'after a POST lost on the network',
+      () => {
+        throw new Error('made-up network failure')
+      }
+    ]
+  ])('%s, the button works again exactly as before', async (_n, failure) => {
+    let posts = 0
+    renderAt('/', {
+      create: () => {
+        posts += 1
+        return posts === 1 ? failure() : { conversation_id: 'convNew' }
+      }
+    })
+    await ready()
+    net.clear()
+    fireEvent.click(button())
+    await waitFor(() => expect(documentLoads()).toBe(1))
+    await settle()
+    expect(button()).not.toBeDisabled()
+    fireEvent.click(button())
+    await waitFor(() => expect(documentLoads()).toBe(2))
+    await settle()
+    expect(net.requests).toHaveLength(2)
+    net.requests.forEach(expectTheCreate)
+  })
+
+  it.each(['Enter', ' '])(
+    'the key %j: a native button outside any form, focusable, with no key handler of its own; the click a browser sends for the key creates once',
+    async (key) => {
+      renderAt('/')
+      await ready()
+      net.clear()
+      const b = button()
+      expect(b.tagName).toBe('BUTTON')
+      expect(b.form).toBeNull()
+      expect(b).not.toHaveAttribute('tabindex')
+      b.focus()
+      expect(document.activeElement).toBe(b)
+      // jsdom does not turn a key on a button into a click, as a browser does, so
+      // the keys alone must send nothing; the browser's click (detail 0) is sent
+      // after them, twice, as a held key repeats.
+      fireEvent.keyDown(b, { key, code: key === ' ' ? 'Space' : key })
+      fireEvent.keyUp(b, { key, code: key === ' ' ? 'Space' : key })
+      await settle()
+      expect(net.requests).toEqual([])
+      fireEvent.click(b, { detail: 0 })
+      fireEvent.click(b, { detail: 0 })
+      await waitFor(() => expect(documentLoads()).toBe(1))
+      await settle()
+      expect(net.requests).toHaveLength(1)
+      expectTheCreate(net.requests[0])
+    }
+  )
 
   it('while the owner list is still loading sends one POST and no second list read', async () => {
     const held = deferred()
