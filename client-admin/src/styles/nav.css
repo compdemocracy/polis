@@ -18,6 +18,14 @@
   overflow-wrap: break-word;
 }
 
+/* While something inside has focus, the area reaches 5px past its content on each side
+   (padding, offset by an equal negative margin), so a focus outline (2px, offset 3px) on a
+   control at the content's edge is drawn whole. Nothing inside moves. */
+.nav-main:focus-within {
+  margin-inline: -5px;
+  padding-inline: 5px;
+}
+
 .admin-nav .nav-list {
   display: grid;
   margin: 0;

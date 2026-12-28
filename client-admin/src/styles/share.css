@@ -157,16 +157,17 @@
   font-size: var(--size-small);
 }
 
-/* The example attribute stays whole; wider than the column, it scrolls inside its own line. */
+/* The example attribute wraps inside the column, breaking within the token when it is
+   longer than the line. */
 .admin-shell .admin-share .share-inline {
   display: inline-block;
   max-width: 100%;
-  overflow-x: auto;
   vertical-align: bottom;
 }
 
 .admin-shell .admin-share .share-inline code {
-  white-space: pre;
+  white-space: normal;
+  word-break: break-all;
 }
 
 @media (max-width: 580px) {
