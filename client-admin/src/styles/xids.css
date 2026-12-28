@@ -22,13 +22,22 @@
   width: 100%;
   max-width: 600px;
   max-height: 90vh;
-  /* Never taller than the overlay's inside, where vh counts the browser's own bars (the body scrolls) */
+  /* Browsers without dynamic viewport units, where vh counts the browser's own bars: never
+     taller than the overlay's inside. Current browsers keep 90vh (the rule below). */
   max-height: min(90vh, 100%);
-  overflow: hidden;
+  /* The body scrolls; in a window too short for the header, the body's padding and the footer,
+     the whole panel scrolls, so the footer's buttons can still be reached */
+  overflow: auto;
   border-radius: 3px;
   background: var(--ground);
   color: var(--ink);
   overflow-wrap: anywhere;
+}
+
+@supports (max-height: 1dvh) {
+  .xids-overlay .xids-panel {
+    max-height: 90vh;
+  }
 }
 
 .xids-header,
