@@ -78,6 +78,11 @@
 /* New conversation prompt: edge's prompt, drawn as the redesign's dialog */
 .list-prompt-backdrop {
   position: fixed;
+  /* The four offsets first, for browsers without inset */
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 1000;
   display: flex;
@@ -346,6 +351,17 @@
   .list-row .list-title {
     font-size: 18px;
     line-height: 24px;
+  }
+}
+
+/* Forced colours paint every switch's underline; only the current one keeps it. */
+@media (forced-colors: active) {
+  .list-switch {
+    border-bottom-color: Canvas;
+  }
+
+  .list-switch.list-switch-current {
+    border-bottom-color: Highlight;
   }
 }
 

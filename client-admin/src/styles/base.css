@@ -164,7 +164,10 @@
   text-decoration-thickness: 2px;
 }
 
-:is(.admin-button, .admin-link, .admin-input):disabled {
+/* Written as a plain list, not :is(), so that browsers without :is() keep the disabled look. */
+.admin-button:disabled,
+.admin-link:disabled,
+.admin-input:disabled {
   opacity: 0.6;
   cursor: not-allowed;
 }
@@ -174,6 +177,14 @@
   background: var(--pale);
   color: var(--muted);
   opacity: 1;
+}
+
+/* Forced colours replace the three colours above; GrayText keeps it apart from an enabled one. */
+@media (forced-colors: active) {
+  .admin-button.admin-primary:disabled {
+    border-color: GrayText;
+    color: GrayText;
+  }
 }
 
 @media (max-width: 950px) {
