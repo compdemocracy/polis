@@ -170,6 +170,39 @@
   color: var(--ink);
 }
 
+/* Browsers without container queries: the narrow rows by the window's width (the content
+   column is under 640px below about 986px, the side navigation included). */
+@supports not (container-type: inline-size) {
+  @media (max-width: 985px) {
+    .admin-mod .mod-row {
+      grid-template-columns: minmax(0, 1fr);
+      padding-block: 20px;
+    }
+
+    .admin-mod .mod-copy {
+      padding-top: 0;
+    }
+
+    .admin-mod .mod-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 12px;
+    }
+
+    .admin-mod .mod-decision {
+      flex: 0 0 auto;
+      min-width: 86px;
+      min-height: 44px;
+    }
+
+    .admin-mod .mod-meta {
+      min-height: 44px;
+    }
+  }
+}
+
 @container admin-mod (min-width: 640px) {
   /* Accepted and rejected comments have a single decision */
   .admin-mod .mod-row:has(.mod-decision:only-child) {
@@ -233,6 +266,19 @@
 
   .admin-mod .mod-decision {
     min-width: 74px;
+  }
+}
+
+/* Forced colours paint every tab's underline; only the current one keeps it, drawn above the
+   status links' rule so that the rule stays whole. */
+@media (forced-colors: active) {
+  .admin-mod .mod-tab {
+    margin-bottom: 0;
+    border-bottom-color: Canvas;
+  }
+
+  .admin-mod .mod-tab-current {
+    border-bottom-color: Highlight;
   }
 }
 

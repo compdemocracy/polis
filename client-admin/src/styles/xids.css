@@ -2,6 +2,11 @@
    the overlay, the close button and Cancel close it; there is no busy state. */
 .xids-overlay {
   position: fixed;
+  /* The four offsets first, for browsers without inset */
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 1000;
   display: flex;
@@ -17,6 +22,8 @@
   width: 100%;
   max-width: 600px;
   max-height: 90vh;
+  /* Never taller than the overlay's inside, where vh counts the browser's own bars (the body scrolls) */
+  max-height: min(90vh, 100%);
   overflow: hidden;
   border-radius: 3px;
   background: var(--ground);
