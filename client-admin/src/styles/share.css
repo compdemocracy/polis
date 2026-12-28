@@ -98,8 +98,9 @@
   font-family: var(--mono);
   font-size: var(--size-small);
   line-height: 1.5;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
 }
 
 .admin-shell .admin-share .share-status {
@@ -117,6 +118,12 @@
   overflow-wrap: anywhere;
 }
 
+/* The label and the file name each stay whole; the file name takes a second line when both do not fit. */
+.admin-shell .admin-share .share-download .admin-button {
+  flex-wrap: wrap;
+  overflow-wrap: normal;
+}
+
 .admin-shell .admin-share .share-command {
   display: block;
   margin-top: 16px;
@@ -127,7 +134,9 @@
   font-family: var(--mono);
   font-size: var(--size-small);
   line-height: 1.5;
-  overflow-wrap: anywhere;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
 }
 
 .admin-shell .admin-share .share-docs {
@@ -148,8 +157,17 @@
   font-size: var(--size-small);
 }
 
+/* The example attribute wraps inside the column, breaking within the token when it is
+   longer than the line. */
 .admin-shell .admin-share .share-inline {
   display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
+}
+
+.admin-shell .admin-share .share-inline code {
+  white-space: normal;
+  word-break: break-all;
 }
 
 @media (max-width: 580px) {

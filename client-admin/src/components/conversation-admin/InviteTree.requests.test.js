@@ -2,6 +2,7 @@
 // transport, against edge's code (POST /api/v3/treevite/waves with
 // conversation_id and only the nonblank counts and parent, as numbers).
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
+import { Route, Routes } from 'react-router'
 
 import { ConversationDataProvider } from '../../util/conversation_data'
 import { renderWithProviders } from '../../test-utils'
@@ -68,6 +69,37 @@ describe('Invite Tree requests', () => {
     await settle()
     expect(net.lines()).toEqual([WAVES_READ])
     expect(net.requests[0].auth).toBe('Bearer made-up-access-token')
+  })
+
+  it("uses the frame data's conversation, not the route's, for the read and the create", async () => {
+    renderWithProviders(
+      <ConversationDataProvider>
+        <Routes>
+          <Route path="/m/:conversation_id/*" element={<InviteTree />} />
+        </Routes>
+      </ConversationDataProvider>,
+      {
+        preloadedState: {
+          conversationData: {
+            conversation_id: 'convA',
+            treevite_enabled: true,
+            loading: false,
+            error: null
+          }
+        },
+        route: '/m/convB/invite-tree'
+      }
+    )
+    await waitFor(() => expect(net.lines()).toEqual([WAVES_READ]))
+    await settle()
+    fill({ ipu: '2' })
+    fireEvent.click(createButton())
+    await waitFor(() => expect(net.lines()).toHaveLength(3))
+    await settle()
+    expect(net.lines()).toEqual([WAVES_READ, 'POST /api/v3/treevite/waves', WAVES_READ])
+    expect(net.writes()[0].rawBody).toBe(
+      JSON.stringify({ conversation_id: 'convA', invites_per_user: 2 })
+    )
   })
 
   it('sends nothing with Invite Tree off', async () => {

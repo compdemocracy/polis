@@ -2,6 +2,7 @@
 // PUT of the conversation as the screen holds it, with the one field changed),
 // the list reads and downloads, read at the transport, against edge's code.
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
+import { Route, Routes } from 'react-router'
 
 import { ConversationDataProvider } from '../../util/conversation_data'
 import { renderWithProviders } from '../../test-utils'
@@ -223,6 +224,55 @@ describe('Participants requests', () => {
     await screen.findByText('in-use-101')
     await settle()
     expect(net.lines()).toEqual([XIDS_READ(), XIDS_READ(50), XIDS_READ(100)])
+  })
+
+  it("reads the frame data's conversation, not the route's, for both lists", async () => {
+    renderWithProviders(
+      <ConversationDataProvider>
+        <Routes>
+          <Route path="/m/:conversation_id/*" element={<ParticipantManagement />} />
+        </Routes>
+      </ConversationDataProvider>,
+      { preloadedState: { conversationData: { ...STORED } }, route: '/m/convB/participants' }
+    )
+    await screen.findByText('in-use-1')
+    fireEvent.click(screen.getByRole('button', { name: 'XIDs Allowed' }))
+    await screen.findByText('allow-2')
+    await settle()
+    expect(net.lines()).toEqual([XIDS_READ(), ALLOW_READ])
+  })
+
+  it('a double click on either Download CSV sends one GET: each button is disabled from the first click', async () => {
+    const alert = jest.spyOn(window, 'alert').mockImplementation(() => {})
+    const base = respond
+    respond = (r) => (r.path.endsWith('/csv') ? 'xid\n' : base(r))
+    renderPage()
+    await screen.findByText('in-use-1')
+    net.clear()
+    const downloads = recordDownloads()
+    let button = screen.getByRole('button', { name: 'Download CSV' })
+    fireEvent.click(button)
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    await waitFor(() => expect(downloads.revoked).toHaveLength(1))
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'XIDs Allowed' }))
+    await screen.findByText('allow-2')
+    button = screen.getByRole('button', { name: 'Download CSV' })
+    fireEvent.click(button)
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    await waitFor(() => expect(downloads.revoked).toHaveLength(2))
+    await settle()
+    downloads.restore()
+    expect(net.lines()).toEqual([
+      'GET /api/v3/xids/csv?conversation_id=convA',
+      ALLOW_READ,
+      'GET /api/v3/xidAllowList/csv?conversation_id=convA'
+    ])
+    expect(downloads.saved).toHaveLength(2)
+    expect(alert).not.toHaveBeenCalled()
+    alert.mockRestore()
   })
 
   it('downloads each list with one authenticated GET and saves its bytes under the file name', async () => {

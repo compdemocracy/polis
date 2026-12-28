@@ -60,6 +60,19 @@ describe('Pagination', () => {
     expect(screen.getByText('First')).toBeEnabled()
   })
 
+  it('Last, with a total that is a whole number of pages, goes to the start of the last page', () => {
+    const { onPageChange } = renderPager({ limit: 50, offset: 0, total: 100, hasMore: true })
+    expect(screen.getByText('Page 1 of 2')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Last'))
+    expect(onPageChange.mock.calls).toEqual([[50, 50]])
+  })
+
+  it('Previous from an offset short of one page goes to 0, not below it', () => {
+    const { onPageChange } = renderPager({ limit: 50, offset: 30, total: 120, hasMore: true })
+    fireEvent.click(screen.getByText('Previous'))
+    expect(onPageChange.mock.calls).toEqual([[0, 50]])
+  })
+
   it('while loading every button is disabled and a click calls nothing', () => {
     const { onPageChange } = renderPager(
       { limit: 50, offset: 50, total: 120, hasMore: true },

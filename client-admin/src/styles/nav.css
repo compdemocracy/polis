@@ -12,8 +12,13 @@
   min-width: 0;
 }
 
-/* Wide content scrolls inside the content area, as it always has. */
+/* Wide content scrolls inside the content area, as it always has. The area reaches 5px past
+   its content on each side (padding, offset by an equal negative margin), so a focus outline
+   (2px, offset 3px) on a control at the content's edge is drawn whole. Nothing inside moves,
+   and the area's scroll range does not change when focus enters or leaves. */
 .nav-main {
+  margin-inline: -5px;
+  padding-inline: 5px;
   overflow-x: auto;
   overflow-wrap: break-word;
 }

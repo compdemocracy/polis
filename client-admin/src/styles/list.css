@@ -213,6 +213,17 @@
   }
 }
 
+/* Forced colours paint every switch's underline; only the current one keeps it. */
+@media (forced-colors: active) {
+  .list-switch {
+    border-bottom-color: Canvas;
+  }
+
+  .list-switch.list-switch-current {
+    border-bottom-color: Highlight;
+  }
+}
+
 @media (max-width: 480px) {
   .list-head {
     padding: 24px 0 20px;

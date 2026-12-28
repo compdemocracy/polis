@@ -17,3 +17,10 @@ export const polis2Signup = (
   value = process.env.POLIS2_SIGNUP_URL,
   strings = polis2SignupStrings
 ) => polis2SignupShared.polis2Signup(value, strings)
+
+// The sign-in page carries a return to this screen in the router's state when
+// it is reached from the screen's own signed-out page (its header's Sign in
+// link). Only that one return is honoured, and only while the screen exists;
+// for every other route sign-in returns, as before, to the address it is at.
+export const polis2SignupReturn = (state) =>
+  polis2Signup() && state?.returnTo === POLIS2_SIGNUP_PATH ? POLIS2_SIGNUP_PATH : null

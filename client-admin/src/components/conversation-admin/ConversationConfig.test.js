@@ -246,7 +246,9 @@ describe('ConversationConfig', () => {
     it('renders is_active checkbox', () => {
       renderWithProviders(<ConversationConfig />)
       expect(screen.getByTestId('checkbox-is_active')).toBeInTheDocument()
-      expect(screen.getByText(/Closing stops both voting and commenting/)).toBeInTheDocument()
+      expect(
+        screen.getByText(/Conversation is open. Unchecking disables both voting and commenting/)
+      ).toBeInTheDocument()
     })
 
     it('renders vis_type checkbox', () => {

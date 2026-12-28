@@ -100,12 +100,13 @@
   margin-inline-end: auto;
 }
 
+/* As tall as the tabs (44px), so the tabs do not move when a list with actions opens. */
 .people-lists > .people-actions {
   display: flex;
   flex: 0 1 auto;
   flex-wrap: wrap;
   gap: 8px 12px;
-  padding-block: 4px;
+  padding-block: 1px;
 }
 
 .people-tab {
@@ -131,6 +132,17 @@
   border-bottom-color: var(--polis);
   color: var(--ink);
   font-weight: 600;
+}
+
+/* Forced colours paint every tab's underline; only the current one keeps it. */
+@media (forced-colors: active) {
+  .people-tab {
+    border-bottom-color: Canvas;
+  }
+
+  .people-tab-current {
+    border-bottom-color: Highlight;
+  }
 }
 
 .people-tab:focus-visible {
