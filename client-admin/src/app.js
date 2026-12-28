@@ -9,7 +9,7 @@ import { UserProvider } from './util/auth'
 import { Polis2AccessProvider } from './util/polis2Access'
 import { POLIS2_SIGNUP_PATH, polis2Signup } from './util/polis2Signup'
 
-import { Routes, Route, Navigate } from 'react-router'
+import { Routes, Route, Navigate, matchPath, useLocation } from 'react-router'
 
 import { useAuth } from 'react-oidc-context'
 import OidcConnector from './components/OidcConnector'
@@ -39,7 +39,7 @@ import Ops from './components/ops/Ops'
 
 const AUTH_LOADING_TIMEOUT = 3000
 
-const ProtectedRoute = ({ isAuthed, isLoading }) => {
+const ProtectedRoute = ({ isAuthed, isLoading, signedOut }) => {
   const [loadingTimeout, setLoadingTimeout] = React.useState(false)
 
   React.useEffect(() => {
@@ -68,10 +68,35 @@ const ProtectedRoute = ({ isAuthed, isLoading }) => {
     )
   }
 
-  return isAuthed ? <MainLayout /> : <Navigate to="/signin" replace />
+  return isAuthed ? <MainLayout /> : signedOut || <Navigate to="/signin" replace />
 }
 
 ProtectedRoute.propTypes = {
+  isAuthed: PropTypes.bool.isRequired,
+  isLoading: PropTypes.bool.isRequired,
+  signedOut: PropTypes.element
+}
+
+// The Polis 2 sign-up screen is linked from reports, which people often open
+// signed out. Signed out (or once signing in has loaded past its wait), its
+// address shows the sign-in page itself instead of sending the person to
+// /signin, and both of that page's sign-in choices come back to this screen.
+// Signed in, it sits in the same layout as every other signed-in screen, so
+// the navigation stays mounted when the person moves between them. Used only
+// when the screen is configured; otherwise the layout is ProtectedRoute alone.
+const Polis2SignupProtectedRoute = ({ isAuthed, isLoading }) => {
+  const { pathname } = useLocation()
+  const here = matchPath(POLIS2_SIGNUP_PATH, pathname)
+  return (
+    <ProtectedRoute
+      isAuthed={isAuthed}
+      isLoading={isLoading}
+      signedOut={here ? <SignIn authed={false} returnTo={POLIS2_SIGNUP_PATH} /> : undefined}
+    />
+  )
+}
+
+Polis2SignupProtectedRoute.propTypes = {
   isAuthed: PropTypes.bool.isRequired,
   isLoading: PropTypes.bool.isRequired
 }
@@ -152,7 +177,14 @@ const App = () => {
             <Route path="/donate" element={<Donate />} />
 
             {/* Protected routes */}
-            <Route element={<ProtectedRoute isAuthed={isAuthed()} isLoading={isLoading} />}>
+            <Route
+              element={
+                polis2Signup() ? (
+                  <Polis2SignupProtectedRoute isAuthed={isAuthed()} isLoading={isLoading} />
+                ) : (
+                  <ProtectedRoute isAuthed={isAuthed()} isLoading={isLoading} />
+                )
+              }>
               <Route path="/" element={<Conversations />} />
               <Route path="/conversations" element={<Conversations />} />
               <Route path="/integrate" element={<Integrate />} />

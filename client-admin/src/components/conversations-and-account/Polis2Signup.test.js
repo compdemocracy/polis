@@ -1,7 +1,7 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
-import { MemoryRouter } from 'react-router'
+import { BrowserRouter, MemoryRouter } from 'react-router'
 import { ThemeUIProvider } from 'theme-ui'
 
 import { mockAuth } from '../../test-utils'
@@ -10,6 +10,8 @@ import rootReducer from '../../reducers'
 import theme from '../../theme'
 import polis2SignupStrings from '../../strings/polis2Signup'
 import { resetOpsAccessForTests } from '../ops/useOpsAccess'
+import { opsGet } from '../ops/opsApi'
+import { recordRequests } from '../../test-request-recorder'
 
 jest.mock('react-oidc-context', () => ({
   useAuth: () => mockAuth
@@ -131,9 +133,223 @@ describe('the Polis 2 sign-up screen', () => {
     expect(screen.getAllByRole('link', { name: LINK })).toHaveLength(1)
   })
 
+  it('signed out, at its address: the sign-in page, and sign-in comes back to the screen', async () => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    setStrings(BODY, LINK)
+    mockAuth.isAuthenticated = false
+    mockAuth.signinRedirect.mockClear()
+    // A browser router, so that a redirect (to /signin, as every other
+    // protected screen does) changes the address SignIn reads.
+    window.history.pushState({}, '', '/account/polis2')
+    try {
+      await act(async () => {
+        render(
+          <ThemeUIProvider theme={theme}>
+            <Provider store={configureStore({ reducer: rootReducer })}>
+              <BrowserRouter>
+                <App />
+              </BrowserRouter>
+            </Provider>
+          </ThemeUIProvider>
+        )
+      })
+      expect(window.location.pathname).toBe('/account/polis2')
+      expectNoScreen()
+      expectNoItem()
+      fireEvent.click(screen.getByRole('button', { name: 'Sign In' }))
+      expect(mockAuth.signinRedirect).toHaveBeenCalledWith({
+        state: { returnTo: '/account/polis2' }
+      })
+    } finally {
+      window.history.pushState({}, '', '/')
+    }
+  })
+
+  it('while sign-in loads: neither the sign-in page nor the screen', async () => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    setStrings(BODY, LINK)
+    mockAuth.isAuthenticated = false
+    mockAuth.isLoading = true
+    await renderAt('/account/polis2')
+    expect(screen.queryByRole('button', { name: 'Sign In' })).not.toBeInTheDocument()
+    expectNoScreen()
+  })
+
+  it('signed out, with the shipped strings: its path is an unknown route', async () => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    mockAuth.isAuthenticated = false
+    await expectAsUnknownRoute()
+    expect(screen.queryByRole('button', { name: 'Sign In' })).not.toBeInTheDocument()
+  })
+
   it('the header word is Polis', async () => {
     await renderAt('/')
     const brand = screen.getByRole('navigation', { name: 'Primary' }).querySelector('.shell-brand')
     expect(brand).toHaveTextContent(/^Polis$/)
+  })
+})
+
+// A browser router, so that a redirect changes the address SignIn reads.
+const renderInBrowserAt = (path, state = null) => {
+  window.history.pushState(state, '', path)
+  act(() => {
+    render(
+      <ThemeUIProvider theme={theme}>
+        <Provider store={configureStore({ reducer: rootReducer })}>
+          <BrowserRouter>
+            <App />
+          </BrowserRouter>
+        </Provider>
+      </ThemeUIProvider>
+    )
+  })
+}
+
+// Signs in from the page now shown and returns the path sign-in comes back to.
+const signInReturnsTo = () => {
+  mockAuth.signinRedirect.mockClear()
+  fireEvent.click(screen.getByRole('button', { name: 'Sign In' }))
+  expect(mockAuth.signinRedirect).toHaveBeenCalledTimes(1)
+  return mockAuth.signinRedirect.mock.calls[0][0].state.returnTo
+}
+
+const followHeaderSignIn = () => {
+  fireEvent.click(screen.getByRole('link', { name: 'Sign in' }))
+  expect(window.location.pathname).toBe('/signin')
+}
+
+describe('moving between the Polis 2 screen and the other signed-in screens', () => {
+  beforeEach(() => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    setStrings(BODY, LINK)
+  })
+
+  it('keeps focus on the activated navigation link, with no extra request', async () => {
+    const net = recordRequests()
+    try {
+      await journey(net)
+    } finally {
+      net.restore()
+    }
+  })
+
+  const journey = async (net) => {
+    await renderAt('/account/polis2')
+    const sent = net.lines()
+    const whoami = opsGet.mock.calls.length
+
+    const account = screen.getByRole('link', { name: 'Account' })
+    account.focus()
+    fireEvent.click(account)
+    expect(account).toBeInTheDocument()
+    expect(account).toHaveClass('shell-link-current')
+    expect(document.activeElement).toBe(account)
+
+    const polis2 = screen.getByRole('link', { name: 'Polis 2' })
+    polis2.focus()
+    fireEvent.click(polis2)
+    expect(screen.getByText(BODY)).toBeInTheDocument()
+    expect(polis2).toBeInTheDocument()
+    expect(document.activeElement).toBe(polis2)
+
+    await act(async () => {})
+    expect(net.lines()).toEqual(sent)
+    expect(opsGet.mock.calls.length).toBe(whoami)
+  }
+
+  it('shows Operations on the first render after the move, for an account with operations', async () => {
+    opsGet.mockImplementationOnce(() =>
+      Promise.resolve({ status: 200, body: { ops: true, pages: [] } })
+    )
+    await renderAt('/account/polis2')
+    expect(screen.getByRole('link', { name: 'Operations' })).toBeInTheDocument()
+    const whoami = opsGet.mock.calls.length
+
+    // Synchronous clicks: what the navigation shows before any request answers.
+    fireEvent.click(screen.getByRole('link', { name: 'Account' }))
+    expect(screen.getByRole('link', { name: 'Operations' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('link', { name: 'Polis 2' }))
+    expect(screen.getByRole('link', { name: 'Operations' })).toBeInTheDocument()
+    await act(async () => {})
+    expect(opsGet.mock.calls.length).toBe(whoami)
+  })
+})
+
+describe('signing in from the signed-out Polis 2 screen', () => {
+  beforeEach(() => {
+    mockAuth.isAuthenticated = false
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+    window.history.pushState(null, '', '/')
+  })
+
+  const configure = () => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    setStrings(BODY, LINK)
+  }
+
+  it("the header's Sign in link: sign-in comes back to the screen", () => {
+    configure()
+    renderInBrowserAt('/account/polis2')
+    followHeaderSignIn()
+    expect(signInReturnsTo()).toBe('/account/polis2')
+  })
+
+  it('while sign-in loads past its wait: the sign-in page at its address, coming back to it', () => {
+    configure()
+    jest.useFakeTimers()
+    mockAuth.isLoading = true
+    renderInBrowserAt('/account/polis2')
+    expect(screen.queryByRole('button', { name: 'Sign In' })).not.toBeInTheDocument()
+    act(() => {
+      jest.advanceTimersByTime(3000)
+    })
+    expect(window.location.pathname).toBe('/account/polis2')
+    expect(signInReturnsTo()).toBe('/account/polis2')
+    followHeaderSignIn()
+    expect(signInReturnsTo()).toBe('/account/polis2')
+  })
+
+  describe.each([
+    ['configured', configure],
+    ['with the shipped strings', () => (process.env.POLIS2_SIGNUP_URL = ADDRESS)]
+  ])('every other route, %s, signs in as before', (_label, setUp) => {
+    beforeEach(() => setUp())
+
+    it('/signin directly: its button and its header link return to /signin', () => {
+      renderInBrowserAt('/signin')
+      expect(signInReturnsTo()).toBe('/signin')
+      followHeaderSignIn()
+      expect(signInReturnsTo()).toBe('/signin')
+    })
+
+    it('another protected route: sent to /signin, which returns to /signin', () => {
+      renderInBrowserAt('/account')
+      expect(window.location.pathname).toBe('/signin')
+      expect(signInReturnsTo()).toBe('/signin')
+      followHeaderSignIn()
+      expect(signInReturnsTo()).toBe('/signin')
+    })
+
+    it('another protected route while sign-in loads past its wait: sent to /signin', () => {
+      jest.useFakeTimers()
+      mockAuth.isLoading = true
+      renderInBrowserAt('/account')
+      act(() => {
+        jest.advanceTimersByTime(3000)
+      })
+      expect(window.location.pathname).toBe('/signin')
+      expect(signInReturnsTo()).toBe('/signin')
+    })
+  })
+
+  it('with the shipped strings, the header link and /signin ignore a return to the screen', () => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    renderInBrowserAt('/signin', { usr: { returnTo: '/account/polis2' }, key: 'k', idx: 0 })
+    expect(signInReturnsTo()).toBe('/signin')
+    followHeaderSignIn()
+    expect(signInReturnsTo()).toBe('/signin')
   })
 })
