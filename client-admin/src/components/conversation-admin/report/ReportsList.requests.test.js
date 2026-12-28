@@ -449,13 +449,13 @@ describe('role changes while the screen is open', () => {
 // The screen alone, with the real store, providers and network helper, so that
 // the role can arrive after it is mounted.
 describe('the role arriving after the screen is mounted', () => {
-  const mount = () => {
+  const mount = ({ stored = 'convA' } = {}) => {
     net = recordRequests({ respond: answers() })
     store = configureStore({ reducer: rootReducer })
     store.dispatch({ type: RECEIVE_USER, data: USER })
     store.dispatch({
       type: RECEIVE_CONVERSATION_DATA,
-      data: { conversation_id: 'convA', is_mod: false, is_owner: false }
+      data: { conversation_id: stored, is_mod: false, is_owner: false }
     })
     render(
       <ThemeUIProvider theme={theme}>
@@ -496,6 +496,22 @@ describe('the role arriving after the screen is mounted', () => {
     await settle()
     expect(count(LIST)).toBe(1)
     expect(net.writes()).toEqual([])
+  })
+
+  it('reads and creates with the conversation in the address, not the one in the store', async () => {
+    mount({ stored: 'convStale' })
+    await settle()
+    act(() => {
+      store.dispatch({ type: RECEIVE_CONVERSATION_DATA, data: { is_mod: true } })
+    })
+    await screen.findByText(CREATE)
+    await settle()
+    expect(net.lines().filter((l) => l.includes('/api/v3/reports'))).toEqual([LIST])
+    net.clear()
+    fireEvent.click(screen.getByText(CREATE))
+    await waitFor(() => expect(count(LIST)).toBe(1))
+    await settle()
+    expectOneCreation(-2)
   })
 
   it('an owner without the moderator flag reads once', async () => {

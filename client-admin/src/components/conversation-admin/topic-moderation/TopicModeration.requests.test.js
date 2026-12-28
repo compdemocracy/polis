@@ -58,12 +58,21 @@ const COMMENT_DATA = {
   ]
 }
 
+const STATS_DATA = {
+  status: 'success',
+  stats: { total_topics: 3, pending: 1, accepted: 1, rejected: 1 }
+}
+
+const PROXIMITY_DATA = { status: 'success', proximity_data: [] }
+
 const answers =
   ({
     entitled = true,
     topics = TOPIC_DATA,
     comments = COMMENT_DATA,
-    moderate = { status: 'success' }
+    moderate = { status: 'success' },
+    stats = STATS_DATA,
+    proximity = PROXIMITY_DATA
   } = {}) =>
   (request) => {
     const pick = (answer) => (typeof answer === 'function' ? answer(request) : answer)
@@ -93,6 +102,10 @@ const answers =
         return pick(topics)
       case `POST ${MODERATE}`:
         return pick(moderate)
+      case 'GET /api/v3/topicMod/stats':
+        return pick(stats)
+      case 'GET /api/v3/topicMod/proximity':
+        return pick(proximity)
       default:
         return reply(404)
     }
@@ -403,5 +416,39 @@ describe("a topic's comments, from their direct address", () => {
         'GET /api/v3/topicMod/topics/layer%200%2F1/comments?conversation_id=convA'
       )
     )
+  })
+})
+
+describe('the statistics and the proximity map, from their direct addresses', () => {
+  const topicReads = () => net.lines().filter((l) => l.includes('/api/v3/topicMod/'))
+
+  it('the statistics read once, as a plain fetch without the token, and write nothing', async () => {
+    renderAt('/m/convA/topics/stats')
+    await screen.findByText('Topic Moderation Statistics')
+    await settle()
+    expect(topicReads()).toEqual(['GET /api/v3/topicMod/stats?conversation_id=convA'])
+    expect(net.requests.find((r) => r.path === '/api/v3/topicMod/stats').auth).toBeNull()
+    expect(net.writes()).toEqual([])
+  })
+
+  it('the proximity map reads layer 0, then once more for each layer chosen', async () => {
+    renderAt('/m/convA/topics/proximity')
+    await screen.findByText('Proximity Visualization')
+    await settle()
+    expect(topicReads()).toEqual([
+      'GET /api/v3/topicMod/proximity?conversation_id=convA&layer_id=0'
+    ])
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: '1' } })
+    await waitFor(() => expect(topicReads()).toHaveLength(2))
+    await screen.findByText('Proximity Visualization')
+    await settle()
+    expect(topicReads()).toEqual([
+      'GET /api/v3/topicMod/proximity?conversation_id=convA&layer_id=0',
+      'GET /api/v3/topicMod/proximity?conversation_id=convA&layer_id=1'
+    ])
+    expect(net.requests.filter((r) => r.path.includes('/topicMod/')).every((r) => !r.auth)).toBe(
+      true
+    )
+    expect(net.writes()).toEqual([])
   })
 })
