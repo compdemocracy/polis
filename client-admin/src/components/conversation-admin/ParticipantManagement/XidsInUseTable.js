@@ -1,4 +1,3 @@
-import { Box, Button, Flex } from 'theme-ui'
 import PropTypes from 'prop-types'
 import { useState } from 'react'
 import PolisNet from '../../../util/net'
@@ -45,117 +44,32 @@ const XidsInUseTable = ({ xids = [], conversationId }) => {
 
   return (
     <>
-      <Flex sx={{ justifyContent: 'flex-end', mb: [2] }}>
-        <Button
-          variant="outline"
-          size="small"
+      <div className="people-actions">
+        <button
+          className="admin-button"
           onClick={handleDownloadCsv}
           disabled={downloadLoading || !conversationId}>
           {downloadLoading ? 'Preparing…' : 'Download CSV'}
-        </Button>
-      </Flex>
-      <Box
-        as="table"
-        sx={{
-          width: '100%',
-          borderCollapse: 'collapse',
-          mb: [3]
-        }}>
-        <Box
-          as="thead"
-          sx={{
-            backgroundColor: 'lightGray',
-            borderBottom: '2px solid',
-            borderColor: 'mediumGray'
-          }}>
-          <Box as="tr">
-            <Box
-              as="th"
-              sx={{
-                px: [2, 3],
-                py: [2],
-                textAlign: 'left',
-                fontWeight: 'bold',
-                fontSize: [1],
-                borderRight: '1px solid',
-                borderColor: 'mediumGray'
-              }}>
-              PID
-            </Box>
-            <Box
-              as="th"
-              sx={{
-                px: [2, 3],
-                py: [2],
-                textAlign: 'left',
-                fontWeight: 'bold',
-                fontSize: [1],
-                borderRight: '1px solid',
-                borderColor: 'mediumGray'
-              }}>
-              XID
-            </Box>
-            <Box
-              as="th"
-              sx={{
-                px: [2, 3],
-                py: [2],
-                textAlign: 'left',
-                fontWeight: 'bold',
-                fontSize: [1]
-              }}>
-              Votes
-            </Box>
-          </Box>
-        </Box>
-        <Box as="tbody">
+        </button>
+      </div>
+      <table className="people-table" aria-label="XIDs in Use">
+        <thead>
+          <tr>
+            <th className="people-pid">PID</th>
+            <th className="people-xid">XID</th>
+            <th className="people-votes">Votes</th>
+          </tr>
+        </thead>
+        <tbody>
           {xids.map((xidRecord, index) => (
-            <Box
-              key={`${xidRecord.pid}-${index}`}
-              as="tr"
-              sx={{
-                borderBottom: '1px solid',
-                borderColor: 'lightGray',
-                '&:hover': {
-                  backgroundColor: 'lightGray'
-                }
-              }}>
-              <Box
-                as="td"
-                sx={{
-                  px: [2, 3],
-                  py: [2],
-                  fontSize: [1],
-                  borderRight: '1px solid',
-                  borderColor: 'lightGray'
-                }}>
-                {xidRecord.pid}
-              </Box>
-              <Box
-                as="td"
-                sx={{
-                  px: [2, 3],
-                  py: [2],
-                  fontSize: [1],
-                  wordBreak: 'break-all',
-                  borderRight: '1px solid',
-                  borderColor: 'lightGray'
-                }}>
-                {xidRecord.xid}
-              </Box>
-              <Box
-                as="td"
-                sx={{
-                  px: [2, 3],
-                  py: [2],
-                  fontSize: [1]
-                }}>
-                {xidRecord.vote_count ?? 0}
-              </Box>
-            </Box>
+            <tr key={`${xidRecord.pid}-${index}`}>
+              <td className="people-pid">{xidRecord.pid}</td>
+              <td className="people-xid">{xidRecord.xid}</td>
+              <td className="people-votes">{xidRecord.vote_count ?? 0}</td>
+            </tr>
           ))}
-        </Box>
-      </Box>
+        </tbody>
+      </table>
     </>
   )
 }

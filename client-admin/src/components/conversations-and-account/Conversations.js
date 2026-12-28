@@ -1,10 +1,9 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Box, Heading, Button, Text, Link, Image, Close } from 'theme-ui'
 import { useAuth } from 'react-oidc-context'
 import { useLocation, useNavigate } from 'react-router'
 import { useSelector, useDispatch } from 'react-redux'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 
 import { handleCreateConversationSubmit, populateConversationsStore } from '../../actions'
 import { isSuperAdmin } from '../../util/auth'
@@ -23,7 +22,6 @@ const Conversations = () => {
   const userState = useSelector((state) => state.user)
   const superAdmin = isSuperAdmin(userState)
 
-  const [interstitialVisible, setInterstitialVisible] = useState(false)
   const [activeView, setActiveView] = useState('my') // 'my' | 'all'
   const [allConversations, setAllConversations] = useState(null)
   const [allLoading, setAllLoading] = useState(false)
@@ -127,8 +125,56 @@ const Conversations = () => {
     }
   }, [loadConversationsIfNeeded, isAuthenticated, isLoading])
 
+  // Set by an activation of the create button; while it is set, activations send
+  // nothing, so two quick clicks make one draft. A create that fails (refused or
+  // lost) clears it, so a retry creates. A create that succeeds leaves it set: the
+  // new conversation's document is loading while this list is still on screen, and
+  // a held key would otherwise click again and make a second draft. A ref, not
+  // state: nothing on the page changes while it is set.
+  const creating = useRef(false)
+
   const onNewClicked = (isActive = true) => {
-    dispatch(handleCreateConversationSubmit(navigate, isActive))
+    if (creating.current) return
+    creating.current = true
+    let created = false
+    const create = handleCreateConversationSubmit(navigate, isActive)
+    // The action is edge's, unchanged; this reads its success from what it dispatches.
+    const createAndWatch = (storeDispatch, ...rest) =>
+      create(
+        (action) => {
+          if (
+            action?.type === 'CREATE_NEW_CONVERSATION_SUCCESS' &&
+            action.data?.conversation_id != null
+          ) {
+            created = true
+          }
+          return storeDispatch(action)
+        },
+        ...rest
+      )
+    Promise.resolve(dispatch(createAndWatch)).then(
+      () => {
+        creating.current = created
+      },
+      (e) => {
+        creating.current = false
+        throw e
+      }
+    )
+  }
+
+  // A held Enter repeats its keydown, and a browser clicks the button for each
+  // one; the second click of a double click is a click too. Either can reach the
+  // button after a create whose reply was lost has cleared the ref, and would
+  // make a second draft of the same gesture. So a repeated Enter or Space keydown
+  // has its default cancelled (a held key activates once), and a click whose
+  // detail is above 1 sends nothing; a fresh press or a new single click retries.
+  const onNewKeyDown = (e) => {
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault()
+  }
+  const onNewClick = (e) => {
+    if (e.detail > 1) return
+    onNewClicked()
   }
 
   const goToConversation = (conversation_id) => {
@@ -167,44 +213,37 @@ const Conversations = () => {
   const renderSwitcher = () => {
     if (!superAdmin) return null
     return (
-      <Box sx={{ mb: [3, null, 4] }}>
-        <Text
-          as="span"
+      <div className="list-switcher">
+        {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- edge's click-only target, kept as edge's */}
+        <span
           onClick={() => setActiveView('my')}
-          sx={{
-            mr: 3,
-            cursor: 'pointer',
-            fontWeight: activeView === 'my' ? 'bold' : 'normal',
-            textDecoration: activeView === 'my' ? 'underline' : 'none'
-          }}>
+          className={activeView === 'my' ? 'list-switch list-switch-current' : 'list-switch'}>
           My Conversations
-        </Text>
-        <Text
-          as="span"
+        </span>
+        {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- edge's click-only target, kept as edge's */}
+        <span
           onClick={() => setActiveView('all')}
-          sx={{
-            cursor: 'pointer',
-            fontWeight: activeView === 'all' ? 'bold' : 'normal',
-            textDecoration: activeView === 'all' ? 'underline' : 'none'
-          }}>
+          className={activeView === 'all' ? 'list-switch list-switch-current' : 'list-switch'}>
           All Conversations
-        </Text>
-      </Box>
+        </span>
+      </div>
     )
   }
 
   const renderAllControls = () => {
     if (!(activeView === 'all' && superAdmin)) return null
     return (
-      <Box sx={{ mb: [3] }}>
-        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 3, alignItems: 'center' }}>
+      <div className="list-all">
+        <div className="list-all-filters">
           <input
+            className="admin-input"
             type="text"
             placeholder="Owner email contains..."
             value={filters.owner_email}
             onChange={(e) => setFilters((f) => ({ ...f, owner_email: e.target.value }))}
           />
           <select
+            className="admin-input"
             value={filters.is_active}
             onChange={(e) =>
               setFilters((f) => ({
@@ -217,38 +256,39 @@ const Conversations = () => {
             <option value="false">Inactive</option>
           </select>
           <input
+            className="admin-input"
             type="number"
             min="0"
             placeholder="Min comments"
             value={filters.min_comment_count}
             onChange={(e) => setFilters((f) => ({ ...f, min_comment_count: e.target.value }))}
-            style={{ width: 120 }}
           />
           <input
+            className="admin-input"
             type="number"
             min="0"
             placeholder="Min participants"
             value={filters.min_participant_count}
             onChange={(e) => setFilters((f) => ({ ...f, min_participant_count: e.target.value }))}
-            style={{ width: 140 }}
           />
           <input
+            className="admin-input"
             type="number"
             min="0"
             placeholder="Updated in last N days"
             value={filters.recently_updated_days}
             onChange={(e) => setFilters((f) => ({ ...f, recently_updated_days: e.target.value }))}
-            style={{ width: 200 }}
           />
           <input
+            className="admin-input"
             type="number"
             min="0"
             placeholder="Created in last N days"
             value={filters.recently_created_days}
             onChange={(e) => setFilters((f) => ({ ...f, recently_created_days: e.target.value }))}
-            style={{ width: 200 }}
           />
           <select
+            className="admin-input"
             value={sort.sort_by}
             onChange={(e) => setSort((s) => ({ ...s, sort_by: e.target.value }))}>
             <option value="updated">Sort: Updated</option>
@@ -257,19 +297,21 @@ const Conversations = () => {
             <option value="comment_count">Sort: Comments</option>
           </select>
           <select
+            className="admin-input"
             value={sort.sort_dir}
             onChange={(e) => setSort((s) => ({ ...s, sort_dir: e.target.value }))}>
-            <option value="desc">Desc</option>
-            <option value="asc">Asc</option>
+            <option value="desc">Descending</option>
+            <option value="asc">Ascending</option>
           </select>
-          <Button
+          <button
+            className="admin-button admin-primary"
             onClick={() => {
               setAllConversations(null)
               loadConversationsIfNeeded()
             }}>
             Apply
-          </Button>
-        </Box>
+          </button>
+        </div>
         {allPagination ? (
           <Pagination
             pagination={allPagination}
@@ -281,156 +323,25 @@ const Conversations = () => {
             }}
           />
         ) : null}
-      </Box>
+      </div>
     )
   }
 
   return (
-    <Box>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        All Conversations
-      </Heading>
-      {interstitialVisible && (
-        <Box
-          sx={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            width: '100vw',
-            height: '100vh',
-            bg: 'rgba(0, 0, 0, 0.5)',
-            zIndex: 1000,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center'
-          }}>
-          <Box
-            sx={{
-              bg: 'background',
-              p: 4,
-              borderRadius: '8px',
-              boxShadow: '0 0 20px rgba(0,0,0,0.3)',
-              width: ['90%', '70%', '60%'],
-              maxWidth: '1200px',
-              maxHeight: '90vh',
-              overflowY: 'auto',
-              position: 'relative'
-            }}>
-            <Close
-              onClick={() => {
-                onNewClicked()
-                setInterstitialVisible(false)
-              }}
-              sx={{
-                position: 'absolute',
-                top: '15px',
-                right: '15px',
-                cursor: 'pointer',
-                color: 'textSecondary'
-              }}
-            />
-            <Heading as="h2" sx={{ mb: 3, fontSize: 5, color: 'primary' }}>
-              Introducing Polis 2: AI-Powered Insights
-            </Heading>
-            <Text sx={{ mb: 4, fontSize: 2, mt: 4 }}>
-              Unlock deeper understanding from your conversations with Polis 2, our advanced
-              analytics, moderation, and AI reporting suite.
-            </Text>
-
-            <Box sx={{ display: 'grid', gridTemplateColumns: ['1fr', '1fr 1fr'], gap: 4, mb: 4 }}>
-              <Box>
-                <Heading as="h4" sx={{ mb: 2 }}>
-                  Advanced Statistical Analysis
-                </Heading>
-                <Image src="/bg_map.png" sx={{ width: '100%', borderRadius: '4px', mb: 2 }} />
-                <Text>
-                  Go beyond opinion groups with interactive topic maps and advanced data
-                  visualizations. See how ideas connect and identify key areas of contention and
-                  consensus.
-                </Text>
-              </Box>
-              <Box>
-                <Heading as="h4" sx={{ mb: 2 }}>
-                  AI-Generated Reports
-                </Heading>
-                <Image
-                  src="/bg_collective.png"
-                  sx={{ width: '100%', borderRadius: '4px', mb: 2 }}
-                />
-                <Text>
-                  Let Polis 2 do the heavy lifting. Get AI-generated summaries, consensus
-                  statements, and detailed reports on conversation dynamics and key topics.
-                </Text>
-              </Box>
-            </Box>
-
-            <Box sx={{ bg: 'muted', p: 3, borderRadius: '4px', mb: 4 }}>
-              <Heading as="h4" sx={{ mb: 2 }}>
-                Key Polis 2 Features:
-              </Heading>
-              <ul sx={{ pl: 3, m: 0 }}>
-                <li>Conversation Summaries</li>
-                <li>Automated Topic Reporting</li>
-                <li>Identification of Consensus Statements</li>
-                <li>Divisive Comment Analysis</li>
-              </ul>
-            </Box>
-
-            <Text sx={{ mb: 4, textAlign: 'center', fontSize: 2 }}>
-              Ready to supercharge your analysis?
-              <br />
-              <Link
-                href="https://pro.pol.is/"
-                target="_blank"
-                rel="noopener noreferrer"
-                sx={{ fontWeight: 'bold' }}>
-                Upgrade to a Pro plan to access Polis 2.
-              </Link>
-            </Text>
-
-            <Box sx={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 3 }}>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  onNewClicked()
-                  setInterstitialVisible(false)
-                }}
-                sx={{
-                  cursor: 'pointer'
-                }}>
-                Maybe Later
-              </Button>
-              <Button
-                onClick={() => {
-                  onNewClicked()
-                  setInterstitialVisible(false)
-                }}
-                sx={{
-                  cursor: 'pointer',
-                  bg: 'primary',
-                  '&:hover': {
-                    bg: 'text'
-                  }
-                }}>
-                Create Conversation
-              </Button>
-            </Box>
-          </Box>
-        </Box>
-      )}
-      <Box sx={{ mb: [3, null, 4] }}>
-        <Button onClick={() => setInterstitialVisible(true)}>Create new conversation</Button>
-      </Box>
+    <div className="admin-list">
+      <div className="list-head">
+        <h3 className="list-heading">All Conversations</h3>
+        <button
+          className="admin-button admin-primary"
+          onClick={onNewClick}
+          onKeyDown={onNewKeyDown}>
+          Create new conversation
+        </button>
+      </div>
       {renderSwitcher()}
       {renderAllControls()}
-      <Box>
-        <Box sx={{ mb: [3] }}>
+      <div>
+        <div className="list-state">
           {activeView === 'all'
             ? allLoading
               ? 'Loading conversations...'
@@ -438,112 +349,81 @@ const Conversations = () => {
             : loading
               ? 'Loading conversations...'
               : null}
-        </Box>
-        {err ? <Text>{'Error loading conversations'}</Text> : null}
+        </div>
+        {err ? <p className="admin-error">{'Error loading conversations.'}</p> : null}
         {activeView === 'all' && superAdmin ? (
-          <Box>
+          <div className="list-grid">
             {/* Headers for desktop table view */}
-            <Box
-              sx={{
-                display: ['none', 'grid'],
-                gridTemplateColumns: '3fr 1fr 1fr 1.5fr 1.5fr 2fr 1fr',
-                gap: 3,
-                p: 2,
-                borderBottom: '2px solid',
-                borderColor: 'lightGray',
-                fontWeight: 'bold'
-              }}>
-              <Text>Topic</Text>
-              <Text sx={{ textAlign: 'right' }}>Participants</Text>
-              <Text sx={{ textAlign: 'right' }}>Comments</Text>
-              <Text sx={{ textAlign: 'right' }}>Updated</Text>
-              <Text sx={{ textAlign: 'right' }}>Created</Text>
-              <Text>Owner Email</Text>
-              <Text sx={{ textAlign: 'center' }}>Active</Text>
-            </Box>
+            <div className="list-grid-head">
+              <span>Topic</span>
+              <span className="list-num">Participants</span>
+              <span className="list-num">Comments</span>
+              <span className="list-num">Updated</span>
+              <span className="list-num">Created</span>
+              <span>Owner Email</span>
+              <span className="list-mid">Status</span>
+            </div>
             {/* Conversation list (cards on mobile, rows on desktop) */}
             {(allConversations || []).map((c) => (
-              <Box
+              // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- edge's click-only target, kept as edge's
+              <div
                 key={c.conversation_id}
                 onClick={goToConversation(c.conversation_id)}
-                sx={{
-                  cursor: 'pointer',
-                  p: 3,
-                  border: '1px solid',
-                  borderColor: 'lightGray',
-                  borderRadius: 4,
-                  mb: 3,
-                  '&:hover': { bg: 'lightGray' },
-                  display: ['block', 'grid'],
-                  gap: [2, 3],
-                  gridTemplateColumns: [null, '3fr 1fr 1fr 1.5fr 1.5fr 2fr 1fr'],
-                  alignItems: 'center',
-                  // Reset some card styles for table view
-                  '@media (min-width: 48em)': {
-                    border: 'none',
-                    borderBottom: '1px solid',
-                    borderRadius: 0,
-                    mb: 0,
-                    p: 2
-                  }
-                }}>
-                <Box>
-                  <Text sx={{ display: ['inline', 'none'], fontWeight: 'bold' }}>Topic: </Text>
+                className="list-grid-row">
+                <div className="list-grid-topic">
+                  <span className="list-label">Topic: </span>
                   {c.topic}
-                </Box>
-                <Box sx={{ textAlign: [null, 'right'] }}>
-                  <Text sx={{ display: ['inline', 'none'], fontWeight: 'bold' }}>
-                    Participants:{' '}
-                  </Text>
+                </div>
+                <div className="list-num">
+                  <span className="list-label">Participants: </span>
                   {c.participant_count || 0}
-                </Box>
-                <Box sx={{ textAlign: [null, 'right'] }}>
-                  <Text sx={{ display: ['inline', 'none'], fontWeight: 'bold' }}>Comments: </Text>
+                </div>
+                <div className="list-num">
+                  <span className="list-label">Comments: </span>
                   {c.comment_count || 0}
-                </Box>
-                <Box sx={{ textAlign: [null, 'right'] }}>
-                  <Text sx={{ display: ['inline', 'none'], fontWeight: 'bold' }}>Updated: </Text>
+                </div>
+                <div className="list-num list-faint">
+                  <span className="list-label">Updated: </span>
                   {new Date(c.modified).toLocaleDateString('en-US', {
                     weekday: 'short',
                     year: 'numeric',
                     month: 'short',
                     day: 'numeric'
                   })}
-                </Box>
-                <Box sx={{ textAlign: [null, 'right'] }}>
-                  <Text sx={{ display: ['inline', 'none'], fontWeight: 'bold' }}>Created: </Text>
+                </div>
+                <div className="list-num list-faint">
+                  <span className="list-label">Created: </span>
                   {new Date(c.created).toLocaleDateString('en-US', {
                     weekday: 'short',
                     year: 'numeric',
                     month: 'short',
                     day: 'numeric'
                   })}
-                </Box>
-                <Box>
-                  <Text sx={{ display: ['inline', 'none'], fontWeight: 'bold' }}>Owner: </Text>
+                </div>
+                <div className="list-faint">
+                  <span className="list-label">Owner: </span>
                   {c.owner_email || ''}
-                </Box>
-                <Box sx={{ textAlign: 'center' }}>
-                  <Text sx={{ display: ['inline', 'none'], fontWeight: 'bold' }}>Active: </Text>
-                  {c.is_active ? '✅' : '❌'}
-                </Box>
-              </Box>
+                </div>
+                <div className="list-mid list-faint">{c.is_active ? 'Active' : 'Inactive'}</div>
+              </div>
             ))}
-          </Box>
+          </div>
         ) : conversations ? (
-          conversations.map((c, i) => {
-            return filterCheck(c) ? (
-              <Conversation
-                key={c.conversation_id}
-                c={c}
-                i={i}
-                goToConversation={goToConversation(c.conversation_id)}
-              />
-            ) : null
-          })
+          <div className="list-rows">
+            {conversations.map((c, i) => {
+              return filterCheck(c) ? (
+                <Conversation
+                  key={c.conversation_id}
+                  c={c}
+                  i={i}
+                  goToConversation={goToConversation(c.conversation_id)}
+                />
+              ) : null
+            })}
+          </div>
         ) : null}
-      </Box>
-    </Box>
+      </div>
+    </div>
   )
 }
 

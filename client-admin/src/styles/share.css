@@ -1,0 +1,178 @@
+/* Area 3, Distribute: the link, the embed code and the XID download. Presentation only. */
+.admin-shell .admin-share {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-shell .admin-share .share-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--size-page);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+/* Comment check */
+.admin-shell .admin-share .share-check {
+  margin-top: 18px;
+}
+
+.admin-shell .admin-share .share-notice {
+  padding: 12px 16px;
+  border-left: 3px solid var(--polis);
+  background: var(--pale);
+}
+
+/* Participant link */
+.admin-shell .admin-share .share-link {
+  display: grid;
+  gap: 4px;
+  padding-top: 20px;
+}
+
+.admin-shell .admin-share .share-label {
+  display: block;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.015em;
+}
+
+.admin-shell .admin-share .share-url {
+  color: var(--ink);
+  font-size: var(--size-lead);
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: -0.012em;
+  text-decoration: underline 1px var(--form-border);
+  text-underline-offset: 0.18em;
+}
+
+.admin-shell .admin-share .share-url:hover {
+  text-decoration-color: var(--polis);
+  text-decoration-thickness: 2px;
+}
+
+/* Embed and participant identity */
+.admin-shell .admin-share .share-group,
+.admin-shell .admin-share .share-xids {
+  margin-top: 44px;
+}
+
+.admin-shell .admin-share .share-heading,
+.admin-shell .admin-share .share-xid-heading {
+  margin: 0 0 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ink);
+  color: var(--ink);
+  font-size: var(--size-heading);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+}
+
+.admin-shell .admin-share .share-xid-docs {
+  margin-top: 36px;
+}
+
+.admin-shell .admin-share .share-text,
+.admin-shell .admin-share .share-embedded {
+  display: block;
+  max-width: 66ch;
+  color: var(--muted);
+}
+
+.admin-shell .admin-share .share-embedded {
+  margin-top: 8px;
+}
+
+.admin-shell .admin-share .share-code pre {
+  min-width: 0;
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 1.5;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+
+.admin-shell .admin-share .share-status {
+  display: block;
+  margin-top: 16px;
+}
+
+.admin-shell .admin-share .share-download {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+
+/* The label and the file name each stay whole; the file name takes a second line when both do not fit. */
+.admin-shell .admin-share .share-download .admin-button {
+  flex-wrap: wrap;
+  overflow-wrap: normal;
+}
+
+.admin-shell .admin-share .share-command {
+  display: block;
+  margin-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 1.5;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+
+.admin-shell .admin-share .share-docs {
+  max-width: 68ch;
+  margin: 0;
+  padding-left: 24px;
+  color: var(--muted);
+}
+
+.admin-shell .admin-share .share-docs li + li,
+.admin-shell .admin-share .share-docs li > ul {
+  margin-top: 8px;
+}
+
+.admin-shell .admin-share .share-docs code {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+}
+
+/* The example attribute wraps inside the column, breaking within the token when it is
+   longer than the line. */
+.admin-shell .admin-share .share-inline {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
+}
+
+.admin-shell .admin-share .share-inline code {
+  white-space: normal;
+  word-break: break-all;
+}
+
+@media (max-width: 580px) {
+  .admin-shell .admin-share .share-group,
+  .admin-shell .admin-share .share-xids {
+    margin-top: 34px;
+  }
+}

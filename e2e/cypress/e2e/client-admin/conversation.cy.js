@@ -65,10 +65,6 @@ describe('Client Admin: Conversation Management', () => {
         .contains(/create new conversation/i)
         .click()
 
-      cy.get('button')
-        .contains(/create conversation/i)
-        .click()
-
       // Should navigate to conversation creation/config page
       cy.url().should('match', /\/m\/[a-zA-Z0-9]+$/)
 
@@ -94,10 +90,6 @@ describe('Client Admin: Conversation Management', () => {
       cy.visit('/')
       cy.get('button')
         .contains(/create new conversation/i)
-        .click()
-
-      cy.get('button')
-        .contains(/create conversation/i)
         .click()
 
       // Wait for navigation and get conversation ID
@@ -270,7 +262,7 @@ describe('Client Admin: Conversation Management', () => {
       cy.get('h3').should('contain.text', 'Distribute')
 
       // Should see sharing URL
-      cy.contains('Share').should('exist')
+      cy.contains('Participant link').should('exist')
 
       const { host: polisHost } = getPolisURL()
 
@@ -354,10 +346,6 @@ describe('Client Admin: Conversation Management', () => {
       cy.visit('/')
       cy.get('button')
         .contains(/create new conversation/i)
-        .click()
-
-      cy.get('button')
-        .contains(/create conversation/i)
         .click()
 
       cy.url().should('match', /\/m\/[a-zA-Z0-9]+$/)

@@ -73,7 +73,7 @@ describe('Reports - Admin Interface', () => {
       })
 
       // Verify the create button exists
-      cy.get('button').contains('Create report url').should('be.visible')
+      cy.get('button').contains('Create report link').should('be.visible')
     })
 
     it('should create a new report', () => {
@@ -82,7 +82,7 @@ describe('Reports - Admin Interface', () => {
       cy.intercept('GET', '/api/v3/reports*').as('getReports')
 
       // Click create report button
-      cy.get('button').contains('Create report url').click()
+      cy.get('button').contains('Create report link').click()
 
       // Wait for the API calls
       cy.wait('@createReport').then((interception) => {
@@ -110,11 +110,11 @@ describe('Reports - Admin Interface', () => {
       cy.intercept('GET', '/api/v3/reports*').as('getReports')
 
       // Create multiple reports
-      cy.get('button').contains('Create report url').click()
+      cy.get('button').contains('Create report link').click()
       cy.wait('@createReport')
       cy.wait('@getReports')
 
-      cy.get('button').contains('Create report url').click()
+      cy.get('button').contains('Create report link').click()
       cy.wait('@createReport')
       cy.wait('@getReports')
 
@@ -130,7 +130,7 @@ describe('Reports - Admin Interface', () => {
       // Create a report if none exist
       cy.get('body').then(($body) => {
         if ($body.find('[data-testid="report-list-item"]').length === 0) {
-          cy.get('button').contains('Create report url').click()
+          cy.get('button').contains('Create report link').click()
           cy.wait('@createReport')
           cy.wait('@getReports')
         }
@@ -178,7 +178,7 @@ describe('Reports - Admin Interface', () => {
       }).as('createReportError')
 
       // Try to create report
-      cy.get('button').contains('Create report url').click()
+      cy.get('button').contains('Create report link').click()
 
       // Wait for error response
       cy.wait('@createReportError')
@@ -193,7 +193,7 @@ describe('Reports - Admin Interface', () => {
       cy.intercept('GET', '/api/v3/reports*').as('getReports')
 
       // Create a new report
-      cy.get('button').contains('Create report url').click()
+      cy.get('button').contains('Create report link').click()
 
       // Verify that reports list is refreshed
       cy.wait('@getReports')

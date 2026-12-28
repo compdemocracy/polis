@@ -83,7 +83,7 @@ describe('ModerateCommentsSeed', () => {
     it('renders CSV upload section', () => {
       renderWithProviders(<ModerateCommentsSeed {...defaultProps} />)
       expect(screen.getByText('Upload a CSV of seed comments')).toBeInTheDocument()
-      expect(screen.getByText(/CSV Format:/)).toBeInTheDocument()
+      expect(screen.getByText(/CSV format/)).toBeInTheDocument()
     })
 
     it('renders CSV format example', () => {

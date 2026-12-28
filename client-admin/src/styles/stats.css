@@ -1,0 +1,88 @@
+/* Area 4, Monitor: the totals and the two charts. */
+.admin-stats {
+  container: admin-stats / inline-size;
+  min-width: 0;
+}
+
+.admin-stats .admin-title h3 {
+  color: var(--ink);
+  font-size: var(--size-page);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+.admin-stats.stats-loading {
+  margin-top: 24px;
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+.admin-stats .stats-numbers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 7%;
+  margin: 24px 0 0;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--rule);
+}
+
+/* The number is drawn after its label, at the right; the page reads the number first, as before. */
+.admin-stats .stats-number {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.admin-stats .stats-number-label {
+  order: 1;
+  font-size: var(--size-body);
+  line-height: 1.45;
+}
+
+.admin-stats .stats-number-datum {
+  order: 2;
+  color: var(--ink);
+  font-size: var(--size-lead);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  text-align: right;
+}
+
+.admin-stats .stats-chart {
+  min-width: 0;
+  margin: 32px 0 0;
+}
+
+.admin-stats .stats-chart-title {
+  margin: 0 0 12px;
+  color: var(--ink);
+  font-size: var(--size-heading);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+}
+
+.admin-stats .stats-chart-plot {
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.admin-stats .stats-chart-plot svg {
+  display: block;
+}
+
+@container admin-stats (min-width: 620px) {
+  /* Voting totals fill the first column, commenting totals the second. */
+  .admin-stats .stats-numbers {
+    grid-template-rows: repeat(3, auto);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-flow: column;
+  }
+
+  .admin-stats .stats-chart {
+    margin-top: 40px;
+  }
+}

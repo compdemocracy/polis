@@ -12,6 +12,7 @@ import {
   POLIS2_YES,
   usePolis2Access
 } from '../../../util/polis2Access'
+import { POLIS2_SIGNUP_PATH, polis2Signup } from '../../../util/polis2Signup'
 import { useConversationData } from '../../../util/conversation_data'
 import ProximityVisualization from './ProximityVisualization'
 import TopicDetail from './TopicDetail'
@@ -100,10 +101,11 @@ const TopicModeration = () => {
       {polis2Access === POLIS2_NO && (
         <>
           <h3>Topic moderation is not enabled for this conversation.</h3>
-          <p>
-            This is a Pro feature. See <a href="https://pro.pol.is/">pro.pol.is</a> for more
-            information.
-          </p>
+          {polis2Signup() && (
+            <p>
+              <Link to={POLIS2_SIGNUP_PATH}>Polis 2</Link>
+            </p>
+          )}
         </>
       )}
       {polis2Access === POLIS2_UNKNOWN && <p>{POLIS2_UNKNOWN_TEXT}</p>}

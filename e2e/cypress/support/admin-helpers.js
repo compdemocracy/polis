@@ -92,7 +92,7 @@ export function verifyAdminInterfaceElements(section = 'configure') {
       break
 
     case 'distribute':
-      cy.get('body').should('contain.text', 'Share')
+      cy.get('body').should('contain.text', 'Participant link')
       cy.get('body').should('contain.text', 'Embed')
       cy.get('body').should('contain.text', 'XID')
       break

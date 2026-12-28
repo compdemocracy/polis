@@ -1,0 +1,201 @@
+/* Area 3, Configure: the settings page. Presentation only: no rule here makes text a target of a control, hides an edge control or changes a word. */
+.admin-shell .admin-config {
+  min-width: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.admin-shell .admin-config .config-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--size-page);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+.admin-shell .config-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  max-width: 100%;
+}
+
+/* A setting: the explanation, then the checkbox drawn at the end of the row. Only the checkbox is a target. */
+.admin-shell .config-setting {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  min-width: 0;
+  padding-block: 18px;
+  color: var(--ink);
+}
+
+.admin-shell .config-setting + .config-setting,
+.admin-shell .config-important + .config-setting {
+  border-top: 1px solid var(--rule);
+}
+
+.admin-shell .admin-config > .config-setting {
+  border-bottom: 1px solid var(--rule);
+}
+
+.admin-shell .config-setting-control {
+  order: 2;
+  flex: 0 0 auto;
+  line-height: 0;
+}
+
+.admin-shell .config-setting-copy {
+  order: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 64ch;
+  overflow-wrap: anywhere;
+}
+
+.admin-shell .config-setting-note {
+  display: block;
+  color: var(--ink);
+  font-size: var(--size-body);
+  line-height: 1.5;
+}
+
+/* A native checkbox drawn as a switch; the knob is a background, not generated content. */
+.admin-shell .config-switch {
+  appearance: none;
+  box-sizing: border-box;
+  display: block;
+  width: 44px;
+  height: 26px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--form-border);
+  border-radius: 13px;
+  background: radial-gradient(circle at 12px 50%, var(--muted) 0 8px, transparent 8.5px)
+    var(--ground);
+  cursor: pointer;
+}
+
+.admin-shell .config-switch:checked {
+  border-color: var(--ink);
+  background: radial-gradient(
+      circle at calc(100% - 12px) 50%,
+      var(--ground) 0 8px,
+      transparent 8.5px
+    )
+    var(--polis);
+}
+
+.admin-shell .config-switch:hover {
+  outline: 1px solid var(--ink);
+  outline-offset: 1px;
+}
+
+.admin-shell .config-switch:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+/* System colours replace the drawn switch, so show the platform checkbox. */
+@media (forced-colors: active) {
+  .admin-shell .config-switch {
+    appearance: auto;
+    width: auto;
+    height: auto;
+    background: none;
+  }
+}
+
+.admin-shell .config-field {
+  min-width: 0;
+  margin-top: 22px;
+}
+
+.admin-shell .config-label {
+  display: block;
+  margin-bottom: 7px;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: -0.015em;
+}
+
+/* Edge's sizes: a single-line topic and a description of fixed height that does not resize. */
+.admin-shell .config-field .admin-input {
+  display: block;
+  width: 100%;
+  padding: 11px 13px;
+  line-height: 1.5;
+}
+
+.admin-shell .config-field .config-topic {
+  font-size: 18px;
+  line-height: 1.45;
+}
+
+.admin-shell .config-field .config-description {
+  height: 7em;
+  font-size: 17px;
+  resize: none;
+}
+
+.admin-shell .config-group {
+  min-width: 0;
+  margin-top: 44px;
+}
+
+.admin-shell .config-heading {
+  margin: 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ink);
+  color: var(--ink);
+  font-size: var(--size-heading);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+}
+
+.admin-shell .config-seeds {
+  min-width: 0;
+  margin-top: 18px;
+}
+
+.admin-shell .admin-config .config-important {
+  display: block;
+  padding-block: 18px;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+@media (max-width: 740px) {
+  .admin-shell .config-setting {
+    gap: 14px;
+    padding-block: 15px;
+  }
+
+  .admin-shell .config-label {
+    font-size: var(--size-body);
+  }
+
+  .admin-shell .config-field {
+    margin-top: 18px;
+  }
+
+  .admin-shell .config-field .config-topic,
+  .admin-shell .config-field .config-description {
+    font-size: var(--size-body);
+  }
+
+  .admin-shell .config-group {
+    margin-top: 34px;
+  }
+
+  .admin-shell .admin-config .config-important {
+    padding-block: 15px;
+  }
+}

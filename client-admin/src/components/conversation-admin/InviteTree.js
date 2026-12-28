@@ -1,4 +1,3 @@
-import { Heading, Box, Text, Button } from 'theme-ui'
 import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router'
 
@@ -80,124 +79,118 @@ const InviteTree = () => {
   }
 
   return (
-    <Box>
-      <Heading
-        as="h3"
-        sx={{
-          fontSize: [3, null, 4],
-          lineHeight: 'body',
-          mb: [3, null, 4]
-        }}>
-        Invite Tree
-      </Heading>
+    <div className="admin-tree">
+      <div className="admin-title">
+        <h3>Invite Tree</h3>
+      </div>
 
       {!enabled ? (
-        <Text>
-          Invite Tree is not enabled. To use this feature, enable Invite Tree in the Conversation
-          Configure options.
-        </Text>
+        <p className="tree-lead tree-off">
+          Invite Tree is off. Turn it on in Configure to invite people in waves.
+        </p>
       ) : (
         <>
-          <Box sx={{ mb: [3] }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
-              This conversation is invite only. Participants must enter a valid invite code to vote
-              or comment.
-            </Text>
-          </Box>
+          <p className="tree-lead">
+            This conversation is invite only. Participants must enter a valid invite code to vote or
+            comment.
+          </p>
 
-          <Heading
-            as="h6"
-            sx={{
-              fontSize: [1, null, 2],
-              lineHeight: 'body',
-              my: [3, null, 3]
-            }}>
-            Waves
-          </Heading>
-          {loading ? (
-            <Spinner />
-          ) : error ? (
-            <Text sx={{ color: 'error' }}>{String(error)}</Text>
-          ) : hasWaves ? (
-            <Box as="ul" sx={{ pl: [3], mb: [3] }}>
-              {waves.map((w) => (
-                <li key={w.id}>
-                  <Text>
-                    Wave {w.wave} (parent {w.parent_wave || 0}) — ipu {w.invites_per_user || 0},
-                    owner {w.owner_invites || 0}, size {w.size || 0}
-                  </Text>
-                </li>
-              ))}
-            </Box>
-          ) : (
-            <Text>No waves yet. Create the initial wave below.</Text>
-          )}
+          <div className="tree-section">
+            <h6>Waves</h6>
+            {loading ? (
+              <Spinner />
+            ) : error ? (
+              <p className="admin-error">{String(error)}</p>
+            ) : hasWaves ? (
+              <table className="tree-waves">
+                <thead>
+                  <tr>
+                    <th>Wave</th>
+                    <th>Parent</th>
+                    <th>Per person</th>
+                    <th>Owner invites</th>
+                    <th>Capacity</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {waves.map((w) => (
+                    <tr key={w.id}>
+                      <td>{w.wave}</td>
+                      <td>{w.parent_wave || 0}</td>
+                      <td>{w.invites_per_user || 0}</td>
+                      <td>{w.owner_invites || 0}</td>
+                      <td>{w.size || 0}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <p className="admin-note">No waves yet. Create the initial wave below.</p>
+            )}
+          </div>
 
-          <Heading
-            as="h6"
-            sx={{
-              fontSize: [1, null, 2],
-              lineHeight: 'body',
-              my: [3, null, 3]
-            }}>
-            Create Next Wave
-          </Heading>
+          <div className="tree-section">
+            <h6>Create Next Wave</h6>
 
-          <Box sx={{ mb: [3] }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
-              Invites per user (granted to each participant in the parent wave)
-            </Text>
-            <input
-              type="number"
-              min={0}
-              max={1000}
-              value={invitesPerUser}
-              onChange={(e) => setInvitesPerUser(e.target.value)}
-            />
-          </Box>
+            <div className="tree-fields">
+              <div className="tree-field">
+                <span className="tree-caption">Invites per person</span>
+                <input
+                  className="admin-input"
+                  type="number"
+                  min={0}
+                  max={1000}
+                  value={invitesPerUser}
+                  onChange={(e) => setInvitesPerUser(e.target.value)}
+                />
+              </div>
 
-          <Box sx={{ mb: [3] }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
-              Owner invites (additional invites for you to distribute this wave)
-            </Text>
-            <input
-              type="number"
-              min={0}
-              max={1000}
-              value={ownerInvites}
-              onChange={(e) => setOwnerInvites(e.target.value)}
-            />
-          </Box>
+              <div className="tree-field">
+                <span className="tree-caption">Owner invites</span>
+                <input
+                  className="admin-input"
+                  type="number"
+                  min={0}
+                  max={1000}
+                  value={ownerInvites}
+                  onChange={(e) => setOwnerInvites(e.target.value)}
+                />
+              </div>
 
-          <Box sx={{ mb: [3] }}>
-            <Text sx={{ display: 'block', mb: [2] }}>
-              Parent wave (optional override). Default is latest existing wave; use 0 for root.
-            </Text>
-            <select
-              value={parentWaveOverride}
-              onChange={(e) => setParentWaveOverride(e.target.value)}>
-              <option value="">Latest (default)</option>
-              <option value="0">Root (0)</option>
-              {waves.map((w) => (
-                <option key={w.id} value={w.wave}>{`Wave ${w.wave}`}</option>
-              ))}
-            </select>
-          </Box>
+              <div className="tree-field tree-field-parent">
+                <span className="tree-caption">Parent wave</span>
+                <select
+                  className="admin-input"
+                  value={parentWaveOverride}
+                  onChange={(e) => setParentWaveOverride(e.target.value)}>
+                  <option value="">Latest (default)</option>
+                  <option value="0">Root (0)</option>
+                  {waves.map((w) => (
+                    <option key={w.id} value={w.wave}>{`Wave ${w.wave}`}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
 
-          <Box sx={{ mb: [3], mt: [3] }}>
-            <Button sx={{ mt: [2] }} onClick={handleCreateWave} disabled={!canCreate || creating}>
-              {creating ? 'Creating…' : 'Create Wave'}
-            </Button>
-          </Box>
+            <div className="tree-submit">
+              <button
+                className="admin-button admin-primary"
+                onClick={handleCreateWave}
+                disabled={!canCreate || creating}>
+                {creating ? 'Creating…' : 'Create wave'}
+              </button>
+            </div>
 
-          {createdSummary ? (
-            <Text>
-              Created wave {createdSummary.wave}. Invites created: {createdSummary.invites_created}
-            </Text>
-          ) : null}
+            {createdSummary ? (
+              <p className="tree-feedback">
+                Created wave {createdSummary.wave} with {createdSummary.invites_created}{' '}
+                {createdSummary.invites_created === 1 ? 'invite' : 'invites'}.
+              </p>
+            ) : null}
+          </div>
         </>
       )}
-    </Box>
+    </div>
   )
 }
 

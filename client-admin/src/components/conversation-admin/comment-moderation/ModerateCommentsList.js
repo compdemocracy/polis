@@ -77,13 +77,17 @@ const ModerateCommentsList = ({
   return (
     <div data-testid={testId}>
       {pagination && (
-        <Pagination pagination={pagination} onPageChange={onPageChange} loading={loading} />
+        <div className="mod-pager">
+          <Pagination pagination={pagination} onPageChange={onPageChange} loading={loading} />
+        </div>
       )}
-      <div>
+      <div className="mod-list">
         {comments !== null && Array.isArray(comments) ? createCommentMarkup() : loadingText}
       </div>
       {pagination && (
-        <Pagination pagination={pagination} onPageChange={onPageChange} loading={loading} />
+        <div className="mod-pager">
+          <Pagination pagination={pagination} onPageChange={onPageChange} loading={loading} />
+        </div>
       )}
     </div>
   )

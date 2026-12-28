@@ -62,8 +62,8 @@ describe('Client Admin: Share/Distribute', () => {
       // Should have "Distribute" heading (as h3)
       cy.get('h3').should('contain.text', 'Distribute')
 
-      // Should have "Share" section label
-      cy.get('body').should('contain.text', 'Share')
+      // Should have "Participant link" section label
+      cy.get('body').should('contain.text', 'Participant link')
 
       // Should have "Embed" section label
       cy.get('body').should('contain.text', 'Embed')
@@ -180,7 +180,7 @@ describe('Client Admin: Share/Distribute', () => {
 
       // Should still show the main distribute content
       cy.get('h3').should('contain.text', 'Distribute')
-      cy.get('body').should('contain.text', 'Share')
+      cy.get('body').should('contain.text', 'Participant link')
       cy.get('body').should('contain.text', 'Embed')
 
       cy.log('✅ No warning shown for conversation with comments')

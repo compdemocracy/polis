@@ -74,7 +74,7 @@ describe('InviteTree', () => {
     it('shows disabled message', () => {
       renderWithProviders(<InviteTree />)
       expect(
-        screen.getByText(/Invite Tree is not enabled. To use this feature, enable Invite Tree/)
+        screen.getByText(/Invite Tree is off. Turn it on in Configure to invite people in waves./)
       ).toBeInTheDocument()
     })
 
@@ -160,9 +160,13 @@ describe('InviteTree', () => {
       const store = createMockStore({ treevite_enabled: true })
       renderWithProviders(<InviteTree />, { store })
 
+      // Each wave is a row of the waves table: wave, then parent.
       await waitFor(() => {
-        expect(screen.getByText(/Wave 1 \(parent 0\)/)).toBeInTheDocument()
-        expect(screen.getByText(/Wave 2 \(parent 1\)/)).toBeInTheDocument()
+        const rows = screen.getAllByRole('row').slice(1)
+        expect(rows.map((row) => [row.cells[0].textContent, row.cells[1].textContent])).toEqual([
+          ['1', '0'],
+          ['2', '1']
+        ])
       })
     })
 
@@ -186,9 +190,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          expect(
-            screen.getByText(/Invites per user \(granted to each participant/)
-          ).toBeInTheDocument()
+          expect(screen.getByText('Invites per person')).toBeInTheDocument()
         })
       })
 
@@ -197,7 +199,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          expect(screen.getByText(/Owner invites \(additional invites for you/)).toBeInTheDocument()
+          expect(screen.getByText('Owner invites')).toBeInTheDocument()
         })
       })
 
@@ -206,7 +208,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          expect(screen.getByText(/Parent wave \(optional override\)/)).toBeInTheDocument()
+          expect(screen.getByText('Parent wave')).toBeInTheDocument()
         })
       })
 
@@ -237,7 +239,7 @@ describe('InviteTree', () => {
         renderWithProviders(<InviteTree />, { store })
 
         await waitFor(() => {
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: /Create wave/ })
           expect(button).toBeDisabled()
         })
       })
@@ -250,7 +252,7 @@ describe('InviteTree', () => {
           const input = screen.getAllByRole('spinbutton')[0]
           fireEvent.change(input, { target: { value: '5' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: /Create wave/ })
           expect(button).not.toBeDisabled()
         })
       })
@@ -263,7 +265,7 @@ describe('InviteTree', () => {
           const input = screen.getAllByRole('spinbutton')[1]
           fireEvent.change(input, { target: { value: '10' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: /Create wave/ })
           expect(button).not.toBeDisabled()
         })
       })
@@ -279,7 +281,7 @@ describe('InviteTree', () => {
           fireEvent.change(ipuInput, { target: { value: '5' } })
           fireEvent.change(ownerInput, { target: { value: '10' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: /Create wave/ })
           fireEvent.click(button)
         })
 
@@ -306,7 +308,7 @@ describe('InviteTree', () => {
           const select = screen.getByRole('combobox')
           fireEvent.change(select, { target: { value: '0' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: /Create wave/ })
           fireEvent.click(button)
         })
 
@@ -331,7 +333,7 @@ describe('InviteTree', () => {
           const input = screen.getAllByRole('spinbutton')[0]
           fireEvent.change(input, { target: { value: '5' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: /Create wave/ })
           fireEvent.click(button)
         })
 
@@ -351,12 +353,12 @@ describe('InviteTree', () => {
           const input = screen.getAllByRole('spinbutton')[0]
           fireEvent.change(input, { target: { value: '5' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: /Create wave/ })
           fireEvent.click(button)
         })
 
         await waitFor(() => {
-          expect(screen.getByText(/Created wave 2. Invites created: 25/)).toBeInTheDocument()
+          expect(screen.getByText(/Created wave 2 with 25 invites\./)).toBeInTheDocument()
         })
       })
 
@@ -391,7 +393,7 @@ describe('InviteTree', () => {
         const input = screen.getAllByRole('spinbutton')[0]
         fireEvent.change(input, { target: { value: '5' } })
 
-        const button = screen.getByRole('button', { name: /Create Wave/ })
+        const button = screen.getByRole('button', { name: /Create wave/ })
         fireEvent.click(button)
 
         // Wait for wave creation to complete
@@ -404,7 +406,10 @@ describe('InviteTree', () => {
 
         // Wait for reload after creation by checking that the wave now appears in the list
         await waitFor(() => {
-          expect(screen.getByText(/Wave 1 \(parent 0\)/)).toBeInTheDocument()
+          const rows = screen.getAllByRole('row').slice(1)
+          expect(rows.map((row) => [row.cells[0].textContent, row.cells[1].textContent])).toEqual([
+            ['1', '0']
+          ])
         })
 
         // Verify that polisGet was called at least once more after the initial load
@@ -421,7 +426,7 @@ describe('InviteTree', () => {
           const input = screen.getAllByRole('spinbutton')[0]
           fireEvent.change(input, { target: { value: '5' } })
 
-          const button = screen.getByRole('button', { name: /Create Wave/ })
+          const button = screen.getByRole('button', { name: /Create wave/ })
           fireEvent.click(button)
         })
 

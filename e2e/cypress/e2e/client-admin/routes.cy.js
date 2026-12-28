@@ -133,7 +133,7 @@ describe('Client Admin: Routes', () => {
 
       // Should see distribute/share interface
       cy.get('h1, h2, h3').should('contain.text', 'Distribute')
-      cy.get('body').should('contain.text', 'Share')
+      cy.get('body').should('contain.text', 'Participant link')
 
       cy.log(`✅ Distribute page accessible at /m/${testConversationId}/share`)
     })

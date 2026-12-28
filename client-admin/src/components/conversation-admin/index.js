@@ -1,6 +1,5 @@
 // Copyright (C) 2012-present, The Authors. This program is free software: you can redistribute it and/or  modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details. You should have received a copy of the GNU Affero General Public License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { Flex, Box } from 'theme-ui'
 import { Routes, Route, Link, useParams, useLocation } from 'react-router'
 import { useAuth } from 'react-oidc-context'
 import { useEffect, useState } from 'react'
@@ -61,7 +60,11 @@ const ConversationAdmin = () => {
   const renderContent = () => {
     switch (permissionState) {
       case 'CHECKING':
-        return <Spinner />
+        return (
+          <div className="nav-checking">
+            <Spinner />
+          </div>
+        )
       case 'DENIED':
         return <NoPermission />
       case 'PERMITTED':
@@ -96,147 +99,98 @@ const ConversationAdmin = () => {
   }
 
   return (
-    <Flex
-      sx={{
-        flexDirection: ['column', 'column', 'row'], // Column on mobile/tablet/iPad, row on desktop
-        width: '100%',
-        maxWidth: '100vw',
-        overflowX: 'hidden'
-      }}>
-      {/* Conversation Navigation - horizontal on mobile/tablet/iPad, sidebar on large desktop */}
-      <Box
-        sx={{
-          py: [2, 2, 4],
-          px: [2, 3, 4],
-          flex: '0 0 auto',
-          width: ['100%', '100%', 'auto'],
-          borderBottom: ['2px solid', '2px solid', 'none'],
-          borderBottomColor: ['secondary', 'secondary', 'transparent'],
-          display: 'flex',
-          flexDirection: ['row', 'row', 'column'],
-          columnGap: [2, 3, 0],
-          rowGap: [2, 2, 0],
-          flexWrap: ['wrap', 'wrap', 'nowrap'],
-          justifyContent: ['flex-start', 'flex-start', 'flex-start'],
-          overflowX: ['auto', 'auto', 'visible'],
-          minWidth: 0
-        }}>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link sx={{ variant: 'links.nav' }} to={`/`}>
-            All
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link sx={{ variant: url ? 'links.nav' : 'links.activeNav' }} to={baseUrl}>
-            Configure
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'share' ? 'links.activeNav' : 'links.nav'
-            }}
-            to={`${baseUrl}/share`}>
-            Distribute
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'comments' ? 'links.activeNav' : 'links.nav'
-            }}
-            data-testid="moderate-comments"
-            to={`${baseUrl}/comments`}>
-            Moderate
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'stats' ? 'links.activeNav' : 'links.nav'
-            }}
-            to={`${baseUrl}/stats`}>
-            Monitor
-          </Link>
-        </Box>
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'reports' ? 'links.activeNav' : 'links.nav'
-            }}
-            to={`${baseUrl}/reports`}>
-            Reports
-          </Link>
-        </Box>
-        {/* <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'topics' ? 'links.activeNav' : 'links.nav'
-            }}
-            data-test-id="moderate-topics"
-            to={`${baseUrl}/topics`}>
-            Topic Mod
-          </Link>
-        </Box> */}
-        <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-          <Link
-            sx={{
-              variant: url === 'invite-tree' ? 'links.activeNav' : 'links.nav'
-            }}
-            to={`${baseUrl}/invite-tree`}>
-            Invite Tree
-          </Link>
-        </Box>
-        {conversationData?.treevite_enabled && (
-          <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-            <Link
-              sx={{
-                variant: url === 'invite-codes' ? 'links.activeNav' : 'links.nav'
-              }}
-              to={`${baseUrl}/invite-codes`}>
-              Invite Codes
-            </Link>
-          </Box>
-        )}
-        {polis2Access === POLIS2_YES && (
-          <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-            <Link
-              sx={{
-                variant: url === 'participants' ? 'links.activeNav' : 'links.nav'
-              }}
-              to={`${baseUrl}/participants`}>
-              Participants
-            </Link>
-          </Box>
-        )}
-        {polis2Access === POLIS2_YES && (
-          <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
-            <Link
-              sx={{
-                variant: url === 'import' ? 'links.activeNav' : 'links.nav'
-              }}
-              to={`${baseUrl}/import`}>
-              Import
-            </Link>
-          </Box>
-        )}
-      </Box>
+    <div className="admin-width nav-layout">
+      {/* Conversation Navigation */}
+      <div className="nav-side">
+        <nav className="admin-nav" aria-label="Conversation">
+          <div className="nav-list">
+            <div className="nav-item">
+              <Link className="nav-link" to={`/`}>
+                All
+              </Link>
+            </div>
+            <div className="nav-item">
+              <Link className={url ? 'nav-link' : 'nav-link nav-link-current'} to={baseUrl}>
+                Configure
+              </Link>
+            </div>
+            <div className="nav-item">
+              <Link
+                className={url === 'share' ? 'nav-link nav-link-current' : 'nav-link'}
+                to={`${baseUrl}/share`}>
+                Distribute
+              </Link>
+            </div>
+            <div className="nav-item">
+              <Link
+                className={url === 'comments' ? 'nav-link nav-link-current' : 'nav-link'}
+                data-testid="moderate-comments"
+                to={`${baseUrl}/comments`}>
+                Moderate
+              </Link>
+            </div>
+            <div className="nav-item">
+              <Link
+                className={url === 'stats' ? 'nav-link nav-link-current' : 'nav-link'}
+                to={`${baseUrl}/stats`}>
+                Monitor
+              </Link>
+            </div>
+            <div className="nav-item">
+              <Link
+                className={url === 'reports' ? 'nav-link nav-link-current' : 'nav-link'}
+                to={`${baseUrl}/reports`}>
+                Reports
+              </Link>
+            </div>
+            {/* <div className="nav-item">
+              <Link
+                className={url === 'topics' ? 'nav-link nav-link-current' : 'nav-link'}
+                data-test-id="moderate-topics"
+                to={`${baseUrl}/topics`}>
+                Topic Mod
+              </Link>
+            </div> */}
+            <div className="nav-item">
+              <Link
+                className={url === 'invite-tree' ? 'nav-link nav-link-current' : 'nav-link'}
+                to={`${baseUrl}/invite-tree`}>
+                Invite Tree
+              </Link>
+            </div>
+            {conversationData?.treevite_enabled && (
+              <div className="nav-item">
+                <Link
+                  className={url === 'invite-codes' ? 'nav-link nav-link-current' : 'nav-link'}
+                  to={`${baseUrl}/invite-codes`}>
+                  Invite Codes
+                </Link>
+              </div>
+            )}
+            {polis2Access === POLIS2_YES && (
+              <div className="nav-item">
+                <Link
+                  className={url === 'participants' ? 'nav-link nav-link-current' : 'nav-link'}
+                  to={`${baseUrl}/participants`}>
+                  Participants
+                </Link>
+              </div>
+            )}
+            {polis2Access === POLIS2_YES && (
+              <div className="nav-item">
+                <Link
+                  className={url === 'import' ? 'nav-link nav-link-current' : 'nav-link'}
+                  to={`${baseUrl}/import`}>
+                  Import
+                </Link>
+              </div>
+            )}
+          </div>
+        </nav>
+      </div>
       {/* Content Area */}
-      <Box
-        sx={{
-          p: [2, 3, 4],
-          flex: '1 1 auto',
-          maxWidth: ['100%', '100%', '60em'],
-          width: '100%',
-          minWidth: 0,
-          mx: [0, 0, 4],
-          overflowX: 'auto', // Allow horizontal scroll if content needs it
-          wordWrap: 'break-word',
-          overflowWrap: 'break-word'
-        }}>
-        {renderContent()}
-      </Box>
-    </Flex>
+      <div className="nav-main">{renderContent()}</div>
+    </div>
   )
 }
 

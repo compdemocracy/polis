@@ -22,6 +22,7 @@ import {
   usePolis2Access
 } from './polis2Access'
 import TopicModeration from '../components/conversation-admin/topic-moderation'
+import polis2SignupStrings from '../strings/polis2Signup'
 import theme from '../theme'
 
 jest.mock('./net', () => ({
@@ -301,9 +302,19 @@ describe('Polis2AccessProvider', () => {
 
 describe('topic moderation follows the server answer', () => {
   let originalFetch
+  // The sign-up screen is on in these tests unless one turns it off, so the
+  // link's absence below is not merely the screen being off.
+  const signupLink = () => screen.queryByRole('link', { name: 'Polis 2' })
+  const savedAddress = process.env.POLIS2_SIGNUP_URL
+  const setSignup = (address, body, link) => {
+    if (address === undefined) delete process.env.POLIS2_SIGNUP_URL
+    else process.env.POLIS2_SIGNUP_URL = address
+    Object.assign(polis2SignupStrings, { body, link })
+  }
 
   beforeEach(() => {
     jest.clearAllMocks()
+    setSignup('https://example.invalid/made-up-form', 'Made-up body', 'Made-up link words')
     originalFetch = global.fetch
     PolisNet.getAccessTokenSilentlySPA.mockResolvedValue(MADE_UP_TOKEN)
     jest.spyOn(conversationDataUtils, 'useConversationData').mockReturnValue({
@@ -315,6 +326,7 @@ describe('topic moderation follows the server answer', () => {
   afterEach(() => {
     global.fetch = originalFetch
     jest.restoreAllMocks()
+    setSignup(savedAddress, '', '')
   })
 
   const renderTopics = () => {
@@ -336,7 +348,7 @@ describe('topic moderation follows the server answer', () => {
     expect(screen.queryByText('Proximity Map')).not.toBeInTheDocument()
     expect(screen.queryByText('Statistics')).not.toBeInTheDocument()
     expect(screen.queryByTestId('topic-tree')).not.toBeInTheDocument()
-    expect(screen.queryByText(/This is a Pro feature/)).not.toBeInTheDocument()
+    expect(signupLink()).not.toBeInTheDocument()
     expect(
       screen.queryByText('Topic moderation is not enabled for this conversation.')
     ).not.toBeInTheDocument()
@@ -358,33 +370,47 @@ describe('topic moderation follows the server answer', () => {
     expect(screen.getByText('Proximity Map')).toBeInTheDocument()
     expect(screen.getByText('Statistics')).toBeInTheDocument()
     expect(screen.getByTestId('topic-tree')).toBeInTheDocument()
-    expect(screen.queryByText(/This is a Pro feature/)).not.toBeInTheDocument()
+    expect(signupLink()).not.toBeInTheDocument()
     expect(screen.queryByText(POLIS2_UNKNOWN_TEXT)).not.toBeInTheDocument()
   })
 
-  it("shows the Pro notice, unchanged, on 'no'", async () => {
+  it("shows the heading and the link to the Polis 2 sign-up screen on 'no'", async () => {
     const { fetchMock, calls } = renderTopics()
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     await act(async () => calls[0].resolve(jsonResponse(200, { delphi_entitled: false })))
     expect(
       screen.getByText('Topic moderation is not enabled for this conversation.')
     ).toBeInTheDocument()
-    expect(screen.getByText(/This is a Pro feature/)).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'pro.pol.is' })).toHaveAttribute(
-      'href',
-      'https://pro.pol.is/'
-    )
+    expect(signupLink()).toHaveAttribute('href', '/account/polis2')
+    expect(screen.queryByText(/This is a Pro feature/)).not.toBeInTheDocument()
     expect(screen.queryByText('Topics Tree')).not.toBeInTheDocument()
     expect(screen.queryByTestId('topic-tree')).not.toBeInTheDocument()
     expect(screen.queryByText(POLIS2_UNKNOWN_TEXT)).not.toBeInTheDocument()
   })
 
-  it("shows the one line in place of the Pro notice on 'unknown'", async () => {
+  it.each([
+    ['no address', [undefined, 'Made-up body', 'Made-up link words']],
+    ['empty strings', ['https://example.invalid/made-up-form', '', '']]
+  ])("shows the heading and no link on 'no' when the sign-up screen is off (%s)", async (_, signup) => {
+    setSignup(...signup)
+    const { fetchMock, calls } = renderTopics()
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    await act(async () => calls[0].resolve(jsonResponse(200, { delphi_entitled: false })))
+    expect(
+      screen.getByText('Topic moderation is not enabled for this conversation.')
+    ).toBeInTheDocument()
+    expect(signupLink()).not.toBeInTheDocument()
+    expect(screen.queryByRole('link')).not.toBeInTheDocument()
+    expect(screen.queryByText('Topics Tree')).not.toBeInTheDocument()
+    expect(screen.queryByText(POLIS2_UNKNOWN_TEXT)).not.toBeInTheDocument()
+  })
+
+  it("shows the one line in place of the sign-up link on 'unknown'", async () => {
     const { fetchMock, calls } = renderTopics()
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     await act(async () => calls[0].reject(new TypeError('Failed to fetch')))
     expect(screen.getByText(POLIS2_UNKNOWN_TEXT)).toBeInTheDocument()
-    expect(screen.queryByText(/This is a Pro feature/)).not.toBeInTheDocument()
+    expect(signupLink()).not.toBeInTheDocument()
     expect(screen.queryByText('Topics Tree')).not.toBeInTheDocument()
     expect(screen.queryByTestId('topic-tree')).not.toBeInTheDocument()
   })

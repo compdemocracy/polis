@@ -1,4 +1,5 @@
 import { Component } from 'react'
+import PropTypes from 'prop-types'
 import { Flex, Box } from 'theme-ui'
 
 import { Link } from 'react-router'
@@ -27,7 +28,7 @@ class Header extends Component {
             </Link>
           </Box>
           <Box>
-            <Link sx={{ variant: 'links.nav' }} to="/signin">
+            <Link sx={{ variant: 'links.nav' }} to="/signin" state={this.props.signInState}>
               Sign in
             </Link>
           </Box>
@@ -35,6 +36,12 @@ class Header extends Component {
       </Box>
     )
   }
+}
+
+// signInState: router state for the Sign in link, set only on the Polis 2
+// sign-up screen's sign-in page so that sign-in comes back to that screen.
+Header.propTypes = {
+  signInState: PropTypes.object
 }
 
 export default Header

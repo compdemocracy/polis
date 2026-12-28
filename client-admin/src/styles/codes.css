@@ -1,0 +1,162 @@
+/* Area 5, Invites and Participants: Invite Codes. */
+.admin-codes {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-codes .admin-title h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--size-page);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+.admin-codes .codes-message {
+  margin-top: 20px;
+}
+
+.codes-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 16px;
+}
+
+.codes-tools {
+  margin-top: 16px;
+}
+
+.codes-tools-title {
+  display: block;
+  font-size: var(--size-small);
+  font-weight: 600;
+}
+
+.codes-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px 16px;
+  min-width: 0;
+  margin-top: 8px;
+}
+
+.codes-filter {
+  display: grid;
+  flex: 1 1 8em;
+  gap: 6px;
+  min-width: 0;
+  max-width: 12em;
+}
+
+.codes-caption {
+  font-size: var(--size-small);
+  font-weight: 550;
+}
+
+.codes-filter .admin-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.codes-filters .codes-clear {
+  min-height: 42px;
+  font-size: var(--size-small);
+}
+
+.admin-codes .codes-empty {
+  padding-block: 18px;
+  border-top: 1px solid var(--ink);
+}
+
+.admin-codes .codes-count {
+  margin-top: 20px;
+  margin-bottom: 10px;
+  font-weight: 550;
+}
+
+.codes-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: var(--size-body);
+  line-height: 1.45;
+}
+
+.codes-table th,
+.codes-table td {
+  padding: 6px 12px 6px 0;
+  border-bottom: 1px solid var(--rule);
+  font-weight: 400;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.codes-table thead th {
+  padding-block: 8px;
+  border-color: var(--ink);
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+.codes-table .codes-col-code {
+  width: 30%;
+}
+
+.codes-table .codes-col-wave {
+  width: 15%;
+}
+
+.codes-table .codes-col-status {
+  width: 20%;
+}
+
+.codes-table tbody tr {
+  height: 56px;
+}
+
+.codes-table .codes-code {
+  font-weight: 500;
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums slashed-zero;
+  letter-spacing: 0.015em;
+}
+
+.codes-table .codes-status,
+.codes-table .codes-used {
+  color: var(--muted);
+}
+
+.codes-table .codes-used {
+  font-size: var(--size-small);
+}
+
+.codes-table .codes-row-success .codes-status {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+@media (max-width: 540px) {
+  .codes-filter {
+    max-width: none;
+  }
+
+  /* A ten-character code fits on one line, clear of the wave. */
+  .codes-table .codes-col-code {
+    width: 37%;
+  }
+
+  .codes-table .codes-col-wave {
+    width: 13%;
+  }
+
+  .codes-table th,
+  .codes-table td {
+    padding-right: 8px;
+  }
+}

@@ -52,7 +52,7 @@ still exist in this source tree.
 | `/twemoji/*` | Node, which serves them from `STATIC_FILES_HOST`; versioned emoji images and their licence |
 | `/{admin,participation,report}/build-info.json` and header sidecars | File-server |
 | `/index.html`, `/index_admin.html`, `/index_report.html`, `/404.html`, `/embed.html`, `/embedPreprod.html`, `/embedReport.html`, `/embedReportPreprod.html` and header sidecars | File-server; exact `/404.html` takes precedence over numeric conversation regexes |
-| `/favicon.ico`, `/bg_collective.png`, `/bg_map.png`, `/export_links.png`, `/bg2050.png`, `/bg2050_fr.png`, `/beeswarm.png`, `/collective.png` and header sidecars | File-server |
+| `/favicon.ico`, `/export_links.png`, `/bg2050.png`, `/bg2050_fr.png`, `/beeswarm.png`, `/collective.png` and header sidecars | File-server |
 | `/cached/*`, `/font/*`, unmatched `/*embed*js/*` | Local 404; no current build emits assets into these old path families |
 | Every remaining path, including unknown root JS/HTML names and old test-source directories | Local 404; neither Node nor file-server is called |
 

@@ -1,0 +1,119 @@
+/* Area 3, seed comments (on Configure and Import). Presentation only. */
+.admin-shell .admin-seed {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.admin-shell .admin-seed .seed-intro {
+  display: block;
+  color: var(--muted);
+}
+
+/* Edge's size: a fixed height that does not resize. */
+.admin-shell .admin-seed .seed-textarea {
+  display: block;
+  width: 100%;
+  height: 7em;
+  line-height: 1.5;
+  resize: none;
+}
+
+.admin-shell .admin-seed .seed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
+.admin-shell .admin-seed .seed-error {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.admin-shell .admin-seed .seed-csv {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+
+.admin-shell .admin-seed .seed-intro ~ .seed-csv {
+  margin-top: 18px;
+  padding-top: 22px;
+  border-top: 1px solid var(--rule);
+}
+
+.admin-shell .admin-seed .seed-label {
+  margin: 0;
+  color: var(--ink);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: -0.015em;
+}
+
+.admin-shell .admin-seed .seed-format {
+  display: block;
+  font-weight: 550;
+}
+
+.admin-shell .admin-seed .seed-format-note {
+  display: block;
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+
+/* Each row of the example stays on one line, whole; a row wider than the column scrolls inside the box. */
+.admin-shell .admin-seed .seed-example {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 10px 14px;
+  border-left: 2px solid var(--rule);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 1.6;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+
+.admin-shell .admin-seed .seed-example code {
+  font: inherit;
+}
+
+/* The file input keeps its own width, so the button after it sits beside it. */
+.admin-shell .admin-seed .seed-file {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  padding-block: 4px;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 15px;
+}
+
+.admin-shell .admin-seed .seed-file::file-selector-button {
+  min-height: 42px;
+  margin-right: 12px;
+  padding: 8px 16px;
+  border: 1px solid var(--form-border);
+  border-radius: 3px;
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.admin-shell .admin-seed .seed-file::file-selector-button:hover {
+  border-color: var(--ink);
+  background: var(--pale);
+}
