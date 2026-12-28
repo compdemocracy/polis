@@ -13,6 +13,7 @@ import { recordRequests, reply, deferred } from '../../test-request-recorder'
 import { resetOpsAccessForTests } from '../ops/useOpsAccess'
 import rootReducer from '../../reducers'
 import theme from '../../theme'
+import Conversations from './Conversations'
 
 jest.mock('react-oidc-context', () => ({
   useAuth: () => mockAuth
@@ -483,6 +484,30 @@ describe('the privileged list', () => {
     ])
   })
 
+  it('pages from a reply whose limit and offset differ: Next and First send the reply limit and the new offset', async () => {
+    const page = { limit: 10, offset: 20, total: 100, hasMore: true }
+    process.env.ADMIN_UIDS = '[4242]'
+    renderAt('/', { all: () => ({ conversations: ALL, pagination: page }) })
+    await ready()
+    fireEvent.click(await screen.findByText('All Conversations', { selector: 'span' }))
+    await screen.findByText('Someone else')
+    await settle()
+    net.clear()
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(allLines()).toHaveLength(1))
+    await screen.findByText('Someone else')
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'First' }))
+    await waitFor(() => expect(allLines()).toHaveLength(2))
+    await screen.findByText('Someone else')
+    await settle()
+    expect(allLines()).toEqual([
+      'GET /api/v3/all_conversations?sort_by=updated&sort_dir=desc&limit=10&offset=30',
+      'GET /api/v3/all_conversations?sort_by=updated&sort_dir=desc&limit=10&offset=0'
+    ])
+    expect(net.writes()).toEqual([])
+  })
+
   it('opens a conversation from any cell of its row with the router', async () => {
     await openAll()
     net.clear()
@@ -502,5 +527,36 @@ describe('the privileged list', () => {
     expect(net.requests).toEqual([])
     expect(screen.getByText('3 participants')).toBeInTheDocument()
     expect(screen.queryByText('Someone else')).not.toBeInTheDocument()
+  })
+})
+
+// The list alone, so that it can be mounted while the sign-in library is still
+// loading (the application shows a spinner instead until its loading timeout).
+describe('while the sign-in library is still loading', () => {
+  it('a sign-in ready event reads nothing, and the list is read once loading ends', async () => {
+    mockAuth.isLoading = true
+    net = recordRequests({ respond: answers() })
+    const store = configureStore({ reducer: rootReducer })
+    const tree = () => (
+      <ThemeUIProvider theme={theme}>
+        <Provider store={store}>
+          <BrowserRouter>
+            <Conversations />
+          </BrowserRouter>
+        </Provider>
+      </ThemeUIProvider>
+    )
+    const { rerender } = render(tree())
+    await settle()
+    act(() => {
+      window.dispatchEvent(new Event('polisAuthReady'))
+    })
+    await settle()
+    expect(net.requests).toEqual([])
+    mockAuth.isLoading = false
+    rerender(tree())
+    await waitFor(() => expect(net.lines()).toEqual([LIST_READ]))
+    await settle()
+    expect(net.lines()).toEqual([LIST_READ])
   })
 })

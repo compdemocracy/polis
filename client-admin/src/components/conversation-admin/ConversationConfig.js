@@ -61,7 +61,7 @@ const ConversationConfig = () => {
       </div>
 
       <CheckboxField field="is_active" label="Conversation Is Open">
-        Closing stops both voting and commenting.
+        Conversation is open. Unchecking disables both voting and commenting.
       </CheckboxField>
 
       <div className="config-field">

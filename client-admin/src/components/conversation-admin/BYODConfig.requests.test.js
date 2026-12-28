@@ -17,7 +17,7 @@ import { ThemeUIProvider } from 'theme-ui'
 
 import rootReducer from '../../reducers'
 import { ConversationDataProvider } from '../../util/conversation_data'
-import { recordRequests, deferred } from '../../test-request-recorder'
+import { recordRequests, deferred, reply } from '../../test-request-recorder'
 import BYODConfig from './BYODConfig'
 import theme from '../../theme'
 
@@ -170,4 +170,62 @@ describe('Import: requests', () => {
       expect(net.requests).toHaveLength(1)
     }
   )
+})
+
+describe('Import: the votes file limit and a refused upload', () => {
+  const chooseSized = (input, text, size) => {
+    const file = new File([text], 'made-up.csv', { type: 'text/csv' })
+    Object.defineProperty(file, 'size', { value: size })
+    fireEvent.change(input, { target: { files: [file] } })
+  }
+
+  it('a votes file of exactly 50 MB is read and sent', async () => {
+    const alert = jest.spyOn(window, 'alert').mockImplementation(() => {})
+    const { votes } = await renderImport()
+    chooseSized(votes[0], VOTES_CSV, 50 * 1024 * 1024)
+    await waitFor(() => expect(votes[1]).toBeEnabled())
+    fireEvent.click(votes[1])
+    await waitFor(() => expect(net.requests).toHaveLength(1))
+    expect(net.requests[0].rawBody).toBe(
+      JSON.stringify({ csv: VOTES_CSV, conversation_id: 'convA' })
+    )
+    expect(alert).not.toHaveBeenCalled()
+  })
+
+  it('a votes file one byte over 50 MB is refused before anything is read or sent', async () => {
+    const alert = jest.spyOn(window, 'alert').mockImplementation(() => {})
+    const { votes } = await renderImport()
+    chooseSized(votes[0], VOTES_CSV, 50 * 1024 * 1024 + 1)
+    await settle()
+    expect(alert).toHaveBeenCalledTimes(1)
+    expect(votes[1]).toBeDisabled()
+    fireEvent.click(votes[1])
+    await settle()
+    expect(net.requests).toHaveLength(0)
+  })
+
+  it('after a refused votes upload the same file can be sent again, unchanged', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    let posts = 0
+    net.restore()
+    net = recordRequests({
+      respond: () => {
+        posts += 1
+        return posts === 1 ? reply(409, { error: 'polis_err_made_up' }) : { status: 'processing' }
+      }
+    })
+    const { votes } = await renderImport()
+    await choose(votes, VOTES_CSV)
+    fireEvent.click(votes[1])
+    await waitFor(() => expect(net.requests).toHaveLength(1))
+    await waitFor(() => expect(votes[1]).toBeEnabled())
+    fireEvent.click(votes[1])
+    await waitFor(() => expect(net.requests).toHaveLength(2))
+    await settle()
+    const body = JSON.stringify({ csv: VOTES_CSV, conversation_id: 'convA' })
+    expect(net.requests.map((r) => [r.method, r.path, r.rawBody])).toEqual([
+      ['POST', '/api/v3/votes-bulk', body],
+      ['POST', '/api/v3/votes-bulk', body]
+    ])
+  })
 })

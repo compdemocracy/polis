@@ -68,9 +68,10 @@
   font-size: var(--size-small);
 }
 
-/* Long rows wrap so the whole example is readable without sideways scrolling. */
+/* Each row of the example stays on one line, whole; a row wider than the column scrolls inside the box. */
 .admin-shell .admin-seed .seed-example {
   min-width: 0;
+  max-width: 100%;
   margin: 0;
   padding: 10px 14px;
   border-left: 2px solid var(--rule);
@@ -78,16 +79,19 @@
   font-family: var(--mono);
   font-size: var(--size-small);
   line-height: 1.6;
-  white-space: pre-wrap;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
 }
 
 .admin-shell .admin-seed .seed-example code {
   font: inherit;
 }
 
+/* The file input keeps its own width, so the button after it sits beside it. */
 .admin-shell .admin-seed .seed-file {
-  flex: 1 1 16rem;
-  width: 100%;
+  flex: 0 1 auto;
+  width: auto;
   min-width: 0;
   max-width: 100%;
   padding-block: 4px;

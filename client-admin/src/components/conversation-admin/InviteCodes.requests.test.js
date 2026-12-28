@@ -1,6 +1,7 @@
 // Request equality for Invite Codes: the reads it sends on mount, on each filter
 // and page, and the download, read at the transport, against edge's code.
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
+import { Route, Routes } from 'react-router'
 
 import { ConversationDataProvider } from '../../util/conversation_data'
 import { renderWithProviders } from '../../test-utils'
@@ -70,6 +71,31 @@ describe('Invite Codes requests', () => {
     expect(net.lines()).toEqual(MOUNT)
     expect(net.requests.every((r) => r.auth === 'Bearer made-up-access-token')).toBe(true)
     expect(net.writes()).toEqual([])
+  })
+
+  it("reads the frame data's conversation, not the route's", async () => {
+    renderWithProviders(
+      <ConversationDataProvider>
+        <Routes>
+          <Route path="/m/:conversation_id/*" element={<InviteCodes />} />
+        </Routes>
+      </ConversationDataProvider>,
+      {
+        preloadedState: {
+          conversationData: {
+            conversation_id: 'convA',
+            treevite_enabled: true,
+            loading: false,
+            error: null
+          }
+        },
+        route: '/m/convB/invite-codes'
+      }
+    )
+    await waitFor(() => expect(net.lines()).toEqual(MOUNT))
+    await screen.findByText('CODE1')
+    await settle()
+    expect(net.lines()).toEqual(MOUNT)
   })
 
   it('sends nothing with Invite Tree off', async () => {
@@ -172,6 +198,28 @@ describe('Invite Codes requests', () => {
       ['revoke', URL_1]
     ])
     expect(document.querySelectorAll('a[download]')).toHaveLength(0)
+    expect(alert).not.toHaveBeenCalled()
+    alert.mockRestore()
+  })
+
+  it('a double click on Download CSV sends one GET: the button is disabled from the first click', async () => {
+    const alert = jest.spyOn(window, 'alert').mockImplementation(() => {})
+    const base = respond
+    respond = (r) => (r.path === '/api/v3/treevite/invites/csv' ? 'invite_code\n' : base(r))
+    renderCodes()
+    await screen.findByText('CODE1')
+    net.clear()
+    const downloads = recordDownloads()
+    const button = screen.getByRole('button', { name: 'Download CSV' })
+    fireEvent.click(button)
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    await waitFor(() => expect(downloads.revoked).toHaveLength(1))
+    await settle()
+    downloads.restore()
+    expect(net.lines()).toEqual(['GET /api/v3/treevite/invites/csv?conversation_id=convA'])
+    expect(downloads.saved).toHaveLength(1)
+    expect(button).toBeEnabled()
     expect(alert).not.toHaveBeenCalled()
     alert.mockRestore()
   })
