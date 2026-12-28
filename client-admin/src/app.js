@@ -76,6 +76,23 @@ ProtectedRoute.propTypes = {
   isLoading: PropTypes.bool.isRequired
 }
 
+// The Polis 2 sign-up screen is linked from reports, which people often open
+// signed out. Signed out, its address shows the sign-in page itself instead of
+// sending the person to /signin, so that the sign-in started there comes back
+// to this screen (SignIn returns to the address it is shown at). Signed in, or
+// while signing in loads, it is the protected layout as for every other screen.
+const Polis2SignupRoute = ({ isAuthed, isLoading }) =>
+  !isAuthed && !isLoading ? (
+    <SignIn authed={false} />
+  ) : (
+    <ProtectedRoute isAuthed={isAuthed} isLoading={isLoading} />
+  )
+
+Polis2SignupRoute.propTypes = {
+  isAuthed: PropTypes.bool.isRequired,
+  isLoading: PropTypes.bool.isRequired
+}
+
 const App = () => {
   const dispatch = useDispatch()
   const { isAuthenticated, isLoading, error } = useAuth()
@@ -150,6 +167,13 @@ const App = () => {
             <Route path="/tos" element={<TOS />} />
             <Route path="/privacy" element={<Privacy />} />
             <Route path="/donate" element={<Donate />} />
+            {polis2Signup() ? (
+              <Route
+                path={POLIS2_SIGNUP_PATH}
+                element={<Polis2SignupRoute isAuthed={isAuthed()} isLoading={isLoading} />}>
+                <Route index element={<Polis2Signup />} />
+              </Route>
+            ) : null}
 
             {/* Protected routes */}
             <Route element={<ProtectedRoute isAuthed={isAuthed()} isLoading={isLoading} />}>
@@ -160,9 +184,6 @@ const App = () => {
               <Route path="/home/about" element={<About />} />
               <Route path="/m/:conversation_id/*" element={<ConversationAdminContainer />} />
               <Route path="/ops/*" element={<Ops />} />
-              {polis2Signup() ? (
-                <Route path={POLIS2_SIGNUP_PATH} element={<Polis2Signup />} />
-              ) : null}
             </Route>
           </Routes>
         </Polis2AccessProvider>

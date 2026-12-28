@@ -1,7 +1,7 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
-import { MemoryRouter } from 'react-router'
+import { BrowserRouter, MemoryRouter } from 'react-router'
 import { ThemeUIProvider } from 'theme-ui'
 
 import { mockAuth } from '../../test-utils'
@@ -129,6 +129,55 @@ describe('the Polis 2 sign-up screen', () => {
     expect(link).toHaveAttribute('target', '_blank')
     expect(link).toHaveAttribute('rel', 'noopener noreferrer')
     expect(screen.getAllByRole('link', { name: LINK })).toHaveLength(1)
+  })
+
+  it('signed out, at its address: the sign-in page, and sign-in comes back to the screen', async () => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    setStrings(BODY, LINK)
+    mockAuth.isAuthenticated = false
+    mockAuth.signinRedirect.mockClear()
+    // A browser router, so that a redirect (to /signin, as every other
+    // protected screen does) changes the address SignIn reads.
+    window.history.pushState({}, '', '/account/polis2')
+    try {
+      await act(async () => {
+        render(
+          <ThemeUIProvider theme={theme}>
+            <Provider store={configureStore({ reducer: rootReducer })}>
+              <BrowserRouter>
+                <App />
+              </BrowserRouter>
+            </Provider>
+          </ThemeUIProvider>
+        )
+      })
+      expect(window.location.pathname).toBe('/account/polis2')
+      expectNoScreen()
+      expectNoItem()
+      fireEvent.click(screen.getByRole('button', { name: 'Sign In' }))
+      expect(mockAuth.signinRedirect).toHaveBeenCalledWith({
+        state: { returnTo: '/account/polis2' }
+      })
+    } finally {
+      window.history.pushState({}, '', '/')
+    }
+  })
+
+  it('while sign-in loads: neither the sign-in page nor the screen', async () => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    setStrings(BODY, LINK)
+    mockAuth.isAuthenticated = false
+    mockAuth.isLoading = true
+    await renderAt('/account/polis2')
+    expect(screen.queryByRole('button', { name: 'Sign In' })).not.toBeInTheDocument()
+    expectNoScreen()
+  })
+
+  it('signed out, with the shipped strings: its path is an unknown route', async () => {
+    process.env.POLIS2_SIGNUP_URL = ADDRESS
+    mockAuth.isAuthenticated = false
+    await expectAsUnknownRoute()
+    expect(screen.queryByRole('button', { name: 'Sign In' })).not.toBeInTheDocument()
   })
 
   it('the header word is Polis', async () => {
