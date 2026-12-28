@@ -16,7 +16,7 @@ import rootReducer from '../../reducers'
 import { ConversationDataProvider } from '../../util/conversation_data'
 import { Polis2AccessProvider } from '../../util/polis2Access'
 import * as authUtils from '../../util/auth'
-import { recordRequests, deferred } from '../../test-request-recorder'
+import { recordRequests, deferred, reply } from '../../test-request-recorder'
 import ConversationConfig from './ConversationConfig'
 import theme from '../../theme'
 
@@ -316,6 +316,102 @@ describe('Configure: seed comments', () => {
     })
     expect(net.writes()[0].rawBody).toBe(
       JSON.stringify({ csv, conversation_id: 'convA', is_seed: true })
+    )
+  })
+})
+
+describe('Configure: what one save leaves for the next', () => {
+  it("the server's reply to a save is what the next save's snapshot carries", async () => {
+    net.restore()
+    net = recordRequests({
+      respond: (r) =>
+        r.method === 'PUT'
+          ? { ...r.body, topic: 'The topic as the server stored it', modified: 1700000000000 }
+          : {}
+    })
+    const store = await renderConfig(snapshot())
+    const first = store.getState().conversationData
+    fireEvent.blur(screen.getByTestId('topic'))
+    await waitFor(() => expect(net.writes()).toHaveLength(1))
+    await settle()
+    expect(screen.getByTestId('topic')).toHaveValue('The topic as the server stored it')
+    const before = store.getState().conversationData
+    fireEvent.blur(screen.getByTestId('description'))
+    await waitFor(() => expect(net.writes()).toHaveLength(2))
+    await settle()
+    expectPuts([
+      expectedPut(first, 'topic', 'A made-up topic'),
+      expectedPut(before, 'description', 'A made-up description')
+    ])
+    expect(net.writes()[1].body.topic).toBe('The topic as the server stored it')
+    expect(net.writes()[1].body.modified).toBe(1700000000000)
+  })
+
+  it('a refused save shows its failure, and the next save carries the refusal in its snapshot', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    let puts = 0
+    net.restore()
+    net = recordRequests({
+      respond: (r) => {
+        if (r.method !== 'PUT') return {}
+        puts += 1
+        return puts === 1 ? reply(500, 'made-up refusal') : { ...r.body }
+      }
+    })
+    await renderConfig(snapshot())
+    fireEvent.blur(screen.getByTestId('topic'))
+    await waitFor(() => expect(net.writes()).toHaveLength(1))
+    expect(await screen.findByText('Error Saving')).toBeInTheDocument()
+    fireEvent.blur(screen.getByTestId('description'))
+    await waitFor(() => expect(net.writes()).toHaveLength(2))
+    await settle()
+    expect(net.writes()[1].body.error).toEqual({ responseText: 'made-up refusal', status: 500 })
+    expect(net.writes()[1].body.description).toBe('A made-up description')
+  })
+})
+
+describe('Configure: a seed and the reads that follow it', () => {
+  it('Submit sends the POST, then the three comment reads in order, before the POST is answered', async () => {
+    const post = deferred()
+    net.restore()
+    net = recordRequests({
+      respond: (r) => (r.method === 'POST' ? post.promise : r.path === '/api/v3/comments' ? [] : {})
+    })
+    await renderConfig(snapshot())
+    fireEvent.change(screen.getByTestId('seed_form'), { target: { value: 'A made-up seed' } })
+    fireEvent.click(screen.getAllByText('Submit')[0])
+    await waitFor(() => expect(net.requests).toHaveLength(4))
+    expect(net.lines()).toEqual(['POST /api/v3/comments', ...COMMENT_READS])
+    await act(async () => post.resolve({ tid: 1, currentPid: 0 }))
+    await settle()
+    expect(net.requests).toHaveLength(4)
+  })
+
+  it('the seed is sent as typed, its spaces and line ending kept', async () => {
+    await renderConfig(snapshot())
+    const text = '  A made-up seed, spaced  \n'
+    fireEvent.change(screen.getByTestId('seed_form'), { target: { value: text } })
+    fireEvent.click(screen.getAllByText('Submit')[0])
+    await waitFor(() => expect(net.writes()).toHaveLength(1))
+    await settle()
+    expect(net.writes()[0].rawBody).toBe(
+      JSON.stringify({ txt: text, conversation_id: 'convA', is_seed: true })
+    )
+  })
+
+  it('after a seed is accepted the field is empty, and Submit again sends an empty seed', async () => {
+    await renderConfig(snapshot())
+    fireEvent.change(screen.getByTestId('seed_form'), { target: { value: 'A made-up seed' } })
+    fireEvent.click(screen.getAllByText('Submit')[0])
+    await waitFor(() => expect(net.writes()).toHaveLength(1))
+    await settle()
+    expect(screen.getByTestId('seed_form')).toHaveValue('')
+    fireEvent.click(screen.getAllByRole('button', { name: 'Success!' })[0])
+    await waitFor(() => expect(net.writes()).toHaveLength(2))
+    await settle()
+    expect(net.writes()[1]).toMatchObject({ method: 'POST', path: '/api/v3/comments', query: '' })
+    expect(net.writes()[1].rawBody).toBe(
+      JSON.stringify({ txt: '', conversation_id: 'convA', is_seed: true })
     )
   })
 })
