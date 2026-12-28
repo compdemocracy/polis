@@ -186,3 +186,36 @@ describe('Distribute: requests', () => {
     expect(net.writes()).toHaveLength(0)
   })
 })
+
+describe('Distribute: the order and the source of its reads', () => {
+  it("the comment queues are read in edge's order, unmoderated, accepted, rejected, twice", async () => {
+    await renderShare()
+    expect(net.lines().filter((l) => l.startsWith('GET /api/v3/comments?'))).toEqual([
+      ...COMMENT_READS,
+      ...COMMENT_READS
+    ])
+  })
+
+  it('the reads name the conversation in the address, not the one the store holds', async () => {
+    await renderShare({ conversation_id: 'convB' })
+    expect([...net.lines()].sort()).toEqual(
+      [...COMMENT_READS, ...COMMENT_READS, UUID_READ, UUID_READ].sort()
+    )
+  })
+
+  it('hovering, focusing or pressing the download button sends nothing; only a click downloads', async () => {
+    await renderShare()
+    net.clear()
+    const button = await screen.findByRole('button')
+    fireEvent.mouseOver(button)
+    fireEvent.mouseEnter(button)
+    fireEvent.focus(button)
+    fireEvent.pointerDown(button)
+    fireEvent.mouseDown(button)
+    fireEvent.mouseUp(button)
+    fireEvent.mouseLeave(button)
+    fireEvent.blur(button)
+    await settle()
+    expect(net.requests).toHaveLength(0)
+  })
+})
