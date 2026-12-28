@@ -163,6 +163,20 @@ const Conversations = () => {
     )
   }
 
+  // A held Enter repeats its keydown, and a browser clicks the button for each
+  // one; the second click of a double click is a click too. Either can reach the
+  // button after a create whose reply was lost has cleared the ref, and would
+  // make a second draft of the same gesture. So a repeated Enter or Space keydown
+  // has its default cancelled (a held key activates once), and a click whose
+  // detail is above 1 sends nothing; a fresh press or a new single click retries.
+  const onNewKeyDown = (e) => {
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault()
+  }
+  const onNewClick = (e) => {
+    if (e.detail > 1) return
+    onNewClicked()
+  }
+
   const goToConversation = (conversation_id) => {
     return () => {
       if (location.pathname === 'other-conversations') {
@@ -317,7 +331,10 @@ const Conversations = () => {
     <div className="admin-list">
       <div className="list-head">
         <h3 className="list-heading">All Conversations</h3>
-        <button className="admin-button admin-primary" onClick={() => onNewClicked()}>
+        <button
+          className="admin-button admin-primary"
+          onClick={onNewClick}
+          onKeyDown={onNewKeyDown}>
           Create new conversation
         </button>
       </div>

@@ -132,21 +132,59 @@ const create = () => {
   fireEvent.click(screen.getByRole('button', { name: 'Create new conversation' }))
 }
 
-// One activation as a browser sends it: for a focused button and a held Enter,
-// each repeated keydown clicks it (detail 0); for a pointer, a press, a release
-// and the click (detail 1).
-const pressEnter = (b) => {
-  fireEvent.keyDown(b, { key: 'Enter', code: 'Enter', repeat: true })
-  fireEvent.click(b, { detail: 0 })
+// The keys and clicks a browser sends, since jsdom turns no key into a click. On a
+// focused button, Enter clicks it (detail 0) at each keydown whose default is not
+// cancelled, and a held Enter repeats its keydown with repeat true; Space clicks
+// it at the keyup when neither its first keydown nor the keyup was cancelled, and
+// a held Space repeats its keydown too. A pointer click is a press, a release and
+// the click, whose detail counts the clicks of one multi-click (2 for the second
+// click of a double click).
+const CODE = { Enter: 'Enter', ' ': 'Space' }
+const keyDown = (b, key, repeat) => {
+  const notCancelled = fireEvent.keyDown(b, { key, code: CODE[key], repeat })
+  if (key === 'Enter' && notCancelled) fireEvent.click(b, { detail: 0 })
+  return notCancelled
 }
-const pressPointer = (b) => {
-  fireEvent.mouseDown(b)
-  fireEvent.mouseUp(b)
-  fireEvent.click(b, { detail: 1 })
+const keyUp = (b, key, armed) => {
+  const notCancelled = fireEvent.keyUp(b, { key, code: CODE[key] })
+  if (key === ' ' && armed && notCancelled) fireEvent.click(b, { detail: 0 })
 }
+// One press and release of a key, no repeat.
+const tap = (b, key) => keyUp(b, key, keyDown(b, key, false))
+// A key held down: its first keydown, then each call is one more repeat, and
+// release() lets it go.
+const holdKey = (key) => {
+  let armed = null
+  const hold = (b) => {
+    if (armed === null) armed = keyDown(b, key, false)
+    else keyDown(b, key, true)
+  }
+  hold.release = (b) => {
+    keyUp(b, key, armed)
+    armed = null
+  }
+  return hold
+}
+const pointerClick = (b, detail) => {
+  fireEvent.mouseDown(b, { detail })
+  fireEvent.mouseUp(b, { detail })
+  fireEvent.click(b, { detail })
+}
+// One multi-click: each call is its next click (detail 1, 2, 3 ...).
+const multiClick = () => {
+  let detail = 0
+  return (b) => {
+    detail += 1
+    pointerClick(b, detail)
+  }
+}
+// Separate single clicks: each call is a click of its own (detail 1).
+const singleClicks = () => (b) => pointerClick(b, 1)
+// Each is a factory: one gesture per test.
 const PRESSES = [
-  ['a held Enter', pressEnter],
-  ['repeated pointer presses', pressPointer]
+  ['one held Enter', () => holdKey('Enter')],
+  ['one multi-click', multiClick],
+  ['separate single clicks', singleClicks]
 ]
 
 const ready = async () => {
@@ -338,7 +376,8 @@ describe('New conversation', () => {
 
   it.each(PRESSES)(
     '%s across the reply (before it, as it lands, and after it with the list still shown) sends one POST',
-    async (_n, press) => {
+    async (_n, gesture) => {
+      const press = gesture()
       const held = deferred()
       renderAt('/', { create: () => held.promise })
       await ready()
@@ -400,43 +439,144 @@ describe('New conversation', () => {
       }
     ]
   ]
+  // The server may save the draft and the browser still get no id (the reply lost,
+  // or a 500 from the lookup after the insert). The ref is then cleared for a
+  // retry, but the rest of the same gesture is not a retry: a held Enter's repeats,
+  // the second click of a double click. A separate gesture is.
+  const GESTURES = [
+    [
+      'one held Enter (repeated keydowns, no keyup)',
+      'its release and a fresh press',
+      () => {
+        const hold = holdKey('Enter')
+        return {
+          start: hold,
+          more: hold,
+          repeats: 5,
+          retry: (b) => {
+            hold.release(b)
+            hold(b)
+          },
+          afterRetry: (b) => {
+            hold(b)
+            hold(b)
+          }
+        }
+      }
+    ],
+    [
+      'one double click (clicks of detail 1 and 2)',
+      'a new single click (detail 1)',
+      () => {
+        const click = multiClick()
+        return {
+          start: click,
+          more: click,
+          repeats: 1,
+          retry: (b) => pointerClick(b, 1),
+          afterRetry: (b) => {
+            pointerClick(b, 2)
+            pointerClick(b, 1)
+          }
+        }
+      }
+    ]
+  ]
   it.each(
     FAILURES.flatMap(([failed, failure]) =>
-      PRESSES.map(([pressed, press]) => [failed, pressed, failure, press])
+      GESTURES.map(([gesture, retry, make]) => [failed, gesture, retry, failure, make])
     )
   )(
-    '%s, with %s, the button works again: one POST per deliberate activation, none after the retry succeeds',
-    async (_f, _p, failure, press) => {
-      let posts = 0
+    '%s with the draft saved, %s sends one POST; %s sends one more, and nothing follows its success',
+    async (_f, _g, _r, failure, make) => {
+      let saved = 0
       renderAt('/', {
         create: () => {
-          posts += 1
-          return posts === 1 ? failure() : { conversation_id: 'convNew' }
+          saved += 1
+          return saved === 1 ? failure() : { conversation_id: 'convNew' }
         }
       })
       await ready()
       net.clear()
       const b = button()
       b.focus()
-      press(b)
+      const g = make()
+      g.start(b)
       await waitFor(() => expect(documentLoads()).toBe(1))
       await settle()
       expect(net.requests).toHaveLength(1)
+      for (let i = 0; i < g.repeats; i += 1) {
+        g.more(b)
+        await settle()
+      }
+      expect(net.requests).toHaveLength(1)
+      expect(saved).toBe(1)
+      expect(documentLoads()).toBe(1)
       expect(button()).not.toBeDisabled()
-      press(b)
+      g.retry(b)
       await waitFor(() => expect(documentLoads()).toBe(2))
       await settle()
       expect(net.requests).toHaveLength(2)
       net.requests.forEach(expectTheCreate)
-      press(b)
+      g.afterRetry(b)
       await settle()
       expect(net.requests).toHaveLength(2)
+      expect(saved).toBe(2)
       expect(documentLoads()).toBe(2)
     }
   )
 
+  const KEYS = [
+    ['Enter', 'Enter'],
+    ['Space', ' ']
+  ]
+  it.each(KEYS)('one press and release of %s creates once', async (_n, key) => {
+    renderAt('/')
+    await ready()
+    net.clear()
+    const b = button()
+    b.focus()
+    tap(b, key)
+    await waitFor(() => expect(documentLoads()).toBe(1))
+    await settle()
+    expect(net.requests).toHaveLength(1)
+    expectTheCreate(net.requests[0])
+  })
+
+  it.each(
+    KEYS.flatMap(([name, key]) => [
+      [name, 'failed', key, () => reply(500, { error: 'made-up' }), 2],
+      [name, 'succeeded', key, () => ({ conversation_id: 'convNew' }), 1]
+    ])
+  )(
+    '%s pressed, released and pressed again after the first create %s',
+    async (_n, _outcome, key, first, expected) => {
+      let posts = 0
+      renderAt('/', {
+        create: () => {
+          posts += 1
+          return posts === 1 ? first() : { conversation_id: 'convNew' }
+        }
+      })
+      await ready()
+      net.clear()
+      const b = button()
+      b.focus()
+      tap(b, key)
+      await waitFor(() => expect(documentLoads()).toBe(1))
+      await settle()
+      tap(b, key)
+      await settle()
+      await waitFor(() => expect(net.requests).toHaveLength(expected))
+      await waitFor(() => expect(documentLoads()).toBe(expected))
+      await settle()
+      expect(net.requests).toHaveLength(expected)
+      expect(documentLoads()).toBe(expected)
+    }
+  )
+
   it.each(['Enter', ' '])(
-    'the key %j: a native button outside any form, focusable, with no key handler of its own; the click a browser sends for the key creates once',
+    'the key %j: a native button outside any form, focusable; the keys alone send nothing, and the click a browser sends for the key creates once',
     async (key) => {
       renderAt('/')
       await ready()
@@ -449,7 +589,7 @@ describe('New conversation', () => {
       expect(document.activeElement).toBe(b)
       // jsdom does not turn a key on a button into a click, as a browser does, so
       // the keys alone must send nothing; the browser's click (detail 0) is sent
-      // after them, twice, as a held key repeats.
+      // after them, twice.
       fireEvent.keyDown(b, { key, code: key === ' ' ? 'Space' : key })
       fireEvent.keyUp(b, { key, code: key === ' ' ? 'Space' : key })
       await settle()
